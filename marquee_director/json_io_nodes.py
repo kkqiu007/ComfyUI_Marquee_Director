@@ -29,25 +29,38 @@ Load         入 filename      下拉（启动时生成）+ path（手填路径�
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 
 from comfy_api.latest import io
 
-from .common import log
+from .core.log import log
 # ★ 路径与名字都从 session 拿：**同一个函数**，不再自己拼 ``<output>/h3_continuous``。
 #   以前这里独立算了一份根、Director 又算一份，ComfyUI 的 outputDir 一改，
 #   存档写新根、渲染留旧根，面板就查不到自己刚存的那份。
-from .session import (UNNAMED, output_root, resolve_session_dir, store_root)
+from .session import (MANIFEST_NAME, UNNAMED, output_root, resolve_session_dir,
+                      store_root)
 
 CATEGORY = "ComfyUI_Marquee_Director"
 
 ARCHIVE_NAME = "storyboard.json"
 NO_FILE = "(暂无 JSON)"
 MAX_OPTIONS = 80
+MAX_ARCHIVE_SIZE = 16 * 1024 * 1024
 
 # 报错/日志里的人话名字：与 display_name 同源，用户看得见的就这一个词。
 SAVE_LABEL = "H3 剧本存档"
 LOAD_LABEL = "H3 剧本读档"
+
+
+def write_storyboard(directory, text):
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, ARCHIVE_NAME)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(tmp, path)
+    return path
 
 
 # --------------------------------------------------------------------------
@@ -62,13 +75,17 @@ def _output_root():
 
 
 def list_archives(limit=MAX_OPTIONS):
-    """``output/h3_continuous/`` 下所有 .json，按修改时间倒序，返回相对路径。"""
+    """``output/h3_continuous/`` 下所有 .json，按修改时间倒序，返回相对路径。
+
+    ``manifest.json`` 不算存档：它和 storyboard.json 住在同一个目录，按 mtime 排序
+    时**永远排在刚渲过的会话档前面**，选中它只会让 Director 报「没有 shots_info」。
+    """
     root = _store_root()
     found = []
     if os.path.isdir(root):
         for dirpath, _dirnames, filenames in os.walk(root):
             for name in filenames:
-                if not name.lower().endswith(".json"):
+                if not name.lower().endswith(".json") or name == MANIFEST_NAME:
                     continue
                 full = os.path.join(dirpath, name)
                 try:
@@ -82,22 +99,100 @@ def list_archives(limit=MAX_OPTIONS):
     return rels or [NO_FILE]
 
 
+def _allowed_roots():
+    """允许读档的根，全部先解析成真实路径。"""
+    roots = []
+    for base in (_output_root(), _store_root()):
+        try:
+            roots.append(os.path.realpath(base))
+        except (OSError, ValueError):
+            pass
+    return roots
+
+
+def _inside_allowed_roots(real):
+    """用 commonpath 判断真实路径是否仍在 output/store 根内。"""
+    for root in _allowed_roots():
+        try:
+            if os.path.normcase(os.path.commonpath((root, real))) == os.path.normcase(root):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _is_absolute_path(text):
+    # ntpath 让 C:/...、UNC 在 POSIX 上也不会被误当成相对路径。
+    return (os.path.isabs(text) or ntpath.isabs(text)
+            or text.startswith(("/", "\\")) or bool(ntpath.splitdrive(text)[0]))
+
+
+def _relative_path(text):
+    """归一化相对路径，并拒绝任何父目录跳转。"""
+    normalized = text.replace("/", os.sep).replace("\\", os.sep)
+    if ".." in normalized.split(os.sep) or "\x00" in normalized:
+        raise ValueError(
+            "%s：路径不能包含 ../ 或父目录跳转。" % LOAD_LABEL)
+    return normalized
+
+
+def _validate_archive(real, requested):
+    """校验候选真实路径：JSON 后缀、普通文件、16MB 上限。"""
+    for value in (requested, real):
+        if os.path.splitext(value)[1].lower() != ".json":
+            raise ValueError("%s：只允许读取 .json 存档。" % LOAD_LABEL)
+    try:
+        if os.path.exists(real):
+            if not os.path.isfile(real):
+                raise ValueError("%s：路径指向目录或非普通文件。" % LOAD_LABEL)
+            if os.path.getsize(real) > MAX_ARCHIVE_SIZE:
+                raise ValueError(
+                    "%s：存档超过 %.0f MB 上限。"
+                    % (LOAD_LABEL, MAX_ARCHIVE_SIZE / 1024 / 1024))
+    except OSError as exc:
+        raise ValueError("%s：无法检查存档文件：%s" % (LOAD_LABEL, exc)) from exc
+    return real
+
+
+def _confine_candidate(candidate, requested):
+    real = os.path.realpath(candidate)
+    if not _inside_allowed_roots(real):
+        raise ValueError(
+            "%s：路径必须位于 ComfyUI 输出目录内（防止读档节点读任意文件）。"
+            % LOAD_LABEL)
+    return _validate_archive(real, requested)
+
+
 def resolve_candidate(filename, path=""):
-    """把「下拉选的」+「手填的」合成一个真实路径；都没给就返回 ''。"""
+    """把下拉文件名与手填路径合成为一个受约束的真实路径。
+
+    相对 ``path`` 保持旧行为：先找输出根，再找 store 根；``filename`` 只从
+    store 根解析。所有分支都先 realpath，再用 commonpath 限制在 output/store
+    内，因此 ``../``、绝对路径越界和符号链接越界都不能读到根外文件。
+    """
     text = str(path or "").strip()
     if text:
-        if os.path.isabs(text):
-            return text
+        if _is_absolute_path(text):
+            return _confine_candidate(text, text)
+        normalized = _relative_path(text)
         for base in (_output_root(), _store_root()):
-            cand = os.path.join(base, text)
-            if os.path.exists(cand):
-                return cand
-        return os.path.join(_store_root(), text)
+            candidate = os.path.join(base, normalized)
+            real = _confine_candidate(candidate, normalized)
+            if os.path.exists(real):
+                return real
+        # 都没命中：代表路径取**用户写的那种**解释（输出根 + 相对路径）。以前回
+        # store 根，于是填 h3_continuous/x/storyboard.json 会得到
+        # output/h3_continuous/h3_continuous/x/storyboard.json —— 一个永远不可能
+        # 存在的重复前缀路径，用户照着它找文件只会更迷糊（实测 2026-12-05）。
+        return _confine_candidate(os.path.join(_output_root(), normalized), normalized)
 
     name = str(filename or "").strip()
     if not name or name == NO_FILE:
         return ""
-    return os.path.join(_store_root(), name.replace("/", os.sep))
+    if _is_absolute_path(name):
+        raise ValueError("%s：filename 必须使用 store 内的相对路径。" % LOAD_LABEL)
+    normalized = _relative_path(name)
+    return _confine_candidate(os.path.join(_store_root(), normalized), normalized)
 
 
 def _names_from_payload(text):
@@ -138,9 +233,13 @@ class H3StoryboardSave(io.ComfyNode):
                         "``script_name`` / ``session_name``（解析器写进去的）。",
             inputs=[
                 io.String.Input(
-                    "shots_json", force_input=True, optional=True,
+                    # v20 自查 P2：原来是 optional=True 却在 execute 里对空值
+                    # 抛 ValueError —— 校验期说「可以不接」，运行期又说「必须接」。
+                    # 改成 required，让错误在图校验阶段就显示出来。
+                    "shots_json", force_input=True,
                     tooltip="接 H3 导演 / H3 分镜 PACK 的 shots_json。"
-                            "只能接线——这个槽位是存档的来源，没有默认值。"),
+                            "只能接线——这个槽位是存档的来源，没有默认值，"
+                            "必须接上。"),
             ],
             outputs=[
                 io.String.Output("filename", display_name="文件名"),
@@ -156,16 +255,28 @@ class H3StoryboardSave(io.ComfyNode):
             raise ValueError(
                 "%s：shots_json 是空的，没有东西可以存档。" % SAVE_LABEL)
 
+        # ★ 2026-12-05：解析失败以前被 ``_names_from_payload`` 悄悄吞成 ("", "")，
+        #   于是存档照样写盘 —— 落到兜底目录（实测是 h3_continuous/h3_pack/r1/，
+        #   和真正渲染的会话八竿子打不着），节点还报成功。用户下次用「剧本读档」
+        #   读回来的是一个解析不了的 json，而日志里一个字都没有。
+        #   写盘是副作用，副作用不该在输入根本不是 JSON 时发生。
+        try:
+            payload = json.loads(text)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                "%s：shots_json 不是合法的 JSON（%s）—— 没有存档。"
+                "上游（H3 导演 / H3 分镜 PACK）的输出一定是 JSON 对象；"
+                "这里收到别的文本通常说明这个槽位接错了线。" % (SAVE_LABEL, exc))
+        if not isinstance(payload, dict):
+            raise ValueError(
+                "%s：shots_json 解析出来是 %s，不是 JSON 对象 —— 没有存档。"
+                "分镜 JSON 的顶层必须是对象（含 session_name / script_name / shots）。"
+                % (SAVE_LABEL, type(payload).__name__))
+
         version, script = _names_from_payload(text)
         directory, _script, name = resolve_session_dir(
             version, script=script or UNNAMED)
-        os.makedirs(directory, exist_ok=True)
-        path = os.path.join(directory, ARCHIVE_NAME)
-        # 先写 .tmp 再原子替换：写一半崩了不会留下半截 JSON 把读档坑了
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(tmp, path)
+        path = write_storyboard(directory, text)
 
         log("%s: %s (%d chars, 剧本=%s, 会话=%s)",
             SAVE_LABEL, path, len(text), _script or "（单层）", name)
@@ -210,10 +321,12 @@ class H3StoryboardLoad(io.ComfyNode):
     @classmethod
     def fingerprint_inputs(cls, filename, path=""):
         # 文件会被别的节点改写，绝不能吃缓存。
-        cand = resolve_candidate(filename, path)
         try:
+            cand = resolve_candidate(filename, path)
             return "%s:%s" % (cand, os.path.getmtime(cand))
-        except OSError:
+        except (OSError, ValueError):
+            # 图校验阶段不能因为一条手填的坏路径把整个工作流炸掉；
+            # execute 仍会给出明确报错。
             return "missing"
 
     @classmethod
@@ -227,8 +340,14 @@ class H3StoryboardLoad(io.ComfyNode):
             raise FileNotFoundError(
                 "%s：文件不存在 —— %s" % (LOAD_LABEL, cand))
 
-        with open(cand, encoding="utf-8") as handle:
-            text = handle.read()
+        with open(cand, "rb") as handle:
+            raw = handle.read(MAX_ARCHIVE_SIZE + 1)
+        if len(raw) > MAX_ARCHIVE_SIZE:
+            raise ValueError(
+                "%s：存档超过 %.0f MB 上限。"
+                % (LOAD_LABEL, MAX_ARCHIVE_SIZE / 1024 / 1024))
+        # 与旧文本模式一致：UTF-8 解码并统一换行。
+        text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         log("%s: %s (%d chars)", LOAD_LABEL, cand, len(text))
         return io.NodeOutput(text, os.path.basename(cand), cand)
 

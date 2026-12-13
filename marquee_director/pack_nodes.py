@@ -8,8 +8,9 @@
   ``########## S02 / 11s+1.6=12.6 / EN ##########``。
 * 输出**固定英文**：段标题标记 ``EN``，除 ``<d>[Chinese] 原文</d>`` 台词块外
   零中文字符（§1.3），STYLE / DELIVERY / MUSIC 三个 block 全链逐字复用（§4）。
-* 也吃整段式分镜脚本（``[Shot N]`` 一路写到片尾）并沿镜头边界自动拆段，
-  但那是**近似**：按 §0.2 仍应交付分段 PACK。
+* 也吃整段式分镜脚本（``[Shot N]`` 一路写到片尾）：**一镜一段**，段界逐位等于
+  脚本时间码，节点不拆段、不合段、不挪边界（2026-12-12）。切点写得过长只能照渲
+  并出 issue，按 §0.2 仍应交付把切点写清楚的分段 PACK。
 
 设计要点
 --------
@@ -21,6 +22,11 @@
 * **提示词层规范化**：六段字段补全并按官方顺序拼回、no-text 首句自动补、
   接续段自动补 1.6 秒回放句、配乐按 §1.5 判据自动套 MUSIC block（不默认
   N/A）、任务模式（t2v/i2v/fl2v/r2v/v2v/rv2v）自动推断。
+* **形态规范化（2026-12-09）**：``normalize.py`` 把不像规范 PACK 的输入先转成
+  规范 PACK 再解析 —— 补头部与段标题（整段式脚本**一镜一段**，只补标题不切镜）、
+  段内镜号重编并同步 ``appears in``、段标题写回名义时长。转化后的全文从
+  「规范PACK」输出口取，幂等（再粘回来跑结果不变）。规则文本随包发在
+  ``marquee_director/skill/``。
 
 读入是宽容的
 ------------
@@ -41,8 +47,14 @@ import re
 
 from comfy_api.latest import io
 
+from . import normalize as nz
 from . import prompt_pack as pp
-from .common import log, safe_session_name
+from . import session as session_mod
+from . import storyboard as storyboard_mod
+from .core.env import env_float
+from .core.log import log
+from .core.naming import safe_session_name
+from .h3.vram import memory_readout
 
 CATEGORY = "ComfyUI_Marquee_Director"
 
@@ -54,9 +66,9 @@ PACK_TOOLTIP = (
     "########## S01 / 11s / EN ##########\n"
     "########## S02 / 11s+1.6=12.6 / EN ##########\n"
     "结尾 END OF PACK。整段式分镜脚本（[Shot 1] At 00:00.000 一路写到片尾）\n"
-    "也吃，节点沿镜头边界自动拆段；旧的双语 PACK（[1] 中文版 / [2] 英文版）\n"
-    "同样能解析，只取英文那一侧。留空则原样转发 shots_json —— 一个节点同时\n"
-    "吃「手写 JSON」和「分镜提示词」两条路线。"
+    "也吃，节点按「一镜一段」照抄分镜，不拆段不合段不挪边界；旧的双语 PACK\n"
+    "（[1] 中文版 / [2] 英文版）同样能解析，只取英文那一侧。留空则原样转发\n"
+    "shots_json —— 一个节点同时吃「手写 JSON」和「分镜提示词」两条路线。"
 )
 
 # 报错与日志里的人话名字 = display_name，同一个词只写一次。
@@ -101,7 +113,12 @@ def _ref_slots_of_json(raw):
         data = json.loads(raw or "")
     except (TypeError, ValueError):
         return []
-    shots = (data or {}).get("shots_info") or []
+    # JSON 合法但不是对象（``[]`` / ``"x"`` / 数字）时，``(data or {}).get``
+    # 仍会在 list 上抛 AttributeError —— 透传节点不该因为一段手改的 JSON
+    # 在"算参考图槽位"这一步崩掉。
+    if not isinstance(data, dict):
+        return []
+    shots = data.get("shots_info") or []
     slots = []
     for shot in shots:
         if not isinstance(shot, dict):
@@ -142,7 +159,8 @@ class H3PromptPackParser(io.ComfyNode):
                         "首句补全、1.6 秒回放句补全、配乐 MUSIC block 自动判定、"
                         "任务模式推断、<Picture N> 逐镜参考图解析，并校验 §1.3 "
                         "（台词块外零中文）、§1.4（回放区/尾窗无切点无台词）、"
-                        "§6（交付前检查）。整段式分镜脚本沿镜头边界自动拆段。"
+                        "§6（交付前检查）。整段式分镜脚本一镜一段，段界照抄脚本"
+                        "时间码，节点不拆段。"
                         "pack_text 留空时原样转发已接入的 shots_json。",
             inputs=[
                 # force_input：PACK 是几百行的长文本，走独立的多行文本框
@@ -200,6 +218,20 @@ class H3PromptPackParser(io.ComfyNode):
                     tooltip="由前端「分镜提示词编辑器」写入：非空时用它代替 "
                             "pack_text 参与解析（实时编辑结果直接覆盖 parser），"
                             "留空则照常读 pack_text。手动编辑请勿填。"),
+                # ★ 新增 widget 一律追加在**末尾**（同上：widgets_values 按位置对齐）。
+                io.Boolean.Input(
+                    "normalize", display_name="按 skill 自动转化", default=True,
+                    optional=True, advanced=True,
+                    tooltip="输入不是规范 PACK 时，先按 marquee_director/skill/ "
+                            "那套规则转化再解析：补 PACK 头部与段标题（整段式脚本"
+                            "一镜一段，只补标题不切镜）、段内镜号重编并同步 "
+                            "appears in、段标题时长写回"
+                            "名义值。转化了什么会列在 report 的「已按 skill 规范"
+                            "转化」一节；转化后的完整 PACK 从「规范PACK」输出口"
+                            "取。\n"
+                            "只做形态与格式：**不改写你的描述文本、不翻译中文、"
+                            "不合并/拆分段**——那三件事属于作者与 743 英译节点。"
+                            "关掉它则按原样解析（老行为）。"),
             ],
             outputs=[
                 io.String.Output("shots_json", display_name="分镜JSON"),
@@ -211,13 +243,18 @@ class H3PromptPackParser(io.ComfyNode):
                             "+ 需要接的几个参考图槽位。接到「H3 导演」的 "
                             "pack_info 入口，导演面板就能显示"
                             "这份 PACK 的概要，并和画布尺寸对账。"),
+                io.String.Output(
+                    "normalized_pack", display_name="规范PACK",
+                    tooltip="按 skill 规范转化后的完整 PACK 文本（可直接粘回 "
+                            "pack_text 再跑，结果不变）。「自动转化」关掉时为空。"),
             ],
         )
 
     @classmethod
     def execute(cls, pack_text=None, shots_json=None, language="auto",
                 default_duration=11.0, auto_fix=True, session_name="",
-                on_issue="warn", pack_override=None) -> io.NodeOutput:
+                on_issue="warn", pack_override=None,
+                normalize=True) -> io.NodeOutput:
         # 前端「实时编辑器」写入的覆盖优先：非空就以它代替外侧 pack_text 解析。
         # ★ 健壮性守卫：ComfyUI 的 widgets_values 是按 widget **位置**对齐的。
         #   pack_override 是后加到本 schema 的；在它之前保存的工作流只有前几个
@@ -232,6 +269,14 @@ class H3PromptPackParser(io.ComfyNode):
             override = ""
         text = override or str(pack_text or "").strip()
         incoming = str(shots_json or "").strip()
+
+        # 资源读数（2026-12-05 加）：这一轮链在 ``UNETLoader`` 上 2.58 秒崩于
+        # ``os error 1455``（页面文件太小），而 PACK 是崩之前**最后跑完**的那个节点
+        # —— 这条读数本来就能提前说清"卡的是提交内存，不是显存也不是物理内存"。
+        # 放在分流之前，透传模式和解析模式都覆盖；只打印，**不拦渲染**。
+        note = memory_readout(env_float("MARQUEE_COMMIT_FLOOR_GB", 16.0, 1.0, 4096.0))
+        if note:
+            log(note)
 
         # ---- Pass-through: no PACK pasted, forward whatever is wired --------
         if not text:
@@ -254,13 +299,28 @@ class H3PromptPackParser(io.ComfyNode):
                 % count,
                 count,
                 json.dumps(passthrough_info, ensure_ascii=False),
+                "",
             )
 
-        # ---- Parse ---------------------------------------------------------
-        segments, meta, issues = pp.parse_pack(
-            text, language=language,
-            default_duration=float(default_duration or 11.0),
-            auto_fix=bool(auto_fix))
+        # ---- Parse（可选：先按 skill 规范化）--------------------------------
+        # ★ 只解析**一次**：normalize() 内部就是 parse_pack，把它的 segments 直接
+        #   拿来用。若这里再 parse 一遍规范化后的文本，配乐判据会看到节点自己补的
+        #   纪律句（"the score"），凭空判成"命中配乐"—— 见 prompt_pack 的
+        #   ``_FIXED_CLAUSES``。
+        norm = None
+        if normalize:
+            norm = nz.normalize(
+                text, language=language,
+                default_duration=float(default_duration or 11.0),
+                auto_fix=bool(auto_fix),
+                gen_limit=storyboard_mod.gen_limit())
+            segments, meta, issues = norm.segments, norm.meta, norm.issues
+        else:
+            segments, meta, issues = pp.parse_pack(
+                text, language=language,
+                default_duration=float(default_duration or 11.0),
+                auto_fix=bool(auto_fix),
+                gen_limit=storyboard_mod.gen_limit())
         if not segments:
             raise ValueError("H3 分镜提示词 PACK：没有解析到任何分镜。%s"
                              % ("；".join(issues) if issues else ""))
@@ -269,10 +329,12 @@ class H3PromptPackParser(io.ComfyNode):
         #   剧本名 = PACK 头部的 Project（中文片名原样保留）
         #   会话名（版本）= 控件优先，留空 = Project（Director 那侧再把它折成 rN）
         # ★ 名字**必须在这一处算**：面板 /h3/pack_preview 和渲染走的是同一个
-        #   common.safe_session_name，任何一侧自己算一遍就会分叉成两个目录，
+        #   core.naming.safe_session_name，任何一侧自己算一遍就会分叉成两个目录，
         #   表现为「断点渲染又从第 1 段开始」。
         script = _safe_session_name(meta.get("Project"), meta.get("项目"))
-        name = _safe_session_name(session_name, script)
+        # 统一会话名 = 剧本名 + v 序列号（v5 → 剧本名_v5；占位/空 → 自动拾下一个号）。
+        # 目录仍由 resolve_session_dir 剥回 vN，现有 h3_continuous/<剧本>/vN/ 不变。
+        name = session_mod.derive_session_name(script, session_name)
         board = pp.to_shots_json(segments, session_name=name, script_name=script)
         # parse_pack 只在正文上跑配乐判据，并把结果放进 meta（见 prompt_pack）
         music_hit = tuple(meta.pop("music_hit", ()) or ())
@@ -290,6 +352,18 @@ class H3PromptPackParser(io.ComfyNode):
         if slot_line:
             report += "\n" + slot_line + "\n"
 
+        # 规范化做了什么 —— 单列一节。与 fixes（解析层自动补的句子）分开：
+        # 这一节改的是**形态**（头部/段标题/镜号），fixes 改的是**句子**。
+        norm_text = ""
+        if norm is not None:
+            norm_text = norm.pack_text or ""
+            if norm.changes:
+                report += ("\n【已按 skill 规范转化】（输入形态：%s）\n%s\n"
+                           % (norm.form,
+                              "\n".join("  · " + c for c in norm.changes)))
+            else:
+                report += "\n【已按 skill 规范转化】输入已符合规范（%s），未改动。\n" % norm.form
+
         if issues and str(on_issue).strip().lower() == "error":
             raise ValueError("H3 分镜提示词 PACK：%d 处不符合规范\n%s"
                              % (len(issues), "\n".join("  · " + i for i in issues)))
@@ -297,15 +371,27 @@ class H3PromptPackParser(io.ComfyNode):
         info = pp.pack_info_json(segments, meta, {
             "session_name": name,
             "script_name": script,
+            # ★ 剧本给每张 ``<Picture N>`` 声明的角色（人物 / 场景），交给导演节点
+            #   与**实际接进来的图**对账。纯只读：解析不出就留空 dict，下游不报。
+            #   实测 2026-12-04：槽 3/4 接反，剧本那句 "all light and colour follow
+            #   <Picture 3>" 于是让模型去 follow 一张白底棚拍人物图的光 —— 成片
+            #   光线不稳、忽明忽暗，而节点此前一个字都不报。
+            "ref_roles": pp.picture_roles(norm_text or text),
             "issues": list(issues),
             "fixes": fixes,
             "music_hit": list(music_hit),
+            "normalize": {
+                "on": bool(normalize),
+                "form": (norm.form if norm is not None else ""),
+                "changes": (list(norm.changes) if norm is not None else []),
+            },
         })
         payload = json.dumps(board, ensure_ascii=False, indent=2)
-        log("%s: %d segment(s), 剧本=%s, 会话=%s, %d issue(s)",
-            PARSE_LABEL, len(segments), script, name, len(issues))
+        log("%s: %d segment(s), 剧本=%s, 会话=%s, %d issue(s), 转化 %d 处",
+            PARSE_LABEL, len(segments), script, name, len(issues),
+            len(norm.changes) if norm is not None else 0)
         return io.NodeOutput(payload, report, len(segments),
-                             json.dumps(info, ensure_ascii=False))
+                             json.dumps(info, ensure_ascii=False), norm_text)
 
 
 def register_with_extension(ext):

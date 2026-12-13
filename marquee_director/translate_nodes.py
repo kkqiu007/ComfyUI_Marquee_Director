@@ -12,6 +12,8 @@
 """
 from __future__ import annotations
 
+import enum
+import hashlib
 import inspect
 import os
 import re
@@ -20,9 +22,11 @@ import time
 from comfy_api.latest import io
 
 from . import prompt_pack as pp
-from .common import log
+from .core.log import log
 
 CATEGORY = "ComfyUI_Marquee_Director"
+DEFAULT_API_KEY_ENV = "H3_TRANSLATE_API_KEY"
+LEGACY_API_KEY_ENV = "AGNES_API_KEY"
 
 # ---------------------------------------------------------------------------
 # 正则
@@ -105,10 +109,16 @@ def normalize_punct(text):
 
 
 def _norm_dialogue(raw):
-    """把一句台词规范化成 `<d>[语言] 原文</d>`（语言标签缺则补 [Chinese]）。
+    """把一句台词规范化成 `<d>[语言] 原文</d>`（缺标签则按 CJK 判语言）。
 
     这是 v9「缺一不可」里 <d>块 + 语言标签 + 原文 三要素的代码层保证：
-    剥掉 <d> 外壳 / 引号 / 既有 [语言] 标签，保留台词正文；缺标签时补 Chinese。
+    剥掉 <d> 外壳 / 引号 / 既有 [语言] 标签，保留台词正文；缺标签时补语言。
+
+    ★ 2026-12-04：缺标签时**不再无条件补 [Chinese]** —— 与
+      ``prompt_pack._ensure_dialog_lang_tag`` 对齐（汉字 → Chinese，否则 EN）。
+      旧行为会把无标签的英文/日文台词硬标成 [Chinese]，模型照着中文念，
+      而这条链路全程静默：本项目当前只跑中文剧本，所以一直没暴露。
+      汉字台词的结果与旧行为完全一致（仍是 [Chinese]），向后兼容。
     """
     s = str(raw or "").strip()
     m = re.match(r"<d\b[^>]*>([\s\S]*)</d>\s*$", s, re.I)
@@ -123,7 +133,7 @@ def _norm_dialogue(raw):
     if lm:
         lang, text = lm.group(1), lm.group(2).strip()
     else:
-        lang, text = "Chinese", inner
+        lang, text = ("Chinese" if _CJK_RE.search(inner) else "EN"), inner
     return "<d>[%s] %s</d>" % (lang, text)
 
 
@@ -663,6 +673,60 @@ def _probe_generate(clip, seed=0):
 #   实测中转站会间歇性返回 500「请求上游失败，请稍后重试」，网络层也会偶发
 #   WinError 121 信号灯超时 —— 这些都是瞬时的，不重试就把整块翻译废掉。
 # ---------------------------------------------------------------------------
+def _api_response_text(data):
+    """取首个候选的纯文本，并拒绝空候选与明显的截断响应。
+
+    OpenAI 兼容站的 ``content`` 有时是字符串，有时是 text part 数组；后者不能
+    直接 ``str(content)`` 后当译文放行。``finish_reason=length`` 表示 token 上限
+    截断，即使已有半句也必须拒绝，交给上层失败路径处理。
+    """
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or not choices:
+        raise RuntimeError("API 返回空候选。")
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        raise RuntimeError("API 返回结构异常：首个候选不是对象。")
+    finish_reason = str(choice.get("finish_reason") or "").strip().lower()
+    if finish_reason in ("length", "max_tokens", "max_output_tokens", "token_limit"):
+        raise RuntimeError(
+            "API 返回内容被截断（finish_reason=%s），已拒绝放行。" % finish_reason)
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise RuntimeError("API 返回结构异常：候选缺少 message。")
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        texts = []
+        for part in content:
+            if isinstance(part, str):
+                texts.append(part)
+            elif isinstance(part, dict) and part.get("type") in (None, "text", "output_text"):
+                text = part.get("text")
+                if isinstance(text, str):
+                    texts.append(text)
+        return "".join(texts)
+    return ""
+
+
+_INTERRUPT_POLL_SECONDS = 0.1
+
+
+def _sleep_interruptible(seconds):
+    """把退避/节流等待切成小段，让 ComfyUI 的取消按钮及时生效。"""
+    try:
+        remaining = max(0.0, float(seconds or 0.0))
+    except (TypeError, ValueError):
+        remaining = 0.0
+    while remaining > 0:
+        _check_interrupt()
+        chunk = min(remaining, _INTERRUPT_POLL_SECONDS)
+        time.sleep(chunk)
+        remaining -= chunk
+    # 取消可能发生在最后一段 sleep 期间；返回前再查一次，避免紧接着发请求。
+    _check_interrupt()
+
+
 def _api_generate(base_url, model, api_key, prompt, max_length, temperature, timeout,
                   rate_controller=None):
     import requests
@@ -694,7 +758,7 @@ def _api_generate(base_url, model, api_key, prompt, max_length, temperature, tim
         except Exception as exc:
             if n_5xx < max_5xx_retries:
                 n_5xx += 1
-                time.sleep(min(float(2 ** n_5xx) * 3.0, 60.0))
+                _sleep_interruptible(min(float(2 ** n_5xx) * 3.0, 60.0))
                 continue
             raise RuntimeError("API 请求失败（%s）：%s" % (url, exc))
         last_status = resp.status_code
@@ -702,12 +766,18 @@ def _api_generate(base_url, model, api_key, prompt, max_length, temperature, tim
         if resp.status_code == 200:
             try:
                 data = resp.json()
-                content = data["choices"][0]["message"]["content"]
             except Exception:
                 raise RuntimeError("API 返回结构异常：%s" % last_text)
-            if not content or not str(content).strip():
+            try:
+                content = _api_response_text(data)
+            except RuntimeError:
+                raise
+            except Exception:
+                raise RuntimeError("API 返回结构异常：%s" % last_text)
+            stripped = _strip_output(content)
+            if not stripped:
                 raise RuntimeError("API 返回空内容。")
-            return _strip_output(content)
+            return stripped
         if resp.status_code == 429 and n_429 < max_429_retries:
             n_429 += 1
             retry_after = resp.headers.get("Retry-After") or resp.headers.get("retry-after")
@@ -715,11 +785,11 @@ def _api_generate(base_url, model, api_key, prompt, max_length, temperature, tim
                 wait = float(retry_after)
             except (TypeError, ValueError):
                 wait = float(2 ** n_429) * 3.0
-            time.sleep(min(wait, 60.0))
+            _sleep_interruptible(min(wait, 60.0))
             continue
         if resp.status_code >= 500 and n_5xx < max_5xx_retries:
             n_5xx += 1
-            time.sleep(min(float(2 ** n_5xx) * 3.0, 60.0))
+            _sleep_interruptible(min(float(2 ** n_5xx) * 3.0, 60.0))
             continue
         raise RuntimeError("API 返回 HTTP %d：%s" % (last_status, last_text))
 
@@ -756,7 +826,7 @@ class _RateController:
         if self._last_call is not None:
             remaining = self.interval - (now - self._last_call)
             if remaining > 0:
-                time.sleep(remaining)
+                _sleep_interruptible(remaining)
         self._last_call = time.monotonic()
 
 
@@ -772,7 +842,130 @@ _BATCH_PROMPT_NOTE = (
 
 
 # ---------------------------------------------------------------------------
-# 节点 —— ★ schema 与原版完全一致（参数名 / 顺序 / 默认值不变）
+# 本地 CLIP 指纹 —— 只读模型来源/选项/文件元数据，不加载权重、不访问网络。
+# ---------------------------------------------------------------------------
+def _fingerprint_value(value):
+    """把模型来源参数转成稳定、无内存地址的可哈希结构。"""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, bytes):
+        return ("sha256", hashlib.sha256(value).hexdigest())
+    if isinstance(value, os.PathLike):
+        value = os.fspath(value)
+    if isinstance(value, str):
+        if len(value) > 512:
+            return ("sha256", hashlib.sha256(
+                value.encode("utf-8", "surrogatepass")).hexdigest())
+        return value
+    if isinstance(value, enum.Enum):
+        return ("enum", type(value).__module__, type(value).__qualname__,
+                _fingerprint_value(value.value))
+    if isinstance(value, dict):
+        items = [(_fingerprint_value(k), _fingerprint_value(v))
+                 for k, v in value.items()]
+        return ("dict", tuple(sorted(items, key=repr)))
+    if isinstance(value, (list, tuple)):
+        return (type(value).__name__,
+                tuple(_fingerprint_value(v) for v in value))
+    if isinstance(value, (set, frozenset)):
+        return (type(value).__name__, tuple(sorted(
+            (_fingerprint_value(v) for v in value), key=repr)))
+    if callable(value):
+        return ("callable", getattr(value, "__module__", ""),
+                getattr(value, "__qualname__", type(value).__qualname__))
+    if type(value).__module__ == "torch":
+        return ("torch", str(value))
+    if type(value).__module__ == "uuid":
+        return ("uuid", str(value))
+    return ("object", type(value).__module__, type(value).__qualname__)
+
+
+def _model_file_facts(value, depth=0):
+    """已有模型文件的路径/大小/mtime 纳入指纹，能发现同名文件被替换。"""
+    if depth > 5:
+        return []
+    if isinstance(value, (str, os.PathLike)):
+        path = os.fspath(value)
+        try:
+            st = os.stat(path)
+            if os.path.isfile(path):
+                return [(os.path.normcase(os.path.abspath(path)),
+                         st.st_size, st.st_mtime_ns)]
+        except (OSError, TypeError, ValueError):
+            pass
+        return []
+    if isinstance(value, dict):
+        values = value.values()
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        values = value
+    else:
+        return []
+    facts = []
+    for item in values:
+        facts.extend(_model_file_facts(item, depth + 1))
+    return facts
+
+
+def _clip_model_fingerprint(clip):
+    """返回 CLIP 文本编码器的稳定指纹；无可用元数据时退化为对象身份。
+
+    核心 CLIPLoader 的 ``patcher.cached_patcher_init`` 带有模型路径、CLIP 类型
+    与加载选项；自定义 loader 至少还有 patcher/model 身份。两者都没有时用
+    对象 id 保守地禁止误命中（同一进程内同一对象仍能命中缓存）。
+    """
+    if clip is None:
+        return "none"
+
+    def _get(obj, name):
+        try:
+            return getattr(obj, name, None)
+        except Exception:
+            return None
+
+    patcher = _get(clip, "patcher")
+    model = _get(clip, "cond_stage_model")
+    patcher_model = _get(patcher, "model")
+    sources = []
+    identity_attrs = (
+        "model_name", "model_path", "model_file", "filename", "clip_name",
+        "model_hash", "model_id", "patches_uuid",
+    )
+    for label, obj in (("clip", clip), ("patcher", patcher),
+                       ("model", model), ("patcher_model", patcher_model)):
+        if obj is None:
+            continue
+        for attr in identity_attrs:
+            value = _get(obj, attr)
+            if value not in (None, ""):
+                sources.append((label, attr, _fingerprint_value(value)))
+    cached_init = _get(patcher, "cached_patcher_init")
+    if cached_init:
+        sources.append(("patcher", "cached_patcher_init",
+                        _fingerprint_value(cached_init)))
+    for label, obj, attr in (
+            ("patcher", patcher, "model_options"),
+            ("clip", clip, "tokenizer_metadata"),
+            ("clip", clip, "tokenizer_options")):
+        value = _get(obj, attr)
+        if value:
+            sources.append((label, attr, _fingerprint_value(value)))
+    if not sources:
+        sources.append(("clip", "object_id", id(clip)))
+    for label, obj in (("clip", clip), ("model", model),
+                       ("patcher_model", patcher_model)):
+        if obj is not None:
+            sources.append((label, "class", type(obj).__module__,
+                            type(obj).__qualname__))
+    init_args = (cached_init[1]
+                 if isinstance(cached_init, tuple) and len(cached_init) > 1
+                 else cached_init)
+    facts = _model_file_facts(init_args)
+    payload = repr((sources, facts)).encode("utf-8", "surrogatepass")
+    return hashlib.sha256(payload).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# 节点 —— 保留旧 api_key 控件兼容，新增末尾的 api_key_env 安全入口。
 # ---------------------------------------------------------------------------
 class H3ScriptTranslate(io.ComfyNode):
     """完整剧本 / 整段式分镜脚本 → 英文单版。v9：台词固定
@@ -829,12 +1022,15 @@ class H3ScriptTranslate(io.ComfyNode):
                                 tooltip="OpenAI 兼容端点。"),
                 io.String.Input("api_model", display_name="API 模型名",
                                 default="gpt-4o", advanced=True),
-                io.String.Input("api_key", display_name="API Key（直接填）",
+                io.String.Input("api_key", display_name="API Key（直接填，已弃用）",
                                 default="", advanced=True,
-                                tooltip="直接贴 Key（会写进工作流 JSON，别分享给别人）。"
-                                        "留空则从环境变量读。"),
-                io.String.Input("api_key_env", display_name="API Key 环境变量名（备选）",
-                                default="AGNES_API_KEY", advanced=True),
+                                tooltip="已弃用：直接填写的 Key 会明文写入工作流 JSON，"
+                                        "分享工作流即泄露。请改用 api_key_env 指定的"
+                                        "环境变量；显式填写时仍会告警。"),
+                io.String.Input("api_key_env", display_name="API Key 环境变量名",
+                                default=DEFAULT_API_KEY_ENV, advanced=True,
+                                tooltip="api_key 留空时从此环境变量读取 Key；"
+                                        "变量名会保存到工作流，Key 值不会。"),
                 io.Float.Input("api_timeout", display_name="API 超时(秒)",
                                default=60.0, min=1.0, max=600.0, step=5.0,
                                advanced=True),
@@ -869,27 +1065,40 @@ class H3ScriptTranslate(io.ComfyNode):
           重翻），只是把「没变也重翻」这个副作用消掉：
             · 剧本 / 模型来源 / 模型名 / 端点 / 分块 / 批量 / 温度 / 种子 /
               是否深度思考 / 追加规则 → 进摘要；
+            · local 模式的 CLIP 模型来源/文件元数据 → 进摘要，换文本编码器
+              或替换同名权重文件时不能复用旧译文；
             · api_key / api_key_env / api_timeout / api_interval → **不进**摘要
               （它们是身份与传输参数，不影响译文内容；把密钥摘要进缓存键也不合适）。
+
+          ★ 但别把这份摘要当成**整个**缓存键：核心的缓存除了 ``fingerprint_inputs``
+            还把"该节点全部**未接线**控件的原值"一起哈希（``execution.py`` 的
+            ``_get_input_data`` + ``caching.py`` 的 node_id/inputs 指纹）。所以现实行为
+            是：改 ``api_timeout`` / 换密钥**照样**整篇重翻 —— 上面那条"不进摘要"只
+            说明本节点自己没把它算进来，拦不住核心按控件值失效。
+            ``text`` 接线时核心传进来的值是 ``None`` → 第一项退化成常量 ``"None"``，
+            此时剧本内容的变化由**祖先节点**的签名负责（同样会重跑），不是漏掉了。
 
           代价：远端模型若在**参数与输入完全不变**的情况下给出不同译文，本次会
           复用上一次的译文。这正是我们要的 —— 链条要的是可复现，不是每次重新掷骰子。
         """
-        import hashlib
+        source = str(kwargs.get("model_source") or "local")
+        clip_fp = (_clip_model_fingerprint(kwargs.get("clip"))
+                   if source == "local" else "not-local")
         payload = "\u0000".join(str(x) for x in (
             kwargs.get("text", ""), kwargs.get("enabled", True),
-            kwargs.get("model_source", ""), kwargs.get("api_base_url", ""),
+            source, kwargs.get("api_base_url", ""),
             kwargs.get("api_model", ""), kwargs.get("chunk_chars", ""),
             kwargs.get("api_batch_chars", ""), kwargs.get("max_length", ""),
             kwargs.get("temperature", ""), kwargs.get("seed", ""),
-            kwargs.get("thinking", ""), kwargs.get("extra_rules", "")))
+            kwargs.get("thinking", ""), kwargs.get("extra_rules", ""),
+            clip_fp))
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     @classmethod
     def execute(cls, clip=None, text="", enabled=True, model_source="local",
                 thinking=False, chunk_chars=900, max_length=3072,
                 temperature=0.3, seed=0, api_base_url="", api_model="gpt-4o",
-                api_key="", api_key_env="AGNES_API_KEY", api_timeout=60.0,
+                api_key="", api_key_env=DEFAULT_API_KEY_ENV, api_timeout=60.0,
                 api_interval=5, api_batch_chars=3000,
                 extra_rules=""):
         raw = str(text or "")
@@ -904,9 +1113,17 @@ class H3ScriptTranslate(io.ComfyNode):
             api_base_url = str(api_base_url or "").strip()
             api_model = str(api_model or "").strip()
             resolved_key = str(api_key or "").strip()
-            if not resolved_key:
-                api_key_env = str(api_key_env or "").strip() or "AGNES_API_KEY"
-                resolved_key = os.environ.get(api_key_env, "")
+            api_key_env = str(api_key_env or "").strip() or DEFAULT_API_KEY_ENV
+            if resolved_key:
+                # v20 自查 P2：直填的 Key 会被 ComfyUI 明文写进 workflow JSON，
+                # 分享工作流 = 泄露密钥。保留旧控件兼容，但继续明确告警。
+                log("安全告警：英译节点使用了已弃用的「API Key（直接填）」——"
+                    "该 Key 会随工作流 JSON 明文保存。分享工作流前请清空它，"
+                    "改用环境变量 %s。" % api_key_env)
+            else:
+                resolved_key = str(os.environ.get(api_key_env, "") or "").strip()
+                if not resolved_key and api_key_env == DEFAULT_API_KEY_ENV:
+                    resolved_key = str(os.environ.get(LEGACY_API_KEY_ENV, "") or "").strip()
             if not api_base_url:
                 raise RuntimeError(
                     "「模型来源」= openai_api 但「API Base URL」为空 —— 无法翻译。")
@@ -917,7 +1134,7 @@ class H3ScriptTranslate(io.ComfyNode):
                 raise RuntimeError(
                     "「模型来源」= openai_api 但需要 API Key —— 既没在"
                     "「API Key（直接填）」里填，环境变量 %s 也未设置。"
-                    "ComfyUI Desktop 双击启动时请直接把 Key 填进节点。"
+                    "请在启动 ComfyUI 前设置该环境变量并重启。"
                     % api_key_env)
         else:
             if clip is None:
@@ -935,9 +1152,13 @@ class H3ScriptTranslate(io.ComfyNode):
             else:
                 expanded.append((body, sep))
 
-        system = TRANSLATE_PROMPT
-        if str(extra_rules or "").strip():
-            system = system + "\n# 追加规则\n" + str(extra_rules).strip() + "\n"
+        # ★ 2026-12-05（第 6 轮 T5）：「追加规则」原来只拼进**首翻**提示词，二翻与逐行
+        #   救捞走的是另外两张模板 —— 用户手写的规则恰恰在最容易出错的兜底路径上消失：
+        #   首翻自查一失败，模型看到的就是没有规则的干净模板，规则约束反而在最需要它
+        #   的那一轮没了。合成一份 tail 三个调用点共用，别再各写各的。
+        rules_tail = ("\n# 追加规则\n" + str(extra_rules).strip() + "\n"
+                      if str(extra_rules or "").strip() else "")
+        system = TRANSLATE_PROMPT + rules_tail
 
         out_parts = []
         report = []
@@ -1034,7 +1255,8 @@ class H3ScriptTranslate(io.ComfyNode):
                         continue
                     try:
                         new_lines.append(
-                            str(_call(LINE_SALVAGE_PROMPT.format(line=ln))).strip())
+                            str(_call(LINE_SALVAGE_PROMPT.format(line=ln)
+                                      + rules_tail)).strip())
                         touched += 1
                     except Exception:
                         new_lines.append(ln)   # 该行救捞失败 → 保留（后续会剥离）
@@ -1091,6 +1313,14 @@ class H3ScriptTranslate(io.ComfyNode):
                 #   ★ 结构行先还原（[[Sn]] → `Project / 项目`），再剥离 ——
                 #     否则 PACK 头部的双语气泡会被一起剁掉。
                 base, _sm = restore_structure(protected, struct_store)
+                # ★ 2026-12-05（第 6 轮 T1）：台词占位符**也必须先归位**再剥离。
+                #   ``strip_residual_cjk`` 只认 ``<d>…</d>`` 就地保护（它的 ``store``
+                #   参数是签名兼容用的，见 prompt_pack.py 的 docstring），并不认识
+                #   ``[[Dn]]`` —— 于是这条兜底以前把台词整段**丢了**（内容还锁在
+                #   store 里），却把 ``[[D1]]`` 这种字面量原样交给下游 PACK：台词没了、
+                #   提示词里多出一串方括号标记，而节点照样 SUCCESS。``restore_dialogue``
+                #   对没有占位符的文本是 no-op，多叫一次没有副作用。
+                base, _dm = restore_dialogue(base, store)
                 cleaned, n_strip = strip_residual_cjk(normalize_punct(base), store)
                 out_parts.append((cleaned or "") + sep)
                 n_fail += 1
@@ -1112,7 +1342,7 @@ class H3ScriptTranslate(io.ComfyNode):
                     leftover_text = "- （占位符/结构问题，非残留中文，请照铁律修正）"
                 retry_prompt = RETRY_PROMPT.format(
                     reason=reason, leftover=leftover_text,
-                    source=protected[:3000], bad=str(got)[:1500])
+                    source=protected[:3000], bad=str(got)[:1500]) + rules_tail
                 try:
                     got2 = _call(retry_prompt)
                     last_got = got2
@@ -1193,6 +1423,9 @@ class H3ScriptTranslate(io.ComfyNode):
             if not ok:
                 base = fixed if fixed else normalize_punct(protected)
                 base, _sm = restore_structure(base, struct_store)
+                # 同上（第 6 轮 T1）：三级兜底全失败时走的是 ``protected``，里面还有
+                # ``[[Dn]]``。先归位台词，再剥中文 —— 否则丢的是台词，留下的是标记。
+                base, _dm = restore_dialogue(base, store)
                 cleaned, n_strip = strip_residual_cjk(base, store)
                 if cleaned.strip():
                     ok, reason, fixed = True, "", cleaned
@@ -1245,12 +1478,20 @@ class H3ScriptTranslate(io.ComfyNode):
                       + _BATCH_SEP.join(protected_list))
             try:
                 got = _call(prompt)
-            except Exception:
+            except Exception as exc:
+                # ★ 2026-12-05（第 6 轮 T2）：调用失败会退回**逐段翻**（调用点在
+                #   下面：`if not _translate_batch(batch)` → 逐块 `_translate_single`），
+                #   内容不丢，但以前这里一个字都不留 —— 用户看到的只是"整篇慢了一截"，
+                #   说不清是批量那一刀失败了、还是模型本来就这样。
+                report.append("  批量翻译（%d 段）调用失败 → 改为逐段翻译（%s）"
+                              % (len(idxs), exc))
                 return False
             pieces = got.split(_BATCH_SEP.strip())
             if len(pieces) != len(idxs):
                 pieces = re.split(r"<{2,3}\s*H3SEG_BOUNDARY\s*>{2,3}", got)
             if len(pieces) != len(idxs):
+                report.append("  批量翻译（%d 段）分隔符对不上（收到 %d 块）→ 改为逐段翻译"
+                              % (len(idxs), len(pieces)))
                 return False
             pieces = [p.strip("\n") for p in pieces]
             # 阶段一：全部校验，只收集不落盘
@@ -1259,6 +1500,8 @@ class H3ScriptTranslate(io.ComfyNode):
                     idxs, pieces, protected_list, stores, struct_stores):
                 ok, _reason, fixed, _left = _check(prot, piece, store, sstore)
                 if not ok:
+                    report.append("  块%-3d 批量结果自查未过（%s）→ 本批改为逐段翻译"
+                                  % (k + 1, str(_reason)[:60] or "原因未给出"))
                     return False
                 staged.append((k, fixed))
             # 阶段二：整批通过后一次性写入
@@ -1317,6 +1560,39 @@ class H3ScriptTranslate(io.ComfyNode):
                      "API 模式先检查 Base URL / 模型名 / Key；"
                      "「自查未过」类失败多为台词被翻/残留中文，报告里有原因。"
                      % n_fail)
+        # ★ 2026-12-05（第 6 轮 T3，同 Director 的 F9 那条原则）：按当前「模型来源」
+        #   点名**这一轮不生效**的旋钮。以前它们一路静默 —— 用户改了数字、等了整篇
+        #   重翻、结果一个字没变，唯一能自证的地方就是这份报告，而它当时没写。
+        #   只在用户把控件挪离默认值时出声，默认值没什么好解释的。
+        _inert = []
+
+        def _moved(value, default):
+            """控件是否被挪离默认值。按数字比：``3000`` 与 ``3000.0`` 是同一个值。"""
+            try:
+                return abs(float(value) - float(default)) > 1e-9
+            except (TypeError, ValueError):
+                return str(value or "") != str(default)
+
+        if use_api:
+            if thinking:
+                _inert.append("深度思考（只走 local，API 请求体里没有这个字段）")
+            if seed:
+                _inert.append("种子（API 模式不下发 seed；它仍会进缓存键，"
+                              "改一次白重翻一篇）")
+            # 「批量合并字数上限」在 API 模式**是生效的**（batch_budget，
+            # 见 execute 上面那几行），别在这里把它列成死旋钮。
+        else:
+            if _moved(api_batch_chars, 3000) or _moved(api_interval, 5):
+                _inert.append("批量字数上限 / 请求间隔（local 模式不合并请求，也不 sleep）")
+            # 最典型的误配：API 那几栏填好了，「模型来源」却还停在 local ——
+            # 整篇会走本地模型，而用户以为在跑远端。默认值（空 URL + gpt-4o）不出声。
+            if (str(api_base_url or "").strip()
+                    or str(api_model or "").strip() not in ("", "gpt-4o")):
+                _inert.append("Base URL / 模型名（local 模式不读 —— 要走 API 请把"
+                              "「模型来源」切成 openai_api）")
+        if _inert:
+            head += "\n注意：以下控件在「%s」下**不起作用**：%s。" % (
+                "OpenAI 兼容 API" if use_api else "本地模型", "、".join(_inert))
         log("translate: %s", head.replace("\n", " | "))
         return io.NodeOutput(result, head + "\n" + "\n".join(report))
 

@@ -21,6 +21,9 @@ So this checks the graph the way the server will read it:
    the schema *and against each other*.
 3. **Sockets.** Every wired input on one of this pack's nodes matches the type
    that node declares.
+4. **Wasted model links.** A model socket the node will not read (its own switch
+   is off) still drags the whole file into the commit charge. See
+   ``MODEL_WIRING``.
 
 ``--fix`` fills missing widget defaults into both copies: into the **named** copy
 by name, and into the positional array at the slot the schema gives that widget
@@ -52,6 +55,236 @@ RETIRED_IDS = {
     "MinimaxH3SaveJson": "H3StoryboardSave",
     "MinimaxH3LoadJson": "H3StoryboardLoad",
 }
+
+# ---------------------------------------------------------------------------
+# 白占提交内存的模型连线（2026-12-05）
+# ---------------------------------------------------------------------------
+# 实测（同机同解释器，analysis/testlogs-step7/probe_one.py、probe_commit_wall.py）：
+# ``safetensors.safe_open`` 建映射那一刻就把**整个文件大小**记进提交额 —— 14.97 GiB 的
+# w6a8 让已提交 24.40 -> 39.42 GB（+15.03），32B 文本编码器 +14.64，视频 VAE +2.62，
+# 分毫不差；``get_tensor`` 只是建视图（1148 个张量 0.14s 走完，一页都不踩）。
+# 顶穿提交额有两种死法，这台机器上都撞见过：safe_open 直接抛 OSError 1455「页面文件
+# 太小」（用户那轮，报在 UNETLoader）；或者映射"给了"却踩不出页 —— 第一次读就在
+# torch_cpu.dll 里 0xc0000005，**整个服务器进程没了**（加载 A/B 两轮 + 撞墙探针各一次）。
+# 所以一根"节点自己不会读"的线，代价是几 GB 到十几 GB 的提交额，而凶手看着在别处。
+#
+# 现场：样例图里 H3ScriptTranslate 的 enabled=False、model_source=openai_api，
+# ``clip`` 明明是 optional 输入，却仍连着 qwen3vl_8b —— 白占 8.71 GB。整套 H3 int8
+# 模型的映射要 46.11 GB，而空闲时提交上限只有 49.74 GB（18 GB 自动管理的页面文件），
+# 开机后别的程序已经吃掉 ~20 GB。拔掉这根线是**必要**的，但不足以单独救回来：剩下
+# 37.40 GB 加上基线仍然超上限，得把页面文件固定到 64 GB 左右才真有余量。
+#
+# (节点类型, 模型槽位, 判据用的控件名（按 widgets_values 的位置序）, 该接的条件, 人话标签)
+MODEL_WIRING = (
+    ("H3ScriptTranslate", "clip", ("enabled", "model_source"),
+     lambda w: bool(w.get("enabled")) and str(w.get("model_source")) == "local",
+     "「启用英译」+「模型来源=local」才读的文本模型"),
+)
+
+# 加载器类型 → 它的文件名控件（用来报出到底占了多少 GB）
+MODEL_NAME_WIDGET = {
+    "CLIPLoader": "clip_name",
+    "UNETLoader": "unet_name",
+    "VAELoader": "vae_name",
+    "CheckpointLoaderSimple": "ckpt_name",
+    "LoraLoaderModelOnly": "lora_name",
+    "LoraLoader": "lora_name",
+}
+
+# ---------------------------------------------------------------------------
+# 白占内存却什么都不改变的加载器（2026-12-05，第 8 步之后加）
+# ---------------------------------------------------------------------------
+# 强度 0 的 LoRA 不是"省了点算力"，是**纯亏**：`comfy/lora.py:509` 走
+# ``weight *= strength_model``，0 就是恒等；而 `LoraLoaderModelOnly`（nodes.py:761）
+# 对强度 0 **没有任何提前跳过** —— 文件照样 mmap 进提交额（实测本机那个
+# ``pika_h3_flex_ref2va_v1_bf16`` 是 1.82 GiB）。第 8 步现场就是：总开关把
+# LazySwitch 指到"套 LoRA"那一支，而支上的强度写着 0。
+#
+# 但**未选中的那一支根本不执行**：``LazySwitchKJ`` 把 on_false/on_true 声明成
+# ``{"lazy": True}`` 并实现 ``check_lazy_status``（comfyui-kjnodes/nodes/nodes.py:2761），
+# 所以"强度 0"要不要报，取决于开关此刻指向哪一支 —— 不判这一层就会误杀
+# （把"已经用开关绕开"的图判成故障，正是本项目最忌的那种噪声）。
+# (节点类型, 位置序, 必须全为 0 的强度控件)
+# ★ 第二项是**从第 0 格起的真实控件序**，不是只有强度：``_widget_view`` 兜底时按
+#   ``widgets_values[i]`` 对位，序写短一格就会把文件名读成强度 —— 静默错判。
+ZERO_STRENGTH_LOADERS = (
+    ("LoraLoaderModelOnly",
+     ("lora_name", "strength_model"), ("strength_model",)),
+    ("LoraLoader",
+     ("lora_name", "strength_model", "strength_clip"),
+     ("strength_model", "strength_clip")),
+)
+LAZY_SWITCH_TYPES = {"LazySwitchKJ", "LazySwitch"}
+# 只认这两种"值就是那个 bool"的源头；换成别的节点（自定义、表达式）判不准，宁可不报。
+BOOLEAN_CONST_TYPES = {"BOOLConstant", "PrimitiveBoolean"}
+
+
+_size_cache = {}
+
+
+def _model_gib(name):
+    """模型文件的 GiB 大小；找不到返回 None（别的机器/换了文件名）。"""
+    if name in _size_cache:
+        return _size_cache[name]
+    root = os.path.join(_comfy_root(), "models")
+    gig = None
+    for dirpath, _dirs, files in os.walk(root):
+        if name in files:
+            try:
+                gig = os.path.getsize(os.path.join(dirpath, name)) / 2.0 ** 30
+            except OSError:
+                gig = None
+            break
+    _size_cache[name] = gig
+    return gig
+
+
+def _widget_view(node, order):
+    """按位置序取控件值，优先用命名副本（数组会被前端截断/移位）。"""
+    out = {}
+    named = node.get("widgets_values_named")
+    if isinstance(named, dict):
+        for key in order:
+            if key in named:
+                out[key] = named[key]
+    values = node.get("widgets_values") or []
+    for i, key in enumerate(order):
+        if key not in out and i < len(values):
+            out[key] = values[i]
+    return out
+
+
+def model_wiring_problems(data):
+    """返回"模型线白占提交内存"的问题列表。只读图，不读 schema，可离线单测。"""
+    nodes = {n["id"]: n for n in data.get("nodes", []) if isinstance(n, dict)}
+    by_link = {}
+    for link in data.get("links") or []:
+        if isinstance(link, (list, tuple)) and len(link) > 4 and link[0] is not None:
+            by_link[link[0]] = link
+    out = []
+    for node in nodes.values():
+        for ntype, socket, widgets, need, label in MODEL_WIRING:
+            if node.get("type") != ntype:
+                continue
+            inlet = next((s for s in node.get("inputs") or []
+                          if str(s.get("name")) == socket), None)
+            lid = inlet.get("link") if inlet else None
+            wired = bool(lid) and lid in by_link
+            view = _widget_view(node, widgets)
+            wants = need(view)
+            if wired and not wants:
+                src = nodes.get(by_link[lid][1], {})
+                name_key = MODEL_NAME_WIDGET.get(src.get("type"))
+                fname = (_widget_view(src, (name_key,)).get(name_key)
+                         if name_key else None)
+                gig = _model_gib(fname) if fname else None
+                # 用户实测状态是 enabled=True + model_source=openai_api（翻译在跑，只是
+                # 走 API），这时候说"把开关打开"等于没说 —— 该怎么改要看差在哪个开关上。
+                if not view.get("enabled"):
+                    how = u"要真用本地翻译就把「启用英译」打开并把「模型来源」设成 local"
+                else:
+                    how = u"把「模型来源」切成 local（现在是 %r，clip 没人读）" % (
+                        view.get("model_source"),)
+                out.append(
+                    "node %s (%s): %s 现在用不上，但 %r 仍连着 node %s (%s%s) —— "
+                    "safetensors 按整个文件大小占提交内存，这根线白占 %s。"
+                    "拔掉连线（该输入是 optional），或%s。"
+                    % (node.get("id"), ntype, label, socket, src.get("id"),
+                       src.get("type"),
+                       "" if not fname else ", %s" % fname,
+                       "%.2f GB" % gig if gig else "数 GB", how))
+            elif wants and not wired:
+                out.append(
+                    "node %s (%s): %s 用得上，但 %r 没接线 —— 运行到这一步才报错。"
+                    % (node.get("id"), ntype, label, socket))
+    return out
+
+
+def _is_zero(val):
+    """强度控件可能是 int、float、字符串或 None —— 只有**确凿为 0** 才算恒等。"""
+    try:
+        return float(val) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _switch_branch_taken(nodes, by_link, sw):
+    """这个 ``LazySwitch`` 当前会执行哪一支：``'on_true'`` / ``'on_false'`` / None。
+
+    ``switch`` 先看连线（样例图里它是从 ``BOOLConstant`` 拉的），没连才看控件。
+    **取不到判定值就返回 None** —— 判错一支会把一张好图说成故障，也会把真故障
+    压掉，这一层不确定就不报。
+    """
+    inlet = next((s for s in sw.get("inputs") or []
+                  if str(s.get("name")) == "switch"), None)
+    lid = inlet.get("link") if inlet else None
+    src = nodes.get(by_link[lid][1]) if lid in by_link else None
+    if src is not None:
+        if src.get("type") not in BOOLEAN_CONST_TYPES:
+            return None
+        val = _widget_view(src, ("value",)).get("value")
+    else:
+        val = _widget_view(sw, ("switch",)).get("switch")
+    if val is None:
+        return None
+    return "on_true" if val else "on_false"
+
+
+def zero_strength_loader_problems(data):
+    """强度全 0 的 LoRA 加载器：数学上恒等，文件却照样进提交额。
+
+    ``comfy/lora.py`` 里是 ``weight *= strength_model``，0 就是原样；而
+    ``LoraLoaderModelOnly`` 对强度 0 **没有提前跳过** —— 映射照样建（实测本机
+    ``pika_h3_flex_ref2va_v1_bf16`` = 1.82 GiB）。
+
+    ★ 会不会真的执行，取决于上游 ``LazySwitch``：它把 on_false/on_true 声明成
+      ``{"lazy": True}`` 并实现 ``check_lazy_status``，**没选中的那一支根本不跑**。
+      所以必须先看开关此刻指向哪一支，否则就会把"已经用开关绕开"的图判成故障。
+    """
+    nodes = {n["id"]: n for n in data.get("nodes", []) if isinstance(n, dict)}
+    by_link = {}
+    for link in data.get("links") or []:
+        if isinstance(link, (list, tuple)) and len(link) > 4 and link[0] is not None:
+            by_link[link[0]] = link
+
+    taken = {}          # link id -> 这一支会不会被执行；没被开关挡着的一律算"会"
+    for sw in nodes.values():
+        if sw.get("type") not in LAZY_SWITCH_TYPES:
+            continue
+        pick = _switch_branch_taken(nodes, by_link, sw)
+        for slot in ("on_true", "on_false"):
+            inlet = next((s for s in sw.get("inputs") or []
+                          if str(s.get("name")) == slot), None)
+            if inlet and inlet.get("link") is not None:
+                # 开关判不准时记 ``None`` = "不知道"，后面按不执行处理。
+                # 漏报只是少一句提示，误报会让人开始无视整个检查器 —— 不等价。
+                taken[inlet["link"]] = (slot == pick) if pick else None
+
+    out = []
+    for node in nodes.values():
+        for ntype, order, strength_keys in ZERO_STRENGTH_LOADERS:
+            if node.get("type") != ntype:
+                continue
+            view = _widget_view(node, order)
+            got = [view.get(k) for k in strength_keys if k in view]
+            if not got or any(not _is_zero(x) for x in got):
+                continue
+            live = any(taken.get(lid, True)
+                       for o in node.get("outputs") or []
+                       for lid in (o.get("links") or []))
+            if not live:
+                continue
+            fname = view.get(MODEL_NAME_WIDGET.get(ntype, "lora_name"))
+            gig = _model_gib(fname) if fname else None
+            out.append(
+                "node %s (%s): %s 全为 0 = 恒等，但它挂在**会被执行的那一支**上 —— "
+                "%s 仍要整文件 mmap 进提交内存（%s），白付。修法：把上游开关切到不含"
+                "这个 LoRA 的一支（本包的样例图里 ③-3 的 false = 直连），或者把强度"
+                "真的调上去；「先挂着以后用」在这台机器上不是零成本。"
+                % (node.get("id"), ntype, " / ".join(strength_keys),
+                   fname or "LoRA",
+                   "%.2f GB" % gig if gig else "大小未查到"))
+    return out
 
 
 def _comfy_root():
@@ -136,6 +369,11 @@ def check_file(path, schemas, fix=False):
     seen_targets = {}
     for link in links:
         # [id, origin_node, origin_slot, target_node, target_slot, type]
+        # ★ 断开连线时前端把这个槽位写成 ``null`` 而**不缩短数组**（下标就是 link id
+        #   的历史位置）。所以空洞是合法常态，不是故障 —— 不挡这里的话，任何一张
+        #   手工摘过线的图都会在检查器里直接抛 TypeError。
+        if not link:
+            continue
         if len(link) < 5:
             problems.append("link %s is malformed" % (link,))
             continue
@@ -179,7 +417,11 @@ def check_file(path, schemas, fix=False):
                 ntype = new
         schema = schemas.get(ntype)
         if schema is None:
-            continue  # a node from another pack; nothing to compare against
+            # 别家包的节点：没有 schema 就还原不出槽位序，两副本谁对谁错判不了。
+            # ★ 已知盲区 —— 10 步图 node 59 (BlockSparseAttention) 的命名副本长期
+            #   落后于数组，就是因为这一格直接跳过。宁可不报也不瞎猜（见 README
+            #   v31「校验器的边界」），所以**改过别家包的控件后手工对一遍两副本**。
+            continue
 
         # socket types, matched by name because slot order is not stable
         declared = {s.id: s for s in schema["sockets"]}
@@ -285,6 +527,10 @@ def check_file(path, schemas, fix=False):
                     problems.append(
                         "node %s (%s): %s disagrees -- array %r vs named %r"
                         % (node.get("id"), ntype, name, values[i], named[name]))
+
+    # ---- 白占提交内存的模型线（与 schema 无关，单独一条通道）------------
+    problems.extend(model_wiring_problems(data))
+    problems.extend(zero_strength_loader_problems(data))
 
     if fix and fixed:
         with open(path, "w", encoding="utf-8") as fh:

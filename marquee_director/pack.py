@@ -33,7 +33,7 @@ import shutil
 import tempfile
 import time
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 PACK_FORMAT = "marquee-h3-director-pack"
 PACK_VERSION = 1
@@ -114,22 +114,57 @@ def purge_exports(*, keep: str | None = None) -> int:
 
 def _safe_slug(name: str, fallback: str = "pack") -> str:
     """落盘子目录名：只留安全字符，防路径穿越。"""
-    from .common import safe_session_name
+    from .core.naming import safe_session_name
 
     slug = safe_session_name(str(name or ""))
     return slug or fallback
 
 
 def _is_safe_rel(rel: str) -> bool:
-    """zip 成员名必须 ASCII、相对、无 ..。"""
+    """zip 成员名必须 ASCII、相对、无 ..、无 Windows 盘符。"""
     s = str(rel or "").replace("\\", "/").strip()
     if not s or s.startswith("/") or ".." in s.split("/"):
+        return False
+    if PureWindowsPath(s).drive or PureWindowsPath(s).root:
         return False
     return bool(ASCII_PATH_RE.fullmatch(s))
 
 
 def _safe_ext(name: str) -> bool:
     return Path(str(name)).suffix.lower() in ALLOWED_EXTS
+
+
+def _resolve_export_ref(rel, input_root) -> tuple[Path, str]:
+    """把 input 相对引用收敛为根内真实文件，并校验类型与单文件大小。"""
+    raw = str(rel or "").replace("\\", "/")
+    windows = PureWindowsPath(raw)
+    if (not raw or raw.startswith("/") or windows.drive or windows.root
+            or ".." in raw.split("/") or "\x00" in raw):
+        raise PackError("参考图路径必须是 input 内的相对路径：%r" % rel)
+    if not _safe_ext(raw):
+        raise PackError("参考图文件类型不允许：%r" % raw[:80])
+
+    root = Path(os.path.realpath(input_root))
+    src = Path(os.path.realpath(root / raw))
+    try:
+        within = os.path.normcase(os.path.commonpath((str(root), str(src)))) == os.path.normcase(str(root))
+    except (OSError, ValueError):
+        within = False
+    if not within:
+        raise PackError("参考图路径越界（可能经过符号链接）：%r" % raw[:80])
+    # 链接名和目标名都必须在白名单内，避免 .png 别名指向根内任意类型文件。
+    if not _safe_ext(src.name):
+        raise PackError("参考图文件类型不允许：%r" % raw[:80])
+    try:
+        if not src.is_file():
+            raise PackError("参考图 <Picture> 找不到文件：%s" % raw)
+        size = src.stat().st_size
+    except OSError as exc:
+        raise PackError("参考图无法读取：%s（%s）" % (raw, exc)) from exc
+    if size > MAX_SINGLE_FILE:
+        raise PackError("参考图单文件过大（%.1f MB > 上限 %.1f MB）：%s"
+                        % (size / 1e6, MAX_SINGLE_FILE / 1e6, raw[:80]))
+    return src, Path(raw).suffix.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -147,7 +182,7 @@ def storyboard_from_pack_text(text: str, session_name: str = "") -> tuple:
     函数生成。
     """
     from . import prompt_pack as pp
-    from .common import safe_session_name
+    from .core.naming import safe_session_name
 
     segments, meta, _issues = pp.parse_pack(text or "", language="en")
     if not segments:
@@ -180,32 +215,36 @@ def build_pack(*, meta: dict, storyboard: str, script: str = "",
         "refs": {str(k): v for k, v in refs.items()},
     })
 
+    input_root = _input_root()
+    resolved_refs = []
+    for slot, rel in sorted(refs.items(), key=lambda kv: int(kv[0])):
+        slot = int(slot)
+        if slot < 1 or slot > 9:
+            raise PackError("参考图槽位 %d 超出 1-9（ref2va 最多 9 张）。" % slot)
+        src, ext = _resolve_export_ref(rel, input_root)
+        resolved_refs.append((slot, src, ext))
+
     purge_exports()
+    # ★ 2026-12-03：原来只用整秒时间戳，同一秒里连续导出两个 PACK 会得到
+    #   同一个文件名 —— 后一个把前一个覆盖掉（面板"导出两次只拿到一份"），
+    #   并发时更可能写到一半互相踩。纳秒时间戳取低 48 位，肉眼仍是短串。
     name = "%s_%s%s" % (
         _safe_slug(meta.get("script_name") or meta.get("session_name") or "pack"),
-        "%08x" % (int(time.time()) & 0xffffffff), PACK_SUFFIX)
+        "%012x" % (time.time_ns() & 0xffffffffffff), PACK_SUFFIX)
     zip_path = _export_root() / name
 
-    input_root = _input_root()
-    written = []
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(META_NAME, json.dumps(meta, ensure_ascii=False, indent=2))
-        zf.writestr(STORYBOARD_NAME, storyboard or "")
-        if script and str(script).strip():
-            zf.writestr(SCRIPT_NAME, script)
-        for slot, rel in sorted(refs.items(), key=lambda kv: int(kv[0])):
-            slot = int(slot)
-            if slot < 1 or slot > 9:
-                raise PackError("参考图槽位 %d 超出 1-9（ref2va 最多 9 张）。" % slot)
-            src = Path(str(rel))
-            if not src.is_absolute():
-                src = input_root / src
-            if not src.is_file():
-                raise PackError(
-                    "参考图 <Picture %d> 找不到文件：%s" % (slot, rel))
-            ext = src.suffix.lower() or ".png"
-            zf.writestr("%s/Picture%d%s" % (REFS_DIR, slot, ext), src.read_bytes())
-            written.append(slot)
+    try:
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(META_NAME, json.dumps(meta, ensure_ascii=False, indent=2))
+            zf.writestr(STORYBOARD_NAME, storyboard or "")
+            if script and str(script).strip():
+                zf.writestr(SCRIPT_NAME, script)
+            for slot, src, ext in resolved_refs:
+                # ZipFile.write 内部流式拷贝，避免 read_bytes 把大参考图读入内存。
+                zf.write(src, "%s/Picture%d%s" % (REFS_DIR, slot, ext))
+    except Exception:
+        _unlink_quiet(zip_path)
+        raise
     return zip_path
 
 
@@ -295,7 +334,11 @@ def _assemble_pack(root: Path) -> dict:
         meta = json.loads(_read_text(meta_path))
     except ValueError:
         raise PackError("pack.json 不是合法 JSON。")
-    if not isinstance(meta, dict) or meta.get("format") != PACK_FORMAT:
+    if not isinstance(meta, dict):
+        # pack.json 是合法 JSON 但不是对象（``[]`` / ``"x"`` / ``3``）：
+        # 以前这里照样 ``meta.get``，把一个"格式不对"的包报成 AttributeError。
+        raise PackError("pack.json 不是对象（实际是 %s）。" % type(meta).__name__)
+    if meta.get("format") != PACK_FORMAT:
         raise PackError("包格式不是 %s（version=%s）。" % (PACK_FORMAT,
                                                           meta.get("version")))
 

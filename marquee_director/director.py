@@ -57,8 +57,8 @@ The session manifest on disk is unchanged by all of this.
 
 from __future__ import annotations
 
-import gc
 import json
+import math
 import os
 import re
 import time
@@ -67,6 +67,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFont
 
+import comfy.model_management
 import comfy.utils
 from comfy_api.input_impl import VideoFromFile
 from comfy_api.latest import io
@@ -74,27 +75,29 @@ from comfy_api.latest import io
 from . import routes as routes_mod
 from . import session as session_mod
 from . import ref_images as ref_images_mod
+from . import storyboard as storyboard_mod
 from . import video_io
 from . import frames_cache
 from . import wardrobe as wardrobe_mod
-from .common import (
+from . import prompt_pack as prompt_pack_mod
+from .json_io_nodes import write_storyboard
+from .core.grid import (
     FPS,
     MAX_ASPECT_RATIO,
     MAX_LENGTH,
     MIN_ASPECT_RATIO,
     audio_clock_error_ms,
     audio_latent_frames,
-    chain_length,
     describe_aspect_range,
-    evict_dead_loaded_models,
-    generation_length,
     guide_length_up,
-    log,
     nearest_chain_length,
     on_both_clocks,
     seconds_to_frames,
 )
-from .engine import free_between_segments, unload_due, unload_every_int
+from .core.log import log
+from .core import join_plan
+from .engine import (free_between_segments, unload_due, unload_every_int,
+                    DECODE_PASSES, cut_plan_preflight, cut_preflight_note)
 # H3_REFINE 类型定义在这里进：Director 的 refine 口与 H3 二采精修 节点的输出口
 # 必须是同一个 io.Custom 实例，两边各建一个同名字符串也能跑，但那是两份真相。
 from .refine_nodes import H3Refine
@@ -104,12 +107,18 @@ from .face_refine import H3FaceRefine
 from .nodes import (
     H3RenderSegmentNode,
     H3RepairSegmentNode,
-    _images_autogrow,
-    _load_script_image,
+    _identity_vae_only,
+    _render_identity,
     _resolve_seed,
-    _safe_script_handoff,
-    _script_asset,
-    _script_segment,
+)
+from .storyboard import (
+    load_script_image as _load_script_image,
+    parse_asset,
+    prepared_segment,
+    script_name as _storyboard_script_name,
+    segment_images,
+    segment_text,
+    session_name as _storyboard_session_name,
 )
 
 CATEGORY = "ComfyUI_Marquee_Director"
@@ -121,6 +130,13 @@ H3Chain = io.Custom("H3_CHAIN")
 MIN_SHOT_FRAMES = 5
 # Hard floor for a detected shot (borrowed from MiniMaxH3_Director/shot_detect).
 MIN_SEG_FRAMES = 4
+
+# 「最短/最长镜头」的控件默认值。**只在源视频自动切分里参与切点合并**；分镜JSON
+# 模式的段长来自 JSON 本身，这两个数一个字都不起作用 —— 但它们照样被
+# ``validate_inputs`` 校验，于是"填了不生效"是静默的（F9）。默认值抽出来是因为
+# 下面的可见性判据要问"用户有没有动过旋钮"，写两份数字必然漂移。
+DEFAULT_MIN_SHOT_SECONDS = 1.0
+DEFAULT_MAX_SHOT_SECONDS = 15.0
 
 # Reference images: MiniMaxH3ReferenceToVideo takes at most 9 (<Picture 1..9>).
 # 单一来源放在 ref_images 模块（对齐 ComfyUI_MiniMaxH3_Director 的约定）。
@@ -183,9 +199,26 @@ def _canvas_note(info, settings):
     got = width / float(height)
     if abs(got - want) < 0.02:
         return ""
+    # ★ 建议必须指向**真正生效**的那个旋钮（2026-12-04 实测）：画布优先级是
+    #   「导演节点 > 源视频 > H3 链路设置」，而这句话以前无条件写"改 H3 链路设置"。
+    #   导演节点填了宽高时那条建议是假的 —— 用户照着改上游，成片一像素都不变。
+    #   ``canvas_origin`` 由 ``_resolve_canvas`` 写进 settings，这里只读。
+    origin = str(settings.get("canvas_origin") or "")
+    if origin == "导演节点":
+        knob = ("要改画幅请改 PACK 剧本头部的 Aspect 行；要改画布请改「导演节点」上的"
+                "输出宽高 —— 它压过「H3 链路设置」的 width/height，上游的"
+                "「画布分辨率」此时不生效。")
+    elif origin == "源视频":
+        knob = "要改画幅请改 PACK 剧本头部的 Aspect 行；要改画布请改源视频的画幅，" \
+               "或在「导演节点」上填输出宽高压过它。"
+    else:
+        knob = "要改画幅请改 PACK 剧本头部的 Aspect 行；要改画布请改「H3 链路设置」" \
+               "的 width/height。"
     return ("PACK 画幅 %s（%.3f）与画布 %d×%d（%.3f）不一致 —— "
-            "成片会是后者，要改请改「H3 链路设置」的 width/height。"
-            % (aspect, want, width, height, got))
+            "成片会是后者，而 PACK 头部那行「Aspect / 画幅」是**照原文喂给模型**的，"
+            "模型按横屏构图、画布按竖屏出像素，两边都拿不到自己那一份。"
+            "二选一改：改画幅文字以匹配成片，或改画布以匹配画幅。%s"
+            % (aspect, want, width, height, got, knob))
 
 
 def _aspect_label(ratio):
@@ -295,6 +328,21 @@ def _resolve_canvas(settings, want_width, want_height, asset=None):
     else:
         width, height, origin = upstream_w, upstream_h, "H3 链路设置"
 
+    # ★ 覆盖必须说出来（2026-12-04 实测）：优先级是「导演节点 > 源视频 > 链路设置」，
+    #   而上游那个「画布分辨率（→⑤-9 生效）」的节点标题写的就是"生效"。导演节点
+    #   一旦填了宽高，上游选什么都不生效，报告里只有一句"导演节点指定，压过上游"，
+    #   用户看不出**该去哪个节点改**。实测工作流上游给 480×864、导演节点填 544×960，
+    #   成片是 544×960，而开工检查还在教用户"要改请改 H3 链路设置的 width/height"。
+    #   只在两边**真的不一样**时播报：上游没接、或两边一致（仓库工作流就是 0×0）时
+    #   notes 仍为空，既有工作流升级后行为逐比特不变。
+    if (origin == "导演节点" and upstream_w and upstream_h
+            and (upstream_w, upstream_h) != (width, height)):
+        # 报告里这一行会带上「画布   」前缀，所以文案自己不要再以"画布"开头。
+        notes.append(
+            "%d×%d 来自「导演节点」的输出宽高，压过了「H3 链路设置」上游给的 "
+            "%d×%d —— 上游的「画布分辨率」此时不生效。要让上游生效，把导演节点上的"
+            "输出宽高清空（0×0）。" % (width, height, upstream_w, upstream_h))
+
     if not (width and height):
         raise ValueError(
             "画布尺寸无效：H3 链路设置 没给到宽高（width=%r height=%r），"
@@ -329,6 +377,53 @@ def _pool_labels(slots, ref_classify):
     用槽号当键。实现已下放到 ``ref_images.slot_labels``。
     """
     return ref_images_mod.slot_labels(slots, ref_classify)
+
+
+def _ref_classify_mode_note(ref_classify):
+    """``ref_classify`` 里的 ``mode`` 字段是**空实现** —— 用了就要说出来。
+
+    ★ 2026-12-04 实测：正在渲的工作流把八行都写成
+      ``{"slot":1,"kind":"","name":"","mode":"auto"}``，而
+      ``ref_images.slot_labels`` **只读 ``kind`` 与 ``name``，从不看 ``mode``**。
+      也就是说 ``mode:"auto"`` 既不会自动分类，也不会报错 —— 用户以为"自动识别
+      角色/场景"已经开了，实际上什么都没发生，而日志里一句都没有。
+
+      这和本轮查出的另外两处是同一类病：**一个不生效的旋钮，一声不吭**。
+      这里只播报，不实现自动分类（那要引模型、会改缓存键，超出"克制改动"的边界）。
+    """
+    text = str(ref_classify or "").strip()
+    if not text:
+        return ""
+    try:
+        import json
+        rows = json.loads(text)
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(rows, list):
+        return ""
+    modes = sorted({str(row.get("mode") or "").strip().lower()
+                    for row in rows if isinstance(row, dict)} - {""})
+    if not modes:
+        return ""
+    # ★ 2026-12-09：前端的 autoKind() 已经把自动识别结果**写进 kind 了**
+    #   （运行中工作流：slot1/2/4 kind="人物"、slot3 kind="场景"，mode 仍是 "auto"）。
+    #   后端 slot_labels 只读 kind —— 那些行其实**已经生效**，再报"mode 不生效"
+    #   是前后端口径不一致造成的假警告，用户按提示去手填反而把自动结果改坏。
+    #   只有 mode 非空**且 kind 仍空**才是真没生效（老工作流 / 前端没跑过自动识别）。
+    unresolved = sorted({
+        str(row.get("mode") or "").strip().lower()
+        for row in rows
+        if isinstance(row, dict)
+        and str(row.get("mode") or "").strip()
+        and not str(row.get("kind") or "").strip()
+    })
+    if not unresolved:
+        return ""
+    return ("参考图分类的 mode=%s 有 %d 行**不生效**（这些行的 kind 是空的）："
+            "本包只认 kind / name，不会根据 mode 自动识别哪张是人物、哪张是场景。"
+            "请在「参考图分类」里直接给这些行填 kind 与 name；"
+            "角色/场景对不对得上由开工检查另报。"
+            % ("、".join(unresolved), len(unresolved)))
 
 
 def _check_ref_slots(info, shots, slots, warnings):
@@ -398,6 +493,21 @@ def _check_ref_slots(info, shots, slots, warnings):
     return info
 
 
+def _emit_start_warnings(info, warnings):
+    """关键配置异常必须在采样前进入日志；最终报告在异常退出时根本到不了用户。
+
+    最终报告仍沿用原 warnings 列表；这里只把 PACK 画幅对账补进去并统一打印，
+    不改变是否渲染，也不改变任何工作流输入。
+    """
+    canvas = str((info or {}).get("canvas_note") or "").strip()
+    if canvas:
+        note = "⚠ " + canvas
+        if note not in warnings:
+            warnings.append(note)
+    for note in warnings[:20]:
+        log("开工检查：%s", note)
+
+
 def _pack_info_block(info):
     """运行报告里的 PACK 段：五项概要 + 画布对账。"""
     if not isinstance(info, dict):
@@ -434,9 +544,32 @@ def _pack_info_block(info):
 CANVAS_STRIDE = ref_images_mod.CANVAS_STRIDE
 
 REF_SIZE_MATCH = "match"
-REF_SIZE_MAX = "max"          # 历史选项：显式关闭缩放（不在下拉里，但老工作流存过）
+REF_SIZE_MAX = "max"          # 强参考口径：交给核心按 2048 **短边**缩放（只降不升）
 # match = follow the output canvas; the rest are long-edge presets (px).
-REF_SIZE_OPTIONS = [REF_SIZE_MATCH, "512", "768", "1024", "1536"]
+# ★ 2026-12-04：把 ``max`` 放进下拉。它一直就在代码路径里（``_ref_edge_limit``
+#   认它、老工作流也存过它），但面板上选不到 —— 而 ComfyUI 核心
+#   ``MiniMaxH3ReferenceToVideo`` 的 tooltip 明确写着 "max uses the reference
+#   pipeline's 2048px short edge **for best identity fidelity**"。用户要"强参考图"，
+#   唯一真正加强约束的口径却只能手写，这是面板的缺口，不是模型的缺口。
+#   代价也如实写进 tooltip：参考 token 每一步都要带上，显存和时间成倍涨。
+REF_SIZE_OPTIONS = [REF_SIZE_MATCH, "512", "768", "1024", "1536", REF_SIZE_MAX]
+
+# 剧本声明"这是场景参考"、但图里纯色背景占比超过这条线 → 判定为接错（白底人物图）。
+# 实测 2026-12-04：三张 2048×1088 的白底四视图落在 0.40–0.55，1536×2720 的实拍
+# 卧室场景是 0.00 —— 两者差一个量级，0.25 这条线离两边都足够远。
+_WHITE_BG_SCENE_LIMIT = 0.25
+# 核心 comfy_extras/nodes_minimax_h3.py 里的 ``REF_IMAGE_SHORT_EDGE = 2048``：
+# "max" 口径真正作用的**短边**上限（只降不升）。这里照抄常量而不是 import ——
+# 核心文件会随 Desktop 更新被还原，插件不能依赖它的内部符号（同 CANVAS_STRIDE
+# 当初的教训，只是那个我们已经收敛进 ref_images 单一来源）。
+REF_IMAGE_SHORT_EDGE = 2048
+# ``_ref_budget_notes`` 的四类诊断，按这个顺序播报告警（先说约束弱，再说方向，
+# 再说拼贴被当内容，最后才说 max 的代价 —— 前三条是"你现在的问题"，第四条是
+# "换方案的成本"）。
+# ★ 第 32 轮加 ``collage``：它原先埋在 ``cross_axis`` 的文案里，而那一档要
+#   ``mismatch >= 1.8`` 才进 —— 四视图板 1.88 喂 736×416（1.77）只有 1.06 倍，
+#   永远进不来，于是"整块白板被渲成首帧"这件事一个字都没报。见该档文档。
+REF_BUDGET_KINDS = ("low_detail", "cross_axis", "collage", "max_cost")
 
 SOURCE_JSON = "分镜JSON"
 SOURCE_VIDEO = "源视频自动切分"
@@ -455,58 +588,19 @@ def _source_mode(value) -> str:
 # JSON helpers
 # ---------------------------------------------------------------------------
 def _strip_fences(text: str) -> str:
-    """Trim ```json ... ``` or leading prose so JSON parsers see a clean object."""
-    raw = (text or "").strip()
-    if not raw:
-        return raw
-    start = raw.find("{")
-    if start < 0:
-        return raw
-    return raw[start:]
+    return storyboard_mod.strip_fences(text)
 
 
 def _clean_shot_json(shots_json):
-    """Validate / canonicalise a Ref2VA-Auto-compatible JSON in one place."""
-    text = _strip_fences(shots_json)
-    if not text:
-        return {"duration": 0, "shots_info": []}
-    try:
-        return _script_asset(text)
-    except ValueError:
-        pass
-    import json
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise ValueError("分镜资产结果JSON无法解析：%s" % exc) from exc
-    if not isinstance(data, dict):
-        raise ValueError("分镜资产结果JSON必须是 JSON 对象。")
-    return data
+    return parse_asset(shots_json, require_shots=False)
 
 
 def _session_name_from(data, fallback):
-    """Widget wins when it is non-empty; otherwise fall back to the JSON.
-
-    返回的是**版本名**（落盘第二层）。剧本名（第一层）由
-    :func:`_script_name_from` 单独取 —— 以前这两个身份挤在一个字符串里，
-    目录就只能是一层 ``h3_continuous/<会话名>/``。
-    """
-    name = str(fallback or "").strip()
-    if name:
-        return name
-    # ``or ""`` 而不是兜到 "my_chain"：留空交给 session.resolve_session_dir
-    # 统一处理（它知道怎么配剧本名、怎么排自动版本号）。以前这里私藏一个
-    # 兜底名，存档节点那边是另一个兜底名，同一份剧本于是分居两个目录。
-    return str(data.get("session_name") or data.get("session") or "")
+    return _storyboard_session_name(data, fallback)
 
 
 def _script_name_from(data, fallback=""):
-    """剧本名（落盘第一层文件夹）：控件优先，其次分镜 JSON 里的 script_name / project。"""
-    name = str(fallback or "").strip()
-    if name:
-        return name
-    return str(data.get("script_name") or data.get("project")
-               or data.get("项目") or "")
+    return _storyboard_script_name(data, fallback)
 
 
 def _json_dumps(data) -> str:
@@ -576,27 +670,20 @@ def _infer_task(images, videos=None) -> str:
 # ---------------------------------------------------------------------------
 # VRAM hygiene (borrowed from MiniMaxH3_Director/director/vram_cleanup.py)
 # ---------------------------------------------------------------------------
-# 实现已下沉到 common：engine 的段间清理也要用它，而 engine 不能 import
+# 实现已下沉到 h3/vram.py：engine 的段间清理也要用它，而 engine 不能 import
 # director（会成环）。这里保留旧名，调用点不用改。
-_evict_dead_loaded_models = evict_dead_loaded_models
+def _throw_if_interrupted():
+    """段间检查队列取消。
 
-
-def cleanup_segment_vram(unload_models: bool = False) -> None:
-    """Release what a finished segment still holds."""
-    gc.collect()
-    try:
-        # ★ 卸载（含"是否连内存一起清"的护栏）统一交给 engine.free_between_segments，
-        #   这里只补一段收尾的 gc + soft_empty_cache。
-        #   以前这里自己写了一套 mm.unload_all_models() + cleanup_models()，
-        #   没有内存护栏 —— 链尾那一次卸载同样可能把机器拖进重装死锁。
-        free_between_segments(unload_models)
-        import comfy.model_management as mm
-
-        _evict_dead_loaded_models()
-        gc.collect()
-        mm.soft_empty_cache()
-    except Exception as exc:                                     # pragma: no cover
-        log("director: VRAM cleanup skipped (%s)", exc)
+    ★ 用 getattr 取而不是直接 ``comfy.model_management.throw_...()``：这个函数是
+      较新版本才有的，而离线回归把 ``comfy`` 换成了只带 utils 的桩；直接属性
+      访问会让"段间取消"这一行在旧 ComfyUI / 测试里变成 AttributeError ——
+      取消是锦上添花，不能反过来把渲染本身弄崩。
+    """
+    fn = getattr(getattr(comfy, "model_management", None),
+                 "throw_exception_if_processing_interrupted", None)
+    if fn is not None:
+        fn()
 
 
 # ---------------------------------------------------------------------------
@@ -612,34 +699,7 @@ def _shot_windows(shot, index, total, default):
 
     ``hard_cut`` 两个窗口都归零：硬切段既不回放上一段，也不给下一段留锚点。
     """
-    if isinstance(shot, dict) and shot.get("hard_cut"):
-        return 0.0, 0.0
-    default = max(0.0, float(default or 0.0))
-
-    def _read(key):
-        if not isinstance(shot, dict):
-            return None
-        raw = shot.get(key)
-        if raw is None:
-            return None
-        try:
-            return max(0.0, float(raw))
-        except (TypeError, ValueError):
-            return None
-
-    replay = _read("replay_in")
-    tail = _read("tail_out")
-    # 兼容只有 handoff_seconds 的老 JSON：它标的是段标题里的 +1.6（= 回放），
-    # 首段写 0 就说明没有段首回放，别拿全局缺省值去补。
-    if replay is None and tail is None:
-        legacy = _read("handoff_seconds")
-        if legacy is not None and legacy > 0:
-            replay = legacy
-    if replay is None:
-        replay = 0.0 if index == 0 else default
-    if tail is None:
-        tail = 0.0 if index >= total - 1 else default
-    return max(0.0, replay), max(0.0, tail)
+    return storyboard_mod.shot_windows(shot, index, total, default)
 
 
 def _shot_plan(seconds, replay_in=0.0, tail_out=0.0,
@@ -662,51 +722,8 @@ def _shot_plan(seconds, replay_in=0.0, tail_out=0.0,
     剧本里没有，模型只能自由发挥 → 成片"乱说话"），末段又因为 ``is_last``
     把回放归零、少生成 1.6 秒（提示词时间码写到 8.6s 却只给 7s，动作被挤压）。
     """
-    length = chain_length(seconds_to_frames(seconds))
-    # 回放要的是「至少 1.6 秒」，所以向上对齐到 17k+5：1.6s = 38 帧向下取是
-    # 22 帧（0.92s），等于把规范要求的回放窗口砍掉一半。向上取到 39 帧
-    # （1.625s）才能完整保留，而且这个值传给 H3RenderSegment 后再被
-    # guide_length 截断也不会掉帧。
-    replay = _safe_script_handoff(seconds, replay_in, False)
-    replay_frames = guide_length_up(seconds_to_frames(replay)) if replay else 0
-    if replay_frames:
-        replay = replay_frames / float(FPS)
-
-    tail = _safe_script_handoff(seconds, tail_out, False) if tail_out else 0.0
-    tail_frames = guide_length_up(seconds_to_frames(tail)) if tail else 0
-    if tail_frames:
-        tail = tail_frames / float(FPS)
-    # 锚点不能吃掉整段：留不出新增内容就干脆不留
-    if tail_frames >= length:
-        tail, tail_frames = 0.0, 0
-
-    gen_seconds = float(seconds)
-    if duration_is_new_content and replay:
-        gen_seconds = min(gen_seconds + float(replay), 15.0)
-    requested = seconds_to_frames(gen_seconds)
-    # ★ 段长走双时钟网格（39+51n），不是 17k+5：段长不落在 3 的倍数上时，
-    #   模型的音频潜在只能四舍五入，段内音画差最多 12.5 ms，且每段同号
-    #   逐段累积。``replay_frames`` / ``tail_frames`` 走的仍是
-    #   ``guide_length_up``（17k+5）—— 那是**锚点窗口**，1.6s → 39 帧已经
-    #   同时在两张网格上，不需要也不应该被抬到 90 帧。
-    frames = chain_length(requested)
-    new_frames = max(0, frames - replay_frames)
-    return {
-        "replay_in": replay,
-        "replay_frames": replay_frames,
-        "tail_out": tail,
-        "tail_frames": tail_frames,
-        # 旧字段名保持可用：报告与缓存判定都还在读它
-        "handoff": replay,
-        "handoff_frames": replay_frames,
-        "handoff_raised": bool(replay_frames) and abs(
-            replay - float(replay_in or 0.0)) > 0.001,
-        "gen_seconds": gen_seconds,
-        "requested_frames": requested,
-        "frames": frames,
-        "new_frames": new_frames,
-        "new_seconds": new_frames / float(FPS),
-    }
+    return storyboard_mod.shot_plan(
+        seconds, replay_in, tail_out, duration_is_new_content)
 
 
 def _rebase_disk_progress(done_indices, done_count, start_index, total):
@@ -731,7 +748,7 @@ def _rebase_disk_progress(done_indices, done_count, start_index, total):
             max(0, min(total, count - start)))
 
 
-def _why_not_reused(sess, manifest, index, plan, prompt, resolved_seed):
+def _why_not_reused(sess, manifest, index, plan, prompt, resolved_seed, vae=None):
     """断点续渲：这一段**为什么**不会被复用？返回一句人话，或 None（应当能复用）。
 
     ★★ 只用**已经记录在 manifest 里的事实**做对账，不重算缓存键（2026-09-20 第 44 轮）。
@@ -757,11 +774,41 @@ def _why_not_reused(sess, manifest, index, plan, prompt, resolved_seed):
             # 当成"没有记录"报，别把 None 当成"段长 None"去跟 277 比。
             return "manifest 第 %d 段的记录是空的" % (index + 1)
         if rec.get("recovered"):
-            # 磁盘补齐的记录没有原始键，只能靠"链条是否还完整"判定
-            return None if sess.resume_intact else (
-                "manifest 缺第 %d 段的原始缓存键（靠磁盘补齐），"
-                "而本次已经重渲过更早的段 —— 链条断了，后面的段必须跟着重渲"
-                % (index + 1))
+            # 磁盘补齐的记录没有原始键，只能靠"链条是否还完整"判定。
+            # ★ 2026-12-05：还得看段长与渲染身份 —— ``Session.cached`` 现在对补齐
+            #   记录也做这两项对账（见那边注释），这里必须同口径，否则面板会对着
+            #   一段正在重渲的段说"没理由，可以复用"，正是本函数最不该犯的错。
+            if not sess.resume_intact:
+                return ("manifest 缺第 %d 段的原始缓存键（靠磁盘补齐），"
+                        "而本次已经重渲过更早的段 —— 链条断了，后面的段必须跟着重渲"
+                        % (index + 1))
+            try:
+                _len = int(rec.get("length") or 0)
+                _want = int(plan["frames"] or 0)
+            except (TypeError, ValueError):
+                _len = _want = 0
+            # ★ 2026-12-05（第 7 轮）：**没探出来**（unknown）和**探出 0** 必须由这里
+            #   区分开 —— ``Session.cached`` 对补齐记录的 unknown 已经判不命中，本函数
+            #   不同口径的话，面板会对着一段"总长算不出来 / 接缝不知道裁几帧"的段说
+            #   "没理由，可以复用"。
+            try:
+                _need_tail = int(plan.get("tail_frames") or 0) > 0
+            except (TypeError, ValueError):
+                _need_tail = False
+            if rec.get("length_unknown") or (_need_tail and rec.get("tail_unknown")):
+                return ("manifest 缺第 %d 段的原始缓存键（靠磁盘补齐），而盘上那个文件的"
+                        "帧数/交接窗**没探出来**（不是 0 帧）—— 拼接算不出总长、接缝不知道该"
+                        "裁几帧，不能按 0 交付，重渲这一段" % (index + 1))
+            if _len and _want and abs(_len - _want) > session_mod.RECOVERED_LENGTH_SLACK:
+                return ("manifest 缺第 %d 段的原始缓存键（靠磁盘补齐），而段长对不上："
+                        "盘上 %d 帧 / 本次规划 %d 帧 —— 分镜改过，这段是另一个剧本的"
+                        "产物，必须重渲" % (index + 1, _len, _want))
+            _render_now = _render_identity(vae)
+            if rec.get("render") != _render_now:
+                return ("manifest 缺第 %d 段的原始缓存键（靠磁盘补齐），且渲染代码身份"
+                        "对不上（记录 %s / 当前 %s）—— 重渲一次以套用到新的解码/编码路径"
+                        % (index + 1, rec.get("render") or "(无从推断)", _render_now))
+            return None
         diffs = []
         if rec.get("length") != plan["frames"]:
             diffs.append("段长 %s → %s 帧" % (rec.get("length"), plan["frames"]))
@@ -773,6 +820,16 @@ def _why_not_reused(sess, manifest, index, plan, prompt, resolved_seed):
         #   等于修复白做（而且重渲回去的还是同一个坏结果）。
         if not rec.get("reseeded") and rec.get("seed") != resolved_seed:
             diffs.append("种子 %s → %s" % (rec.get("seed"), resolved_seed))
+        # ★ 只有种子不同 ≠ 这段要重烧：渲染节点会沿用记录种子把它复用掉
+        #   （``session.RESUME_ADOPT_SEED``，那边是拿最终命中用的同一个谓词实测过
+        #   才领回的）。这里必须同口径，否则日志会对着一段**正在被复用**的段说
+        #   "本次不复用 —— 缓存键对不上：种子 X → Y"，用户于是去点全部渲染，
+        #   把整条链重烧一遍（2026-12-05 实测正是这条路径，白烧约 30 分钟）。
+        if (diffs and len(diffs) == 1 and diffs[0].startswith("种子 ")
+                and session_mod.RESUME_ADOPT_SEED):
+            log("segment %d: 只有种子不同 —— 断点续渲沿用已渲段的记录种子，本段复用、"
+                "不重烧（要按新种子重拍请用全部渲染）。", index + 1)
+            diffs = []
         old_prompt = str(rec.get("prompt") or "")
         if old_prompt and old_prompt.strip() != str(prompt or "").strip():
             diffs.append("提示词变了（%d → %d 字符）"
@@ -780,6 +837,27 @@ def _why_not_reused(sess, manifest, index, plan, prompt, resolved_seed):
         if diffs:
             return ("缓存键对不上：" + "；".join(diffs)
                     + "（参考图内容/尺寸、画布宽高、采样器等变化也会走这条）")
+        # ★ 键的每一项成分都对得上，这一段却仍然不会被复用 —— 渲染代码自身换了
+        #   （解码路数 / tile 几何 / 段编码 GOP），或者**解码器换了另一份权重**。必须
+        #   单独报出来：本函数的契约是「返回 None = 应当能复用」，漏掉这一层就等于
+        #   面板对着一条正在重渲的段说"没理由，可以复用"（2026-12-02 花屏修不掉时最想
+        #   看的就是这句话）。
+        render_now = _render_identity(vae)
+        _old_render = str(rec.get("render") or "")
+        if rec.get("render") != render_now:
+            if _old_render and "vae:" not in _old_render:
+                return ("缓存键一致，但记录里**没有 VAE 身份**（%s）—— 无从对账这段是"
+                        "哪份解码权重解出来的，按重渲处理（换了 VAE 之后第一次续渲"
+                        "必然走这里；此后每条新记录都带身份，自动维持一致）"
+                        % _old_render)
+            if _identity_vae_only(_old_render, render_now):
+                return ("缓存键一致，但这段是**另一份视频 VAE 权重**解出来的"
+                        "（记录 %s / 当前 %s）—— 解码器换了，旧段必须重渲；"
+                        "加步数、换参考图尺寸都改不了它"
+                        % (_old_render, render_now))
+            return ("缓存键一致，但这段是**旧版渲染代码**烧出来的（记录 %s / 当前 %s）"
+                    "—— 重渲一次以套用到新的解码/编码路径"
+                    % (_old_render or "(旧记录无此字段)", render_now))
         return None
     except Exception as exc:
         # ★ 不能静默 return None。本函数的约定是「返回 None = 应当能复用」，
@@ -812,6 +890,53 @@ def _repair_reseed(settings, index):
     return (base * 1103515245 + 12345) % (1 << 63)
 
 
+def _ref_size_conflict_note(own_mode, settings):
+    """两个同名「参考图尺寸」控件打架时的那句告警；一致 / 缺一边就返回空串。
+
+    ★ 这两个控件各管一段，谁也管不了谁（2026-12-04 实测）：
+
+    * **导演节点**上的这个 → ``_ref_edge_limit`` → **本包**那道预缩放（长边封顶）；
+    * **「H3 链路设置」**上的那个（``settings["ref_image_size"]``）→ 原样传给核心
+      ``MiniMaxH3ReferenceToVideo`` → 核心拿到图之后的**第二次**缩放，且**只降不升**。
+
+    所以导演节点先压下去之后，链路设置改成 max 也救不回来。实测 2048×1088 的四视图、
+    画布 544×960：链路设置=max、导演节点=match，实际进模型仍是 **960×512**（= match
+    的结果），用户设的 max 完全是死的，而日志里此前一句都没有 —— 用户只能反复调一个
+    不生效的旋钮。
+
+    仓库工作流两边都是 match，上游没接时 ``settings`` 里也没有这个键，两种情况都返回
+    空串：既有工作流升级后行为逐比特不变。
+    """
+    chain = str((settings or {}).get("ref_image_size") or "").strip()
+    own = str(own_mode or "").strip()
+    if not chain or not own or chain.lower() == own.lower():
+        return ""
+    if own.lower() == REF_SIZE_MATCH:
+        return ("参考图尺寸不一致：导演节点=%s、「H3 链路设置」=%s —— 实际生效的是"
+                "**%s**。导演节点会先把参考图长边压到画布长边，核心那一缩只降不升，"
+                "链路设置上的 %s 救不回来。要真的用 %s，把**导演节点**上的"
+                "「参考图尺寸」也改成 %s（代价是显存与时间）。"
+                % (own, chain, own, chain, chain, chain))
+    return ("参考图尺寸不一致：导演节点=%s、「H3 链路设置」=%s —— 导演节点不预缩，"
+            "但核心会按链路设置的 %s 把参考图压到画布面积，实际效果等同 %s，"
+            "多花的显存与时间换不来细节。要真的用 %s，把**「H3 链路设置」**上的"
+            "「参考图尺寸」也改成 %s。"
+            % (own, chain, chain, chain, own, own))
+
+
+def _ref_mode_text(mode):
+    """把控件值归一化成可比较的小写文本（``_ref_edge_limit`` 与有效尺寸共用一套）。
+
+    JSON 往返会把 ``"512"`` 变成 ``512.0``、把布尔 ``True`` 变成 ``"true"``；归一化只为
+    让**合法预设**能被认出来，认不出的由调用方决定怎么回落。
+    """
+    if isinstance(mode, bool):
+        return str(mode).lower()
+    if isinstance(mode, (int, float)) and float(mode).is_integer():
+        return str(int(mode))
+    return str(mode if mode is not None else REF_SIZE_MATCH).strip().lower()
+
+
 def _ref_edge_limit(mode, settings):
     """Long-edge cap for reference images, or None when there is nothing to fit.
 
@@ -835,12 +960,8 @@ def _ref_edge_limit(mode, settings):
     """
     # 数字形态先归一化：JSON 往返会把 "512" 变成 512.0，布尔 True 会变成 "true"。
     # 归一化只为了让**合法预设**能被认出来；认不出的照旧回落 match。
-    if isinstance(mode, bool):
-        text = str(mode).lower()
-    elif isinstance(mode, (int, float)) and float(mode).is_integer():
-        text = str(int(mode))
-    else:
-        text = str(mode if mode is not None else REF_SIZE_MATCH).strip().lower()
+    # （同一套归一化也在 ``_ref_effective_size`` 里用，两处口径必须一致。）
+    text = _ref_mode_text(mode)
     if text == REF_SIZE_MATCH:
         return _canvas_ref_limit(settings)
     if text == REF_SIZE_MAX:
@@ -891,7 +1012,196 @@ def _fit_ref_image(image, max_edge):
     return resized, True, (width, height), (new_w, new_h)
 
 
-def _prepare_ref_images(images, mode, settings, labels=None):
+def _ref_effective_size(size, mode, settings):
+    """复刻核心 ref2va 对参考图做的**最后一次**缩放，返回真正进模型的 ``(w, h)``。
+
+    ``_fit_ref_image`` 只算到我们把图交给 conditioning 之前那一步。核心
+    ``MiniMaxH3ReferenceToVideo.execute`` 拿到 ``ref_image_size`` 之后还会再缩一次
+    （``match`` 按生成面积、其余按 2048 **短边**，都只降不升），再对齐到 32。
+    报告里只写我们这一步的尺寸，用户就看不见模型实际拿到多少像素 —— 而
+    「参考约束弱、人物和光线对不上参考图」恰恰发生在这一缩上。
+
+    与核心同源的字面量（``CANVAS_MULTIPLE=32``、``REF_IMAGE_SHORT_EDGE=2048``）
+    在这里按常量复刻而不是 import：核心文件会被 Desktop 更新还原，插件不能
+    依赖它的内部符号，只能把口径抄过来并在注释里点名出处。
+    """
+    try:
+        width, height = int(size[0]), int(size[1])
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None                  # 空批次 / Mock / 坏元组：诊断代码绝不拖垮渲染
+    if width <= 0 or height <= 0:
+        return None
+    try:
+        canvas_area = int(settings.get("width") or 0) * int(settings.get("height") or 0)
+    except (AttributeError, TypeError, ValueError):
+        canvas_area = 0
+    # ★ 这里**故意不做归一化**：核心写的是 `if ref_image_size == "match"`，
+    #   严格区分大小写、也只认这一个字符串。我们若把 "MATCH" 或 1 当成 match，
+    #   算出来的"进模型"尺寸就和真实值不符（核心那支会落到 2048 短边）。
+    #   `_ref_edge_limit` 那边要的是"宽容回落"，这边要的是"如实预测"，口径不同。
+    if mode == REF_SIZE_MATCH and canvas_area > 0:
+        scale = min(1.0, math.sqrt(canvas_area / float(width * height)))
+    else:
+        scale = min(1.0, REF_IMAGE_SHORT_EDGE / float(min(width, height)))
+    def snap(value):
+        return max(CANVAS_STRIDE, int(round(value * scale / CANVAS_STRIDE)) * CANVAS_STRIDE)
+    return snap(width), snap(height)
+
+
+def _ref_size_note(mode, settings, shows_eff=True):
+    """报告头部那句"参考图尺寸到底怎么算的"。口径写清，用户才知道要改什么。
+
+    旧文案统一写「长边 ≤ X」，而 ``max`` 的 ``X`` 是 ``None`` → 打成"不限"。
+    实际上 max 只是**本包**不缩，核心仍会按 2048 短边往下压；写成"不限"会让人
+    以为参考图原封不动进了模型，从而完全忽略"进模型"那一列的真实损失。
+
+    ``shows_eff`` 决定 match 那句要不要指「进模型」列：本包已把长边压到画布长边，
+    面积通常不再超，核心那一缩就是**恒等**的（实测 2048×1088 → 交付 864×448 →
+    进模型仍是 864×448）。此时 ``_ref_line`` 不印第三列，头部却写"见下表「进模型」"
+    就是空头支票（2026-12-04 自查发现），所以按实际会不会出现来说话。
+    """
+    text = _ref_mode_text(mode)
+    limit = _canvas_ref_limit(settings)
+    if text == REF_SIZE_MATCH:
+        return "（本包长边 ≤ %s；核心 match 再按画布面积缩一次%s）" % (
+            limit if limit else "不限",
+            "，见下表「进模型」" if shows_eff else "，未再缩则不单列")
+    if text == REF_SIZE_MAX:
+        return "（本包不缩放；核心按 %d **短边**缩，只降不升 —— 强参考口径，慢且吃显存）" % (
+            REF_IMAGE_SHORT_EDGE)
+    if text in [opt.lower() for opt in REF_SIZE_OPTIONS]:
+        return "（长边 ≤ %s；核心已无需再缩）" % text
+    return "（非法值，已按 %s 处理）" % REF_SIZE_MATCH
+
+
+def _ref_budget_notes(label, size, mode, settings, image=None, multiview=None):
+    """参考图"进模型到底还剩多少像素"的告警。返回 ``[(类别, 文案)]``，没问题就是空表。
+
+    类别有四种 —— ``low_detail``（有效短边不够）、``cross_axis``（横竖方向对不上）、
+    ``collage``（多格拼贴 + 拆分关着）、``max_cost``（选了 max，token 代价）。
+    调用方按类别合并，N 张同类只播一条，
+    免得 4 张参考图刷出 8 行警告把真正的问题埋掉。
+
+    2026-12-04 实测 PROJECT_NAME：三张参考图都是 **2048×1088 的横向四视图拼图**，
+    画布却是 **480×864 竖屏**，``ref_image_size`` 是 ``match``。按面积缩放后每张
+    参考图进模型只剩 **864×448**，四视图每格约 216×448 —— 脸只有一百来像素。
+    提示词又写着「all light and colour follow <Picture 3>」，而 3 号槽接的是
+    另一张人物图。于是参考约束既没绑住场景、也没绑住细节，成片表现就是
+    用户说的「画质差 + 光线不稳定」。这些在日志里此前完全看不出来。
+
+    ``image``（第 31 轮加，可选）：这张参考**未经 _fit_ref_image 缩放**的原图。
+    cross_axis 那一档原先一律猜"多半是横排多视图拼图"，2026-12-06 现场把一张
+    1536×2720 的竖构图场景图（实测白底 2.0%）也说成了拼贴，用户照着去裁根本不
+    存在的格子。有原图就能用包里现成的两个探测器定性，三档文案各说各话：
+    切得出格 → 说拆分；白底过线但切不出 → 说必须手工裁；白底没过线 → 说是单张、
+    方向对不上是取材问题。
+
+    ``multiview``（第 32 轮加，可选）：``ref_multiview`` 的当前值。它决定
+    ``collage`` 那一档说不说话 —— 拼贴本身不是病，**拼贴 + 拆分关着**才是。
+    ★ 关键改动：白底占比与格子数现在**每次进来都量**，不再只在 ``mismatch >= 1.8``
+    里面量。第 31 轮把探测器接进 cross_axis 时，它顺理成章地被当成"方向对不上的
+    一种解释"，于是检测能力被那道方向门槛圈住了。而实际会漏的正是**方向对得上**的
+    拼贴：2026-12-12 现场，2048×1088（1.88）的四视图板喂 736×416（1.77）的画布，
+    ``mismatch`` 只有 1.06，``ref_image_size`` 又是 ``max``（``low_detail`` 也够不着），
+    三档全哑；结果模型把**整块白板当内容**渲成了成片头两帧，第 2 帧一次 MAD 141 的
+    硬切才进正片，此后画面与参考几乎无关 —— 日志里一个字都没有，切点核对还把那一刀
+    报成"剧本没写却跳了"。所以拼贴这条与方向、尺寸彻底解耦，单独一档。
+    ``multiview=None``（调用方没给，例如分镜自带的图）时不出 ``collage``，
+    宁可不说话也不猜开关状态。
+    """
+    notes = []
+    if not size:
+        return notes
+    try:
+        canvas_w = int(settings.get("width") or 0)
+        canvas_h = int(settings.get("height") or 0)
+    except (AttributeError, TypeError, ValueError):
+        return notes
+    if canvas_w <= 0 or canvas_h <= 0:
+        return notes
+    effective = _ref_effective_size(size, mode, settings)
+    if not effective:
+        return notes
+    eff_w, eff_h = effective
+    canvas_short = min(canvas_w, canvas_h)
+    eff_short = min(eff_w, eff_h)
+    if eff_short < 0.6 * canvas_short:
+        notes.append(("low_detail",
+            "%s 进模型只剩 %d×%d（画布 %d×%d）—— 参考图短边不到画布短边的 60%%，"
+            "模型从参考里能读到的细节本身就比成片少，人物/服装/场景约束会很弱。"
+            "要么接更高清的单帧图，要么把「参考图尺寸」换成 max（**导演节点**与"
+            "「H3 链路设置」两处都要改：只改链路设置不生效，导演节点会先压一次）。"
+            % (label, eff_w, eff_h, canvas_w, canvas_h)))
+    # ★ 第 32 轮：这两项**无条件量**。第 31 轮把它们写在 ``mismatch >= 1.8`` 里面，
+    #   等于让"是不是拼贴"这个**内容**问题去排队等一个**方向**问题先成立 —— 方向对得
+    #   上的拼贴（横板喂横画布）于是永远不被检查，整块白板被渲成首帧也没人说话。
+    #   探测器是包里已有的纯读函数，每张参考多跑一次投影扫描，不动像素、不改尺寸。
+    white = _white_background_fraction(image) if image is not None else None
+    cells = len(_ref_view_boxes(image)) if (image is not None and white is not None
+                                            and white >= REF_VIEW_UNIFORM_WHITE) else 0
+    ref_aspect = float(eff_w) / float(max(eff_h, 1))
+    canvas_aspect = float(canvas_w) / float(max(canvas_h, 1))
+    mismatch = max(ref_aspect / canvas_aspect, canvas_aspect / ref_aspect)
+    if mismatch >= 1.8:
+        head = ("%s 进模型是 %d×%d（%.2f:1），画布却是 %d×%d（%.2f:1）—— 横竖方向差 %.1f 倍。"
+                % (label, eff_w, eff_h, ref_aspect, canvas_w, canvas_h, canvas_aspect,
+                   mismatch))
+        if _ref_mode_text(mode) == REF_SIZE_MATCH:
+            # match 的压缩发生在本包这一步（按面积压到画布那一档），说清是谁缩的。
+            # 原来写死"横参考喂竖画布"，而第 31 轮现场是**竖参考喂横画布**，那句
+            # 正好说反 —— 只报数值，不报方向。
+            head += "match 按**面积**缩放，这张进模型已经被压到 %d×%d。" % (eff_w, eff_h)
+        # ★ 第 31 轮：**不能再猜"多半是拼贴"**。2026-12-06 现场日志把一张 1536×2720
+        #   的竖构图场景图（实测白底 2.0%、内容投影连成一片）说成"横排多视图拼图"，
+        #   用户照着去裁根本不存在的格子。这里改成**先看证据**再决定说哪一句：
+        #   白底占比 + 能不能切出格，两个函数包里都已经有（第 32 轮起在上方无条件量）。
+        if cells >= REF_VIEW_MIN_CELLS:
+            tail = ("这张检出 %d 格拼贴，拆分开关开着就会按格注入：每格各自拿到**同一份**"
+                    "面积预算（约 %d 万像素/格），单视图有效像素按格数翻。整张注入口径下"
+                    "这 %d 个视图要一起挤同一份预算，等于每人只有 1/%d —— 所以别关拆分。"
+                    % (cells, int(round(eff_w * eff_h / 1e4)), cells, cells))
+        elif white is not None and white >= REF_VIEW_UNIFORM_WHITE:
+            tail = ("这张白底占 %.0f%%、像多视图拼贴，但按现在的规则切不出合规的格"
+                    "（要么人物在投影上彼此交叠、根本没有成缝的白色间隙，要么缝检出"
+                    "了而格宽/比例过不了官方约束）→ 本包只能整张注入。"
+                    "这种图**必须手工裁成单张**再接（尽量接近画布比例），"
+                    "比调任何采样参数都管用。" % (100 * white))
+        else:
+            who = ("这张白底只占 %.0f%%，是**单张**图、不是拼贴" % (100 * white)
+                   if white is not None else "这张看不出是拼贴")
+            tail = ("%s —— 方向相反是**取材**问题而不是拼贴问题：要么把它按画布比例"
+                    "裁成 %d×%d 左右再喂，要么把画布转成与它同方向。裁切/转向前别指望"
+                    "调采样参数补回来。" % (who, canvas_w, canvas_h))
+        notes.append(("cross_axis", head + tail))
+    # ★ 第 32 轮新增档：**拼贴 + 拆分关着** = 模型看到的是那块板本身。
+    #   上面三档量的都是"参考还剩多少像素"，也就是**约束弱**；这一档是另一种病 ——
+    #   参考板被当成**内容**渲出来。H3 的 ref2va 把每张参考当一路视觉 token 吃进去，
+    #   一块白底四格板在 token 层面就是一幅"画"，首帧最容易直接复述它。
+    #   只在开关明确是 off 时说话：append/replace 下拆分会发生，那是正常用法；
+    #   multiview=None（调用方没传，例如分镜自带的图）时不猜状态。
+    if cells >= REF_VIEW_MIN_CELLS and str(multiview or "").strip() == "off":
+        notes.append(("collage",
+            "%s 是 **%d 格拼贴**（白底占 %.0f%%、每格都能切出合规单视图），而"
+            "「多视图拆分」现在是 **off** —— 注入口径是整块板，不是 %d 个视图。"
+            "这种图的后果不是「约束弱」，是**板子本身被当内容渲进成片**：实测现场"
+            "（2026-12-12，736×416 画布、四张 2048×1088 四视图板、拆分 off、"
+            "ref_image_size=max）成片头 2 帧（0.083s）就是那块参考板，第 2 帧一次"
+            " MAD 141 的硬切才进 Shot 1，此后与参考的灰度相关只有 0.12 —— 也就是"
+            "「输出的视频和参考图没啥关系」。修法按代价从小到大：把「多视图拆分」"
+            "换成 replace（整张换成单格，最省 token）或 append（其余格追加进预算）；"
+            "或者手工把板裁成单张再接。注意这条与方向、尺寸无关 —— 上面两档没报警"
+            "不代表这张图没问题。" % (label, cells, 100 * white, cells)))
+    if _ref_mode_text(mode) == REF_SIZE_MAX:
+        tokens = max(1, eff_w // 16) * max(1, eff_h // 16)
+        notes.append(("max_cost",
+            "%s 按 max 口径进模型是 %d×%d ≈ %d 个视觉 token，这些 token 每一步采样"
+            "都要一起算。8GB 显存上多张这种尺寸很可能 OOM 或明显变慢 —— 换 max 之前"
+            "先确认参考图数量与单张尺寸。" % (label, eff_w, eff_h, tokens)))
+    return notes
+
+
+def _prepare_ref_images(images, mode, settings, labels=None, warnings=None,
+                        multiview=None):
     """Fit every reference image and describe what happened (for the report).
 
     ``images`` 可以是**稀疏槽位字典** ``{槽号: tensor}``（节点接进来的参考图，
@@ -899,12 +1209,22 @@ def _prepare_ref_images(images, mode, settings, labels=None):
     进什么出什么：dict 进 dict 出、list 进 list 出，这样调用方不用改。
 
     ``labels`` 同理：dict 用 ``labels[槽号]``，list 用 ``labels[下标]``。
+
+    ``warnings``（可选）：把"参考图进模型还剩多少像素"这类**只读诊断**合并进去。
+    同类问题多张图只播一条（附其余标签），4 张参考图不会刷出 8 行警告。
+    本函数不改像素、不改尺寸、不拦渲染 —— 纯为了让用户在报告里看得见
+    「参考图其实被 match 压到了 864×448」这种此前完全隐形的约束损失。
+
+    ``multiview``（第 32 轮加，可选）：导演节点的 ``ref_multiview``，原样转给
+    :func:`_ref_budget_notes` 的 ``collage`` 那一档 —— 拼贴要配着开关状态才说得准，
+    这个函数正是唯一拿得到**原图张量**的地方（``_split_ref_views`` 那一步在之后）。
     """
     max_edge = _ref_edge_limit(mode, settings)
     as_dict = isinstance(images, dict)
     items = sorted((images or {}).items()) if as_dict else list(enumerate(images or []))
     out = {} if as_dict else []
     details = []
+    budget = {}                              # 类别 -> [首条文案, [其余标签]]
     for key, image in items:
         label = None
         if isinstance(labels, dict):
@@ -916,13 +1236,464 @@ def _prepare_ref_images(images, mode, settings, labels=None):
             out[key] = fitted
         else:
             out.append(fitted)
+        row_label = label or ref_images_mod.slot_label(key if as_dict else key + 1)
+        effective = _ref_effective_size(new, mode, settings) if new else None
         details.append({
-            "label": label or ref_images_mod.slot_label(key if as_dict else key + 1),
+            "label": row_label,
             "orig": ("%dx%d" % orig) if orig else "-",
             "new": ("%dx%d" % new) if new else "-",
+            "eff": ("%dx%d" % effective) if effective else "-",
             "changed": changed,
         })
+        if warnings is not None:
+            for kind, text in _ref_budget_notes(row_label, new, mode, settings,
+                                                image=image, multiview=multiview):
+                entry = budget.setdefault(kind, [text, []])
+                entry[1].append(row_label)
+    if warnings is not None:
+        for kind in REF_BUDGET_KINDS:
+            entry = budget.get(kind)
+            if not entry:
+                continue
+            text, others = entry
+            if len(others) > 1:
+                text += " 同类还有 %d 张：%s。" % (len(others) - 1, "、".join(others[1:]))
+            warnings.append(text)
     return out, details
+
+
+def _white_background_fraction(image, stride=8):
+    """参考图里"大片纯色背景"占多少（0..1）；量不出来就返回 None。
+
+    只数"三通道都很亮"的像素：最小通道 > 0.90 才算背景。人物四视图 / 棚拍定妆照
+    这种白底图实测落在 0.48–0.52，实拍场景（卧室、街景）是 0.018 —— 两者差一个
+    量级，不需要更细的判据。
+
+    阈值取 0.90 而不是 0.98：JPEG/PNG 的压缩噪声会让纯白背景出现 ±1~3 灰阶的抖动，
+    0.90 留出的 0.10（约 25 灰阶）余量足够吸收它，又不会把高光头发丝误判成背景。
+
+    每隔 ``stride`` 取一个像素（只为了省时间，参考图最大 4 MP），统计量不受影响。
+
+    只读：``image`` 一个字节都不改，也不参与任何缓存键。
+    """
+    if image is None or getattr(image, "ndim", 0) != 4 or image.shape[0] == 0:
+        return None
+    try:
+        rgb = image[..., :3]
+        if rgb.shape[1] < stride or rgb.shape[2] < stride:
+            return None
+        small = rgb[:, ::stride, ::stride, :]
+        if int(small.shape[1]) < 2 or int(small.shape[2]) < 2:
+            return None
+        bright = small.min(dim=-1).values > 0.90
+        return float(bright.to(torch.float32).mean().item())
+    except Exception:                                    # noqa: BLE001
+        # 诊断代码绝不能拖垮渲染：形状怪 / 设备不匹配 / dtype 不支持都返回 None，
+        # 调用方按"量不出来"处理（不报）。
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 多视图拼贴拆分（2026-12-06 第 29 轮设计，第 31 轮按真实素材重测）
+# ---------------------------------------------------------------------------
+# ★ 第 31 轮的更正（用户报"成片像蒙一层玻璃"，回查日志才发现这颗根本没生效）：
+#   生产日志 16:10 / 16:14 两段都写着「多视图拆分=replace：没检出可拆的拼贴」——
+#   也就是说第 29 轮记的"×3.1 有效像素"是**原型算法**在切、出厂代码一格都没切。
+#   下面这组数字是拿那三张原图在出厂代码口径下重量出来的：
+#     * 白底 **47.6--52.1%**（与第 29 轮一致）；
+#     * 列投影缝：``00014`` 有 4 段（宽 506/370/207/386），``00005``/``00013``
+#       **一个方向都切不出来** —— 每列内容占比最低只有 0.050 / 0.083，四个人物
+#       在横向上彼此交叠，白色竖缝根本不存在（不是噪声把缝盖住的，换抗噪的
+#       占比判据也一样，实测见 docs 第 31 轮）；
+#     * 那 4 段按官方每格约束（每边 ≥256、宽高比 0.4--2.5）量：370×1088 = 0.34、
+#       207×1088 = 0.19 → **越界**，而 1088 高里裁白只能到 1009，救不回来；
+#     * 均匀网格兜底：切点邻域内容占比 ``00014`` k=2 为 **0.000**、``00013``
+#       k=2 为 0.215（列中位 0.686 的 0.31 倍）、``00005`` k=4 里有一处 **1.000**
+#       ——正切在人物身上，必须否掉。阴性对照 6 张实拍单图（含 1312×736 横构图）
+#       所有切点邻域都是 1.000 → 判据不会误切单图。
+#   所以这轮**能兑现的是 ×2，不是 ×3.1**：缝路径改成"短段合并后再判"（370+207
+#   并成 577、再把 386 并回去 → 506 / 963 两格），并加"白底图均匀网格 + 谷值校验"
+#   兜底。三张里预计 2 张各切 2 格、1 张仍按整张注入。
+#   面积预算按**每张参考**计（见 ``ref_images`` / ``_fit_ref_image``），所以切 2 格
+#   = 这套素材的参考像素翻倍：整张 2048×1088 进 960×544 画布的 match 预算只有
+#   992×512（每视图约 12.7 万像素），切两格后每格各拿同一份预算 → 每视图约 25 万。
+#   参考 token 同步翻倍：单格 691×735 → 21×22 ≈ 473 token/格（整张 992×512 = 31×16
+#   = 496），三张全切会到 ~2800，再加场景图就越过出厂 ``ref_view_budget=3000``
+#   —— 预算到了就停止追加视图，所以这条链不会失控。
+#   ★ 这**不需要**把 ``ref_image_size`` 改成 ``max``：``max`` 按 2048 短边算，整张
+#     拼贴在 max 下不缩（2.2 MP、2176 token），反而更贵。拆分 + 保持 ``match`` 才是正解。
+#
+# 代价是 ``<Picture N>`` 编号会挪位：核心按接图顺序编号（见
+# ``engine._reference_conditioning`` 的 docstring），往列表中间插一张图，后面每张
+# 的编号都 +1 —— 不改写提示词就是**静默换脸**，正是本包 ``ref_images`` 整篇在防的
+# 那类事故。所以视图追加与 ``rewrite_picture_tags`` 永远成对出现，且默认关闭。
+
+#: 一格里"内容"的判定阈值：最小通道 < 此值算内容，否则算白底。与
+#: ``_white_background_fraction`` 的 0.90 同源，略紧一档避免把灰边算成内容。
+REF_VIEW_INK = 0.92
+#: 列/行方向上多宽的空带才算"格子之间的缝"（按短边比例，最少 4 px）。
+REF_VIEW_GAP_RATIO = 0.012
+#: 拆出来的格数上下限。超过上限说明这不是拼贴（是连拍/九宫格字幕图之类）。
+REF_VIEW_MIN_CELLS = 2
+REF_VIEW_MAX_CELLS = 6
+#: 官方单张参考图约束（docs.comfy.org H3 参考节点）：每边 ≥256、宽高比 0.4--2.5。
+#: 切出来的格不满足就别切 —— 越界的格会被核心 adapt 掉或根本进不去。
+REF_VIEW_MIN_SIDE = 256
+REF_VIEW_ASPECT = (0.4, 2.5)
+#: 一格的内容占比下限：低于这个就是"缝里混进了半个人"，切出来是残缺图。
+REF_VIEW_FILL = 0.12
+#: 投影判据用**占比**而不是"这一列有没有内容"。``.any()`` 对 JPEG 噪声零抗性：
+#: 缝里只要有一个孤立噪点，整条缝就判不出来。实测这三张图两种判据结论相同
+#: （00005 / 00013 是真的没有竖缝，不是被噪点盖住的），但占比判据在别的素材上
+#: 才站得住，所以换过来。0.08 = 一列里至少 8% 的像素有内容才算"这列是格子"。
+REF_VIEW_COL_INK = 0.08
+#: 均匀网格兜底只对"大片纯色背景"的拼贴开（白底占比下限）。实拍单图白底实测
+#: 0.0--0.7%，白底定妆照 47.6--52.1% —— 差两个数量级，这一道就够把它们分开。
+REF_VIEW_UNIFORM_WHITE = 0.30
+#: 切点邻域内容占比 / 全图列中位，超过这个系数就认为切在人物身上（否掉）。
+#: 实测：00014 k=2 → 0.00（真空隙）、00013 k=2 → 0.31、00005 k=4 → 有一处 1.99、
+#: 6 张实拍单图全部 1.00。
+REF_VIEW_VALLEY_RATIO = 0.40
+
+
+def _content_runs(mask, min_gap):
+    """一维 bool 张量 → 内容区段 ``[(起, 止), ...]``（止为开区间）。
+
+    间隔 ≤ ``min_gap`` 的相邻区段会**合并**：白底 JPEG 噪声、格子边缘的淡阴影都会
+    在缝里留下几个孤立像素，不合并就会把一张图切成七八段。
+    """
+    idx = mask.nonzero().flatten()
+    if idx.numel() == 0:
+        return []
+    runs = []
+    start = prev = int(idx[0])
+    for raw in idx.tolist()[1:]:
+        if raw - prev > min_gap:
+            runs.append((start, prev + 1))
+            start = raw
+        prev = raw
+    runs.append((start, prev + 1))
+    return runs
+
+
+def _valid_cells(ink, xruns, yruns, h, w):
+    """两轴区段的笛卡尔积 → 每格都合规时返回格表，任何一格越界就返回 ``[]``。"""
+    if len(xruns) > 1 and len(yruns) > 1 and len(xruns) * len(yruns) > REF_VIEW_MAX_CELLS:
+        # 两个方向都"有缝"多半是投影噪声（头发丝、淡阴影）：只认缝更多的那一轴。
+        if len(xruns) >= len(yruns):
+            yruns = [(0, h)]
+        else:
+            xruns = [(0, w)]
+    cells = []
+    for (y0, y1) in (yruns or [(0, h)]):
+        for (x0, x1) in (xruns or [(0, w)]):
+            cw, chh = x1 - x0, y1 - y0
+            if cw < REF_VIEW_MIN_SIDE or chh < REF_VIEW_MIN_SIDE:
+                return []                             # 有一格太小：这条路径不可用
+            if not REF_VIEW_ASPECT[0] <= float(cw) / float(chh) <= REF_VIEW_ASPECT[1]:
+                return []                             # 越界格会被核心再动一次
+            if float(ink[y0:y1, x0:x1].to(torch.float32).mean().item()) < REF_VIEW_FILL:
+                return []                             # 缝里混进半个人：切坏了
+            cells.append((y0, y1, x0, x1))
+    return cells
+
+
+def _merge_short_runs(runs, min_len):
+    """不足 ``min_len`` 的段并进邻居（连带它们之间的缝），直到达标或只剩一段。
+
+    ★ 第 31 轮的病灶就在这里：原实现对"有一格越界"是**整张放弃**，而真实素材
+      00014 的段宽恰好是 506/370/207/386 这种不等宽 —— 一格越界就把能用的三格一起
+      扔掉，生产日志里就成了"没检出可拆的拼贴"。并成 506/1422 两格照样每视图翻倍。
+    """
+    runs = [(int(a), int(b)) for (a, b) in runs]
+    while len(runs) > 1:
+        lens = [b - a for (a, b) in runs]
+        i = min(range(len(lens)), key=lambda k: lens[k])
+        if lens[i] >= min_len:
+            return runs
+        if i == 0:
+            runs[0:2] = [(runs[0][0], runs[1][1])]
+        elif i == len(runs) - 1:
+            runs[-2:] = [(runs[-2][0], runs[-1][1])]
+        elif lens[i - 1] <= lens[i + 1]:
+            runs[i - 1:i + 2] = [(runs[i - 1][0], runs[i + 1][1])]
+        else:
+            runs[i:i + 2] = [(runs[i][0], runs[i + 1][1])]
+    return runs
+
+
+def _valley_uniform(ratio, k, min_len):
+    """长轴均分 ``k`` 份可行 → 每份宽度；不可行（切点不是谷）给 ``None``。
+
+    切点邻域的内容占比必须 ≤ 全轴中位 × ``REF_VIEW_VALLEY_RATIO``，否则这一刀是切在
+    人物身上。实测：00014 k=2 邻域峰值 0.000、00013 k=2 是 0.215（中位的 0.31 倍），
+    而 00005 k=4 有一个切点是 1.000（正切在人物上）→ 否掉；6 张实拍单图所有切点
+    都是 1.000 → 全否。
+    """
+    n = int(ratio.numel())
+    cell = n // k
+    if cell < min_len:
+        return None
+    med = float(ratio.median())
+    if med <= 1e-6:
+        return None
+    pad = max(2, int(round(n * 0.008)))
+    for i in range(1, k):
+        b = i * cell
+        peak = float(ratio[max(0, b - pad):min(n, b + pad)].max())
+        if peak > REF_VIEW_VALLEY_RATIO * med:
+            return None
+    return cell
+
+
+def _uniform_cells(ink, fx, fy, h, w):
+    """没有缝、但确实是白底拼贴时的兜底：长轴均分 + 谷值校验。"""
+    if float((~ink).to(torch.float32).mean().item()) < REF_VIEW_UNIFORM_WHITE:
+        return []                                     # 不是白底图：单张实拍，别切
+    for ratio, n, other, along_x in ((fx, w, h, True), (fy, h, w, False)):
+        min_len = max(REF_VIEW_MIN_SIDE,
+                      int(math.ceil(REF_VIEW_ASPECT[0] * float(other))))
+        for k in range(REF_VIEW_MAX_CELLS, 1, -1):    # 格数多的先试
+            cell = _valley_uniform(ratio, k, min_len)
+            if cell is None:
+                continue
+            boxes = []
+            for j in range(k):
+                a = j * cell
+                b = (j + 1) * cell if j < k - 1 else n
+                seg = ink[:, a:b] if along_x else ink[a:b, :]
+                if (b - a) < min_len or \
+                        float(seg.to(torch.float32).mean().item()) < REF_VIEW_FILL:
+                    boxes = []
+                    break
+                boxes.append((a, b))
+            if boxes:
+                return ([(0, h, a, b) for (a, b) in boxes] if along_x
+                        else [(a, b, 0, w) for (a, b) in boxes])
+    return []
+
+
+def _ref_view_boxes(image):
+    """白底多视图拼贴 → 每格 ``(y0, y1, x0, x1)``；**不像拼贴就返回 ``[]``**。
+
+    两条路径，先严后宽：
+
+    1. **缝路径**：列/行投影用**内容占比**（``REF_VIEW_COL_INK``）而不是"有没有
+       内容"取段，再把不足官方单格约束的段并进邻居。四视图定妆照、三视场景图、
+       2×2 网格都符合这个模型，实拍照片投影只有一个区段 → 自然不切。
+    2. **均匀网格兜底**：缝路径**一个方向都看不出缝**（行列投影各只有一个内容
+       区段）时，若这张图白底占比过线（拼贴的特征，实拍是 0.0--0.7%）就按长轴均分
+       试 k=6..2，每个切点邻域必须是**真空谷**。缝路径看到了缝却判不合格是**否决**，
+       不再走兜底。
+       真实素材 00013 靠这条切得开（四个人物横向彼此交叠、白色竖缝压根不存在，
+       实测每列内容占比最低 0.083）。00005 最低 0.050 **低于** ``REF_VIEW_COL_INK``
+       → 缝路径检出竖缝、却因格宽/比例不合规作废 → 按上面的规则不再兜底，
+       这种图只能手工裁（预检 cross_axis 那档文案就是这么说）。
+
+    不做模板匹配、不做 OCR、不改像素；任何一格不合规就整条路径作废，宁可退回
+    "送整张"也不送残缺图。
+    """
+    try:
+        rgb = image[..., :3]
+        if rgb.ndim != 4 or int(rgb.shape[0]) == 0:
+            return []
+        plane = rgb[0]                                    # 只判第一帧
+        h, w = int(plane.shape[0]), int(plane.shape[1])
+        if h < REF_VIEW_MIN_SIDE * 2 or w < REF_VIEW_MIN_SIDE * 2:
+            return []                                     # 小图不值得切
+        ink = plane.amin(dim=-1) < REF_VIEW_INK            # H,W 内容掩码
+        fx = ink.to(torch.float32).mean(dim=0)             # 每列内容占比（长度 W）
+        fy = ink.to(torch.float32).mean(dim=1)             # 每行内容占比（长度 H）
+        xruns = _merge_short_runs(
+            _content_runs(fx >= REF_VIEW_COL_INK,
+                          max(4, int(round(w * REF_VIEW_GAP_RATIO)))),
+            max(REF_VIEW_MIN_SIDE,
+                int(math.ceil(REF_VIEW_ASPECT[0] * float(h)))))
+        yruns = _merge_short_runs(
+            _content_runs(fy >= REF_VIEW_COL_INK,
+                          max(4, int(round(h * REF_VIEW_GAP_RATIO)))),
+            max(REF_VIEW_MIN_SIDE,
+                int(math.ceil(REF_VIEW_ASPECT[0] * float(w)))))
+        cells = _valid_cells(ink, xruns, yruns, h, w)
+        # ★ 兜底只在**真的看不到缝**时上场（两个方向各只有一个内容区段）。
+        #   缝路径已经发现结构却判它不合规（某格 fill<0.12、格边越界）那是**否决**，
+        #   不是"没证据"：这种图上再套一层均分，切出来的就是半张空图。漏了这条
+        #   约束时 tests/test_v43 的擦白负例立刻复现（把 2×2 里一格擦白，兜底照样
+        #   切成左右两个"半空半满"的柱）。
+        if (len(cells) < REF_VIEW_MIN_CELLS and len(xruns) <= 1
+                and len(yruns) <= 1):
+            cells = _uniform_cells(ink, fx, fy, h, w)
+        if len(cells) < REF_VIEW_MIN_CELLS or len(cells) > REF_VIEW_MAX_CELLS:
+            return []
+        # 覆盖度检查：切完的格面积之和要是原图的一半以上，否则说明缝判得太碎，
+        # 白底被算成了格（那种情况下每格都只有几个像素的内容）。
+        total = sum((y1 - y0) * (x1 - x0) for (y0, y1, x0, x1) in cells)
+        if total < 0.45 * h * w:
+            return []
+        return cells
+    except Exception as exc:                              # noqa: BLE001
+        # 诊断性拆分失败绝不能拖垮渲染：退回"不拆"，调用方照常送整张。
+        warn("参考图多视图检测跳过：%s", exc)
+        return []
+
+
+def _split_ref_views(raw_slots):
+    """``{槽号: 原图}`` → ``{槽号: [单视图…]}``（拆不动的槽不进表）。
+
+    ★ 用**未经 ``_fit_ref_image`` 缩放**的原图来切：切完每格会各自过一次
+    ``match`` 面积预算，这才是 ×3.1 的来源。要是先在池子里把整张压到 992×512
+    再切，每格只剩 330×512 —— 那就等于白切。
+    """
+    out = {}
+    for slot, image in sorted((raw_slots or {}).items()):
+        boxes = _ref_view_boxes(image)
+        if len(boxes) >= REF_VIEW_MIN_CELLS:
+            out[slot] = [image[:, y0:y1, x0:x1, :] for (y0, y1, x0, x1) in boxes]
+    return out
+
+
+def _ref_role_notes(raw_slots, info, labels=None):
+    """剧本声明的 ``<Picture N>`` 角色 ↔ 实际接进来的图，**对不上就说一句**。
+
+    ★ 2026-12-04 实测（成片"模模糊糊 + 光线不稳定"排查的真正根因）：
+      剧本白纸黑字写着
+
+          <Picture 1> is the reference image for Subject 1.
+          <Picture 3> is the reference image for the ancient bedroom scene.
+          <Picture 4> is the reference image for Subject 3.
+
+      而实际接线是「槽 3 = 白底人物四视图、槽 4 = 卧室场景」—— **3 和 4 接反了**。
+      后果双向：剧本那句 "all light and colour follow <Picture 3>" 让模型去
+      follow 一张**纯白背景棚拍人物图**的光（成片光线不稳、忽明忽暗的直接来源），
+      同时唯一一张全分辨率的场景图被当成"路人甲的脸"，场景细节完全传不进去。
+
+      而节点此前**一个字都不报**：``ref_images.reconcile`` 只对账"槽位接没接"，
+      不对账"接的是不是剧本说的那张"；``ref_classify`` 的 ``mode:"auto"`` 是
+      空实现（``slot_labels`` 只读 ``kind`` / ``name``，从不看 ``mode``）。
+
+    判据只有一条，且**只在剧本明确声明了角色时才跑**：
+    剧本说 N 是场景参考，而槽 N 的图是大片纯色背景（白底人物图）→ 报。
+    顺带找出"看起来才像场景"的那个槽（几乎无纯色背景），把疑似互换点出来 ——
+    说成"疑似"，因为我们看不见图里画的是什么，只看得见统计量。
+
+    返回告警文案列表；剧本没声明角色 / 量不出来 / 没有矛盾，一律返回空列表，
+    既有工作流的报告与日志逐字节不变。
+    """
+    roles = {}
+    try:
+        raw = (info or {}).get("ref_roles")
+        if isinstance(raw, dict):
+            roles = raw
+    except AttributeError:
+        return []
+    if not roles or not raw_slots:
+        return []
+
+    measured = {}
+    for slot, tensor in (raw_slots or {}).items():
+        frac = _white_background_fraction(tensor)
+        if frac is not None:
+            measured[int(slot)] = frac
+    if not measured:
+        return []
+
+    def _label(slot):
+        if isinstance(labels, dict) and labels.get(slot):
+            return str(labels[slot])
+        try:
+            return ref_images_mod.slot_label(slot)
+        except Exception:                                # noqa: BLE001
+            # 诊断代码绝不能拖垮渲染：测试替身 / 精简环境里可能没有 slot_label，
+            # 退化成"图片 N"即可，告警内容不受影响。
+            return "图片%s" % slot
+
+    notes = []
+    # 键必须能转成整数才能排序；pack_info 是用户可以手改的 JSON，一个脏键
+    # 就能让 ``sorted(..., key=int)`` 抛 ValueError —— 诊断代码绝不能拖垮渲染，
+    # 所以先整份过一遍，脏的直接剔掉。
+    ordered = []
+    for key, role in (roles or {}).items():
+        try:
+            ordered.append((int(key), role))
+        except (TypeError, ValueError):
+            continue
+    for slot, role in sorted(ordered, key=lambda kv: kv[0]):
+        if not isinstance(role, dict) or not role.get("scene"):
+            continue
+        frac = measured.get(slot)
+        if frac is None or frac < _WHITE_BG_SCENE_LIMIT:
+            continue
+        # 找一个"几乎无纯色背景"的槽当疑似互换对象：只提示，不替用户改接线。
+        swap = [s for s, f in sorted(measured.items())
+                if s != slot and f < _WHITE_BG_SCENE_LIMIT / 4.0]
+        tail = ""
+        if swap:
+            tail = (" 疑似与%s接反了：那张几乎整幅都是画面（纯色背景只占 %.0f%%），"
+                    "才更像剧本说的场景参考。" % (
+                        "、".join(_label(s) for s in swap),
+                        100.0 * measured[swap[0]]))
+        notes.append(
+            "参考图角色对不上：剧本声明 <Picture %d> 是**场景参考**，但%s有 %.0f%% "
+            "的像素是纯色背景（白底人物图 / 多视图定妆照的典型特征）—— 模型会把它"
+            "当人物参考用，而剧本里所有跟光照/颜色挂钩的句子（all light and colour "
+            "follow <Picture %d> 之类）都会指向一张棚拍白底图，这正是成片**光线不稳定、"
+            "忽明忽暗**与场景细节传不进去的来源。请把真正的场景图接到%s。%s"
+            % (slot, _label(slot), 100.0 * frac, slot, _label(slot), tail))
+    return notes
+
+
+def _colour_authority_notes(plans, labels, info, raw_slots=None, settings=None):
+    """剧本把整镜的「光 / 色」交给了某张参考图 → 每镜报一条（**只报，不改**）。
+
+    判据与文案都在 :func:`prompt_pack.colour_authority_notes`；这里只负责把导演
+    手里才有的两样东西喂进去：画布尺寸与每张参考图的**原始**尺寸（核对「首帧
+    标注」与画布比例对不对得上）。尺寸取自 ``raw_slots`` 而不是 ``ref_pool`` ——
+    后者已经被 ``_fit_ref_image`` 缩放过，比例不再可信。
+
+    只读：不动提示词、不动分镜、不参与任何缓存键。诊断代码绝不能拖垮渲染，
+    所以量不出尺寸就只是少报那一条，绝不抛。
+    """
+    if not isinstance(info, dict):
+        return []
+    roles = info.get("ref_roles")
+    if not isinstance(roles, dict) or not roles:
+        return []
+
+    sizes = {}
+    for slot, tensor in (raw_slots or {}).items():
+        try:
+            shape = tuple(int(x) for x in tuple(tensor.shape))
+            if len(shape) == 4:
+                sizes[int(slot)] = (shape[2], shape[1])     # [B,H,W,C] → (宽, 高)
+            elif len(shape) == 3:
+                sizes[int(slot)] = (shape[1], shape[0])     # [H,W,C]
+        except Exception:                                    # noqa: BLE001
+            continue
+
+    canvas = None
+    try:
+        cw = int((settings or {}).get("width") or 0)
+        ch = int((settings or {}).get("height") or 0)
+        if cw > 0 and ch > 0:
+            canvas = (cw, ch)
+    except (TypeError, ValueError):
+        canvas = None
+
+    notes = []
+    for index, item in enumerate(plans or []):
+        text = (item or {}).get("prompt") or ""
+        if not text.strip():
+            continue
+        label = (labels[index] if labels and index < len(labels)
+                 else "第 %d 镜" % (index + 1))
+        try:
+            found = prompt_pack_mod.colour_authority_notes(
+                text, roles, canvas=canvas, picture_sizes=sizes)
+        except Exception as exc:                             # noqa: BLE001
+            log("光/色对账跳过 %s：%s", label, exc)
+            continue
+        notes.extend("分镜 %s：%s" % (label, note) for note in found)
+    return notes
 
 
 def _shot_ref_images(shot, pool, warnings=None):
@@ -1022,16 +1793,28 @@ def _report_rule():
                          + 2 * (len(_REPORT_COLS) - 1))
 
 
-# (槽位, 原始尺寸, 缩放后, 处理)
-_REF_COLS = ((12, "left"), (13, "right"), (13, "right"), (10, "left"))
+# (槽位, 原始尺寸, 我们交付, 核心进模型, 处理)
+# ★ 2026-12-04：多印一列"进模型"。以前报告只写到我们自己那一步（``_fit_ref_image``
+#   的产物），可核心 ``MiniMaxH3ReferenceToVideo`` 拿到图还会按 ref_image_size
+#   **再缩一次**：match 压到生成面积、max 压到 2048 短边。实测 2048×1088 的横向
+#   四视图在 480×864 画布 + match 下，本包交付 864×448、核心未再缩（864×448），
+#   但四视图的**每一格**只剩约 216×448 —— 缩水发生在**本包**那道长边封顶上，
+#   报告以前只写"已缩放 864×448"，谁都看不出每格还剩多少，于是"进模型"列 +
+#   ``_ref_budget_notes`` 的分格估算一起补上（后者才是这个案例真正说话的入口）。
+#   两列不同只在核心又缩了一次时出现（方形/超大参考图、max 口径下短边 >2048）。
+_REF_COLS = ((12, "left"), (13, "right"), (13, "right"), (13, "right"), (10, "left"))
 
 
-def _ref_line(label, orig, new, state):
-    return "  " + "  ".join((
-        _cell(label, _REF_COLS[0][0], "left"),
-        _cell(orig, _REF_COLS[1][0], "right"), "→",
-        _cell(new, _REF_COLS[2][0], "right"),
-        _cell(state, _REF_COLS[3][0], "left")))
+def _ref_line(label, orig, new, state, eff=None):
+    cells = [(_cell(label, _REF_COLS[0][0], "left"),
+              _cell(orig, _REF_COLS[1][0], "right"), "→",
+              _cell(new, _REF_COLS[2][0], "right"))]
+    if eff and eff != new:
+        cells.append(("→", _cell(eff, _REF_COLS[3][0], "right")))
+        cells.append((_cell(state, _REF_COLS[4][0], "left"),))
+    else:
+        cells.append((_cell(state, _REF_COLS[3][0], "left"),))
+    return "  " + "  ".join(part for group in cells for part in group)
 
 
 def _format_report(rows, header, warnings, ref_rows=None):
@@ -1050,23 +1833,172 @@ def _format_report(rows, header, warnings, ref_rows=None):
         total_new = sum(r["new_seconds"] for r in rows)
         total_frames = sum(r["frames"] for r in rows)
         reused = sum(1 for r in rows if "缓存" in str(r["status"]))
-        tail = "  合计 %d 段 · 新增 %.2fs · 生成 %d 帧 · 成片 %.2fs" % (
+        # 「成片」标成**规划**：这行只是各段 new_seconds 求和，和「新增」是同一个数。
+        # 真实写了多少帧在报告头部的「成片实测」那行（见 _joined_length_block）。
+        tail = "  合计 %d 段 · 新增 %.2fs · 生成 %d 帧 · 成片（规划）%.2fs" % (
             len(rows), total_new, total_frames, total_new)
         if reused:
             tail += " · 其中 %d 段走缓存" % reused
         out.append(tail)
     if ref_rows:
         out.append("")
-        out.append("参考图：")
+        # 「交付」= 我们交给 conditioning 的尺寸；「进模型」= 核心按 ref_image_size
+        # 再缩一次之后的真实尺寸。两列不一样时，参考约束就在这一缩上丢了。
+        out.append("参考图（原始 → 交付 → 进模型）："
+            if any(r.get("eff") and r.get("eff") != r["new"] for r in ref_rows)
+            else "参考图：")
         for item in ref_rows:
             out.append(_ref_line(item["label"], item["orig"], item["new"],
-                                 "已缩放" if item["changed"] else "原样"))
+                                 "已缩放" if item["changed"] else "原样",
+                                 item.get("eff")))
     if warnings:
         out.append("")
         out.append("注意：")
         for w in warnings[:20]:
             out.append("  · " + w)
     return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# 接缝诊断（2026-12-01）
+#
+# ``video_io.resolve_join_points`` 一直在算每道接缝的实测差异，也一直在日志里
+# 写一行「段N 接缝差异 x（段内中位数 y）」，但**判定被刻意留空**（那里写着
+# 「段内本来就有硬切，拿段内中位数当基线必然误报」）。于是这些数字只有翻日志
+# 才看得到，成片里哪一道接缝真的跳了，没有任何一处回答得了 —— 而「哪一道接缝
+# 跳了」正是这个包存在的理由。
+#
+# 这里把它做成报告里的一张表，判定用**比值**而不是绝对值：接缝差异相对
+# 它自己那一段的帧间中位数。静态镜头里中位数接近 0，比值会虚高，所以再加一道
+# 绝对下限（SEAM_FLAG_DIFF）。两条同时满足才标红 —— 宁可漏报，不可让用户
+# 对着一张「全部正常」的表去猜。
+# ---------------------------------------------------------------------------
+SEAM_FLAG_RATIO = 3.0
+SEAM_FLAG_DIFF = 0.02
+
+
+def _seam_verdict(note):
+    """``(ratio, flagged)`` —— 接缝差异 / 段内中位数，以及是否值得报红。"""
+    try:
+        diff = float(note.get("seam_diff") or 0.0)
+        base = float(note.get("inner_median") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0, False
+    ratio = diff / base if base > 1e-6 else 0.0
+    return ratio, bool(ratio >= SEAM_FLAG_RATIO and diff >= SEAM_FLAG_DIFF)
+
+
+def _seam_probe_block(seams, shots=None):
+    """接缝连续性探针 → 报告里的几行。
+
+    ★ 与 ``_seam_block`` 的分工：
+      - ``_seam_block`` 读的是**拼接时**测到的接缝像素差（灰度缩略图），
+        回答"跳了多少"。
+      - 这里读的是**连续性探针**的判定（``marquee_director/continuity.py``），
+        回答"这是不是事故"。
+
+      为什么需要第二个：像素差大**不等于**出了事。刻意的硬切跳变大是对的，
+      不受控的跳跃跳变大是事故 —— 两者在像素指标下长得一样。前者要重渲，
+      后者不用，判错了就是白渲一遍。
+
+    ★ 判定要靠**规划**告知硬切与否：调用方把每段的回放帧数传进来
+      （``shots`` 里每段有 ``handoff``）。规划说有回放而画面里找不到复现 →
+      ``no_anchor``：锚定没生效，接缝必然硬跳，整条链却"看起来渲完了"。
+
+    没有实测数据时返回空（不出空表）。
+    """
+    rows = [s for s in (seams or []) if isinstance(s, dict)]
+    if not rows:
+        return []
+    lines = ["", "── 接缝连续性 ────────────────────────────────────",
+             "  接缝   判定        复现/预期   说明"]
+    flagged = []
+    unknown = []
+    for seam in rows:
+        seg = int(seam.get("segment") or 0)
+        expected = seam.get("expected_replay")
+        if expected is None and isinstance(shots, dict):
+            expected = shots.get(seg)
+        verdict = seam.get("verdict")
+        if not verdict:
+            continue
+        if verdict in ("jump", "no_anchor"):
+            flagged.append((seg, verdict))
+        if verdict == "unknown":
+            unknown.append(seg)
+        lines.append("  →段%-3d %-11s %-11s %s"
+                     % (seg, verdict,
+                        "%s/%s" % (seam.get("replay_frames", "-"),
+                                   "-" if expected is None else expected),
+                        seam.get("reason", "")))
+    if unknown:
+        lines.append("  注意   第 %s 道的接缝连续性**没有实测值**（探针取不到画面）—— "
+                     "这一栏不等于通过，是压根没测；表里那几行的像素差仍然可信。"
+                     % "、".join(str(n) for n in unknown))
+    if flagged:
+        lines.append("  注意   %s —— 这几道接缝需要处理："
+                     % "、".join("段%d(%s)" % (s, v) for s, v in flagged))
+        lines.append("         no_anchor = 规划里的回放锚定没出现在画面上，"
+                     "接缝必然硬跳（查 AddGuide / 尾锚）；")
+        lines.append("         jump      = 不受控跳跃，建议换种子重渲这一段。")
+    return lines
+
+
+def _joined_length_block(planned_frames, join_report, fps=FPS):
+    """成片**实测**帧数 vs 规划帧数，一行；对不上就带 ⚠ 和差值。
+
+    ★ 2026-12-05（第 7 轮）：报告里那句「成片 %.2fs」一直是**规划值的回声** ——
+      ``total_new`` 是各段 new_seconds 求和，同一个数在「新增」和「成片」两栏各印
+      一遍。拼接实际写了多少帧，``video_io.join`` 早就算好放进 ``report["frames"]``
+      了，可调用方 ``joined_path, _frames = video_io.join(...)`` 把它丢在一边。
+      于是"成片比 Σgen 短了 1 秒"这类事故（少拼一段、硬切接缝没裁、编码掉帧）
+      在这份报告里**结构上不可能被发现** —— 报告只会把规划的数再念一遍。
+    """
+    got = (join_report or {}).get("frames")
+    try:
+        got = int(got)
+        planned = int(planned_frames)
+    except (TypeError, ValueError):
+        return []
+    if got <= 0 or planned <= 0:
+        return []
+    delta = got - planned
+    line = "  成片实测 %d 帧（%.2fs）· 规划 %d 帧（%.2fs）" % (
+        got, got / float(fps), planned, planned / float(fps))
+    if delta:
+        line += (" —— ⚠ 差 %+d 帧（%+.3fs）：拼接真正写出来的画面与分镜表对不上，"
+                 "按段数/硬切/裁窗去查，别信上面那行规划秒数" % (delta,
+                                                                 delta / float(fps)))
+        return ["", line]
+    return [line + " —— 与规划一致"]
+
+
+def _seam_block(notes):
+    """接缝诊断 → 报告里的几行。没有实测数据时返回空（不出空表）。"""
+    rows = [n for n in (notes or []) if isinstance(n, dict)
+            and n.get("seam_diff") is not None]
+    if not rows:
+        return []
+    lines = ["", "── 接缝诊断 ──────────────────────────────────────",
+             "  段   回放帧   接缝差异   段内中位数    倍数   判定"]
+    flagged = []
+    for note in rows:
+        ratio, bad = _seam_verdict(note)
+        if bad:
+            flagged.append(int(note.get("segment") or 0))
+        lines.append("  %2d   %5s    %8.4f   %9.4f   %5s   %s"
+                     % (int(note.get("segment") or 0),
+                        note.get("skip_frames", "-"),
+                        float(note.get("seam_diff") or 0.0),
+                        float(note.get("inner_median") or 0.0),
+                        "%.1fx" % ratio if ratio else "-",
+                        "⚠ 跳帧" if bad else "ok"))
+    if flagged:
+        lines.append("  注意   第 %s 段的接缝差异远超该段自身的帧间变化 —— 通常是"
+                     "剧本里的回放时长没落在 17k+5 网格上（1.6s 实际是 39 帧 = "
+                     "1.625s）。改剧本是治本，裁切点上动手只会把问题挪个位置。"
+                     % "、".join(str(n) for n in flagged))
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -1172,24 +2104,27 @@ def _tail_skip_frames(chain_dir, prev_index):
         return 0
 
 
-def _join_parts(chain):
-    """Mirror H3ChainToVideoNode's part list (skip replays past the first)."""
-    parts = []
+def _join_tail_probe(chain):
+    """``core.join_plan`` 要的 ``位置 -> 尾巴帧数`` 探针。
+
+    尾巴文件按**记录里的 manifest index** 命名（``seg_%02d`` 是 1 基），所以这里
+    要绕一层 ``record["index"]`` —— 别让"数字"在不同层里指不同的东西。
+    """
     records = chain["segments"]
-    for index, record in enumerate(records):
-        path = os.path.join(chain["dir"], record["file"])
-        if not os.path.exists(path):
-            raise FileNotFoundError(
-                "segment %d missing: %s" % (index + 1, path))
-        if index == 0:
-            skip = 0
-        else:
-            prev = records[index - 1]
-            skip = int(prev.get("handoff") or 0)
-            if not skip and prev.get("has_tail"):
-                skip = _tail_skip_frames(chain["dir"], int(prev.get("index", index - 1)))
-        parts.append((path, skip))
-    return parts
+    return lambda index: _tail_skip_frames(
+        chain["dir"], int(records[index].get("index", index)))
+
+
+def _join_parts(chain):
+    """Mirror H3ChainToVideoNode's part list (skip replays past the first).
+
+    ★ 口径本体在 :mod:`marquee_director.core.join_plan`：拼接、成片帧数播报、
+      ``tools/check_seam_continuity.py`` 读同一份。以前体检工具自己抄了一遍，
+      把"规划里几帧回放"查错了一位，真实跳变被判成「规划如此硬切，不必处理」。
+      硬切段不裁自己开头、裁的是**上一段**交出的 handoff，理由都写在那里。
+    """
+    return join_plan.join_parts(chain["segments"], chain["dir"],
+                                tail_frames=_join_tail_probe(chain))
 
 
 # ---------------------------------------------------------------------------
@@ -1327,6 +2262,17 @@ def _split_source_video(video, video_path, session_name, sensitivity,
     max_len = max(min_gap + 1, int(round(float(max_shot_seconds) * fps)))
 
     warnings = []
+    # ★ 2026-12-12（段数守恒）：**源视频**模式的切点本来就是节点自己定的，所以这里的
+    #   「最长镜头」必须让位给单次生成上限 —— 该模式没有作者段界要保护，切小一点不算
+    #   改分镜。脚本模式相反：段界是剧本写的，节点一格不许挪，装不下就由
+    #   :func:`_oversize_guard` 停下报错，绝不自己加刀。
+    cap = storyboard_mod.gen_limit()
+    if cap and cap < float(max_shot_seconds):
+        max_len = max(min_gap + 1, int(round(cap * fps)))
+        warnings.append(
+            "「最长镜头」%.3f 秒高于单次生成上限 %.3f 秒（MARQUEE_MAX_GEN_SECONDS），"
+            "源视频切分已按上限收，最长镜头取 %.3f 秒。"
+            % (float(max_shot_seconds), cap, cap))
     cuts = _detect_cut_frames(path, sensitivity, min_gap)
     if cuts is None:
         method = "均分（未安装 PySceneDetect）"
@@ -1477,6 +2423,450 @@ def _parse_run_segments(text, total):
     return out or None
 
 
+def _plan_script_shots(asset, shots, handoff_seconds, duration_is_new_content,
+                       start_index=0):
+    """把分镜表算成逐段计划：**一段就是一镜**，节点不改分镜。
+
+    ★ 2026-12-12（用户定的口径）：本函数**永不拆段、永不合并、永不挪边界**。剧本
+      写几镜就渲几段，段界逐位等于脚本时间码。以前超过段长上限会自动拆成多段
+      （12-11 第 12 轮，为了不让 ``shot_plan`` 那一刀截掉剧本内容），实测后果是
+      脚本头部明明写着 ``Segments / 段数 : 5`` 却渲出 7 段 —— 段数与段界是作者的
+      分镜，不是节点可以自由重排的预算。今天这条路径改成一镜一 plan，超限的镜由
+      :func:`_oversize_guard` **中断并报出**，出路只有改剧本或改环境变量，
+      节点侧不留开关。
+
+    ★ 2026-12-01：段号必须用**会话全局**段号（``start_index + index``）去问
+      ``shot_windows``。以前传的是**本批**下标，于是追加模式（chain_state 接着
+      一个已有会话）下本批的第 1 段被判成"首段"，回放被归零 —— 而
+      ``H3RenderSegmentNode`` 拿到的 chain_state 里**带着上一段的锚点**，照样
+      会把上一段的尾帧钉进段首。结果是：计划说这一段全是新内容（gen = 8s），
+      实际有 1.6s 是回放，成片比报告少 1.6s，提示词里按 8s 写的时间轴被压进
+      6.4s —— 与 ``_shot_plan`` 文档里修掉的「首段被多算/少算」是同一个错误，
+      只是换到了追加模式这一侧。
+    """
+    plans = []
+    cumulative = 0.0
+    total_global = start_index + len(shots)
+    for index, shot in enumerate(shots):
+        glob = start_index + index
+        prompt, seconds = segment_text(asset, shot)
+        prompt, notes = wardrobe_mod.process_prompt(prompt)
+        for note in notes:
+            log("wardrobe[S%02d]: %s", glob + 1, note)
+        replay_in, tail_out = _shot_windows(shot, glob, total_global,
+                                            handoff_seconds)
+        plan = _shot_plan(seconds, replay_in, tail_out, duration_is_new_content)
+        cumulative += plan["new_seconds"]
+        plans.append({
+            "shot": shot,
+            "timeline_index": index + 1,
+            "prompt": prompt,
+            "seconds": seconds,
+            "replay_in": replay_in,
+            "tail_out": tail_out,
+            "plan": plan,
+            "cumulative": cumulative,
+        })
+    _oversize_guard(plans, _shot_labels(plans), start_index)
+    return plans
+
+
+def _shot_labels(plans):
+    """每个 plan 条目属于**哪一镜**的标签（与 plans 同长）。
+
+    一段一镜（2026-12-12 起节点不改分镜），所以 plan 下标与镜号天然对齐；这里仍
+    统一出一份标签，是因为**镜号怎么写**有两套口径：镜头自带 id 时用 id，PACK 常见
+    的无 id 镜头用"第 N 镜"。面板事件（``shot_id``）与超限报错（``_oversize_guard``）
+    共用这一份 —— 各自数一遍就是本包犯过四次的"同一件事两份账"。
+    """
+    rank = {}
+    seen = 0
+    out = []
+    for item in plans:
+        shot = item.get("shot") or {}
+        key = str(shot.get("id") or "").strip()
+        if not key:
+            handle = id(shot)
+            if handle not in rank:
+                seen += 1
+                rank[handle] = seen
+            key = "第 %d 镜" % rank[handle]
+        out.append(key)
+    return out
+
+
+def _oversize_guard(plans, labels, start_index=0):
+    """有镜装不进单次生成上限时**中断**，不改分镜、不拆段（2026-12-12，用户口径）。
+
+    12-11 第 12 轮把超限改成"自动拆段"，实测后果是脚本头部明明写着
+    ``Segments / 段数 : 5`` 却渲出 7 段：段数与段界是分镜本身，节点无权重排。
+    截断同样不可接受（丢剧本内容）。所以这里只剩一条路：报清楚是哪几镜、差多少，
+    然后停下。出路有两条，都不在节点上：
+      · 改剧本 —— 把那一镜自己写成两镜（作者决定切点，不是节点决定）；
+      · 改环境 —— 把 ``MARQUEE_MAX_GEN_SECONDS`` 设高或删除（默认 15 秒，需重启）。
+    """
+    bad = []
+    for label, item in zip(labels, plans):
+        plan = item.get("plan") or {}
+        short = float(plan.get("content_short_seconds") or 0.0)
+        if short < storyboard_mod.CONTENT_SHORT_TOLERANCE:
+            continue
+        seconds = float(item.get("seconds") or 0.0)
+        replay = float(plan.get("replay_in") or 0.0)
+        limit = float(plan.get("gen_limit") or storyboard_mod.MAX_GEN_SECONDS)
+        # 闸门是「压到 limit 以内再按链网格**向上**取整」，所以真正渲得出来的最长一段
+        # 比 limit 本身最多高 2.083 s。这两个数**直接读本镜自己的 plan**（``frames`` /
+        # ``new_seconds`` 就是闸门算完的那一格），不在这里重算 —— 闸门与报错各算各的，
+        # 用户就会看到"报的超限"和"实际渲的"对不上（v61 的桩件也正是因此缺的件）。
+        ceiling_frames = int(plan.get("frames") or 0)
+        writable = float(plan.get("new_seconds") or 0.0)
+        ceiling = writable + replay
+        nominal = (item.get("shot") or {}).get("new_seconds_nominal")
+        wrote = ("作者写新增 %g 秒 → " % float(nominal)
+                 if nominal is not None else "")
+        bad.append("%s（%s链网格对齐后要新增 %g 秒 + 段首回放 %g 秒 = 生成 %g 秒 > "
+                   "本机上限 %g 秒（链网格上最多 %g 秒 / %d 帧），内容缺 %.3f 秒；"
+                   "本机上限下这一镜新增最多写 %g 秒）"
+                   % (label, wrote, seconds, replay, seconds + replay, limit,
+                      ceiling, ceiling_frames, short, writable))
+    if not bad:
+        return
+    raise ValueError(
+        "分镜保持原样，但下面这些镜装不进单次生成上限，**节点不会替你拆段**："
+        + "；".join(bad)
+        + "。两条出路：① 在脚本里把这几镜自己写成两镜，或把新增压到上面给的"
+          "「最多可写」以内（切点由你定，节点只照抄）；"
+          "② 把启动脚本里的 MARQUEE_MAX_GEN_SECONDS 设高或删除（默认 15 秒，"
+          "改完要重启 ComfyUI；帧数上去之后单步耗时可能成倍增长）。")
+
+
+def _shot_range_note(mode, plans, min_shot_seconds, max_shot_seconds):
+    """「最短/最长镜头」在本模式下不起作用时，说清楚为什么（F9）。
+
+    这两个控件只在**源视频自动切分**里参与切点合并/再切（见
+    ``_split_source_video``）；「分镜JSON」的段长是 JSON 里每段 duration 说了算，
+    控件一个字都不改 —— 但它们照样被 ``validate_inputs`` 校验（min>max 会拦），
+    于是"填了没反应"是静默的：用户改了数字、等了 40 分钟、段长没变。
+
+    只在**真的会误导人**时才出声，否则报告里多一条没信息量的长文案：
+      · 用户把控件从默认值挪开了 —— 他显然期望它有效果；
+      · JSON 里确有镜头落在他自己声明的区间外 —— 这正是段长问题的症状。
+    """
+    if mode == "video":
+        return ""
+    try:
+        # 控件缺位（老工作流没有这两个 widget）= 用户没动过 = 按默认值判"没动"，
+        # 不许把 None 当成 0 —— 那样每个老链子都会被报一条"你改了旋钮"。
+        lo = (float(min_shot_seconds) if min_shot_seconds is not None
+              else DEFAULT_MIN_SHOT_SECONDS)
+        hi = (float(max_shot_seconds) if max_shot_seconds is not None
+              else DEFAULT_MAX_SHOT_SECONDS)
+    except (TypeError, ValueError):
+        return ""
+    touched = (abs(lo - DEFAULT_MIN_SHOT_SECONDS) > 1e-6
+               or abs(hi - DEFAULT_MAX_SHOT_SECONDS) > 1e-6)
+    out = [i + 1 for i, item in enumerate(plans or ())
+           if hi > 0 and not (lo <= float(item.get("seconds") or 0.0) <= hi)]
+    if not touched and not out:
+        return ""
+    return ("「最短/最长镜头」（%g–%gs）不参与「分镜JSON」的段长：那是 JSON 里每段的 "
+            "duration 说了算，改这两个数不会改段长。%s"
+            % (lo, hi,
+               ("当前有 %d 个镜头在你声明的区间之外（第 %s 段）—— 要改段长得改剧本里"
+                "那些段的时长：节点不拆段、不合段、也不挪边界。"
+                "MARQUEE_MAX_GEN_SECONDS 只压低单次生成上限（需重启 ComfyUI），"
+                "压得比某一镜还短只会让那一镜报错停下，不会替它切开。"
+                % (len(out), ",".join(str(n) for n in out[:8])))
+               if out else ""))
+
+
+def _drift_arrest_note(settings):
+    """「防漂移」在 pixel 交接下不起作用时说清楚为什么（第 6 轮 N1，同 F9 那条原则）。
+
+    ``drift_arrest`` 修的是**交给下一段的 latent**（``engine.arrest_drift`` 只在
+    anchor 带 ``video_latent`` 时动手，pixel anchor 原样返回），而交接模式选 pixel
+    时交出去的是解出来的画面，根本没有 latent 可修正。以前这件事只在服务器日志里
+    说一句（``nodes.py`` 每段一行），报告与面板全程安静 —— 用户看到的正是"防漂移
+    明明开了，链子照样越走越偏"。
+    """
+    try:
+        strength = float((settings or {}).get("drift_arrest") or 0.0)
+    except (TypeError, ValueError):
+        return ""
+    if strength <= 0:
+        return ""
+    if str((settings or {}).get("handoff_mode") or "latent") != "pixel":
+        return ""
+    return ("「防漂移」%.3f 在本轮**不起作用**：交接模式是 pixel，交出去的是解出来的"
+            "画面而不是 latent，没有 latent 可以被修正（每段的交接因此原样漂下去）。"
+            "要防漂移请把「H3 链路设置」的交接模式改回 latent。" % strength)
+
+
+def _ref_token_estimate(image, mode, settings):
+    """一张参考图进模型要占多少视觉 token（只读估算，不参与缓存键）。
+
+    口径与核心一致：先按 ``ref_image_size`` 算出**进模型的实际尺寸**
+    （``_ref_effective_size``），再按 VAE ÷16 + 2×2 patchify 折算
+    （``ref_images.ref_token_cost``，除数 32）。参考 token 每一步采样都要一起
+    算，8 GB 卡上这就是时间；所以拆视图必须按预算挑，不能一次灌满九槽。
+    """
+    if image is None or getattr(image, "ndim", 0) != 4 or image.shape[0] == 0:
+        return 0
+    w, h = int(image.shape[2]), int(image.shape[1])
+    eff = _ref_effective_size((w, h), mode, settings) or (w, h)
+    return ref_images_mod.ref_token_cost(eff[0], eff[1])
+
+
+def _prepare_shot_images(asset, item, ref_pool, settings, ref_image_size,
+                         warnings, ref_rows, ref_seen, pool_ids, shot_no,
+                         ref_views=None, ref_view_budget=0,
+                         ref_view_mode="append"):
+    shot = item["shot"]
+    # 要槽号而不只是图：拆分后 <Picture N> 的编号会挪位，改写提示词必须知道
+    # 第 k 张来自哪个槽（见 ref_images.plan_shot_references）。
+    picks, numbers = ref_images_mod.resolve_shot_ref_slots(
+        shot, ref_pool, warnings=warnings,
+        loader=lambda path: _load_script_image(path, "分镜参考图"))
+    override, mapping, used = list(picks), {}, 0
+    if ref_views:
+        if ref_view_mode == "replace":
+            # 整张拼贴换成第一格：总览那一格通常是正脸，信息量最大。
+            subs = {n: (ref_views.get(n) or [None])[0] for n in numbers
+                    if ref_views.get(n)}
+            base = ([subs.get(n, p) for p, n in zip(picks, numbers)]
+                    + list(picks[len(numbers):]))
+        else:
+            base = list(picks)
+        override, mapping, used = ref_images_mod.plan_shot_references(
+            base, numbers, ref_views, max_images=MAX_REFERENCE_IMAGES,
+            token_budget=int(ref_view_budget or 0),
+            token_of=lambda t: _ref_token_estimate(t, ref_image_size, settings))
+        if not used:
+            # 一格都塞不进（槽位已满 / 预算为 0）：replace 只把整张换成第一格、
+            # 换不来任何额外视角，那是纯亏。退回原列表 = 这一镜等价于开关关闭。
+            override, mapping = list(picks), {}
+        else:
+            pool_ids.update(id(t) for cells in ref_views.values() for t in cells)
+            if warnings is not None:
+                warnings.append(
+                    "分镜 %d：多视图拼贴已拆成单视图注入，本镜追加 %d 张（参考 token "
+                    "约 %d，预算 %s）。提示词里的 <Picture N> 已按新编号同步改写。"
+                    % (shot_no, used,
+                       sum(_ref_token_estimate(t, ref_image_size, settings)
+                           for t in override),
+                       int(ref_view_budget or 0) or "不限"))
+    raw_images = segment_images(asset, shot, override)
+    from_pool = bool(override) and all(id(t) in pool_ids for t in raw_images)
+    images, details = _prepare_ref_images(
+        raw_images, ref_image_size, settings,
+        labels=None if from_pool else
+        ["分镜%d·图%d" % (shot_no, k + 1) for k in range(len(raw_images))])
+    if not from_pool:
+        for detail in details:
+            key = (detail["orig"], detail["new"])
+            if key not in ref_seen:
+                ref_seen.add(key)
+                ref_rows.append(detail)
+    if len(images) > MAX_REFERENCE_IMAGES:
+        warnings.append("分镜 %d 用了 %d 张参考图，H3 只认前 %d 张"
+                        % (shot_no, len(images), MAX_REFERENCE_IMAGES))
+    # ★ 编号改写与追加图**必须成对生效**，且要幂等：同一个 plan 在修复路径里可能
+    #   再过一次本函数，直接改写 item["prompt"] 会把 <Picture 1> 展开第二次。
+    #   所以永远从 prompt_raw 出发重写，改写结果落回 prompt（缓存键、续渲对账
+    #   _why_not_reused、prepared_segment 读的都是 prompt，三处口径自动一致）。
+    if mapping:
+        original = item.get("prompt_raw")
+        if original is None:
+            original = item.get("prompt") or ""
+            item["prompt_raw"] = original
+        item["prompt"] = ref_images_mod.rewrite_picture_tags(original, mapping)
+    return images
+
+
+def _plan_warnings(item, index, total, handoff_seconds, warnings):
+    shot = item["shot"]
+    plan = item["plan"]
+    replay_in = item["replay_in"]
+    is_last = index == total - 1
+    if shot.get("hard_cut"):
+        warnings.append("分镜 %d：HARD CUT，本段不接上一段尾帧" % (index + 1))
+    # ★ 2026-12-05：首段与硬切段的 ``replay_in`` 按定义就是 0（首段没有上一段可接；
+    #   硬切段自己声明不回放），拿它们去跟全局 1.625s 比，每条链的第 1 段都会报一句
+    #   「分镜 1 使用自己的回放 0.000s，未跟随全局 1.625s」—— 把"按定义如此"说成
+    #   "配置错了"，用户照着去改剧本只会把首段也接上尾巴。
+    elif index > 0 and abs(replay_in - float(handoff_seconds)) > 0.001:
+        warnings.append("分镜 %d 使用自己的回放 %.3fs，未跟随全局 %.3fs"
+                        % (index + 1, replay_in, float(handoff_seconds)))
+    # ★ 2026-12-11（成片接缝对账）：切点核对以前**只在渲完之后**跑
+    #   （``engine.cut_plan_match`` 挂在逐段指标里），于是"这一刀写在会被裁掉的回放窗里"
+    #   和"两刀撞在同一秒"这种纯算术就能发现的问题，要烧一整段 GPU 时间才出声
+    #   （实测剧本写过 S3/S4 同@2.200s、也写过落在 1.6s 窗内的刀）。这里在规划阶段
+    #   用同一个解析器预检一遍，只报不改 —— 判据口径与渲后核对一致。
+    # ★ 2026-12-12（v7 段 4 对账）：段长也要递进去。实测剧本把收束刀写成
+    #   ``S5@14.375s``，而本段正好 14.375s / 345 帧（末帧 14.333s）—— 这一刀在本段
+    #   根本没有可落的帧，渲后质检却把它算成"模型没切"，于是作者的记账错被读成
+    #   模型的执行失败，白重渲一次。
+    _pre = cut_preflight_note(cut_plan_preflight(
+        item.get("prompt") or "", plan.get("handoff"),
+        segment_seconds=plan.get("gen_seconds")
+        or plan["frames"] / float(FPS)))
+    if _pre:
+        warnings.append("分镜 %d 剧本切点预检：%s" % (index + 1, _pre))
+    if plan["requested_frames"] != plan["frames"]:
+        warnings.append(
+            "分镜 %d：%.2fs = %d 帧不在 17k+5 网格上，已上调到 %d 帧"
+            % (index + 1, plan["gen_seconds"], plan["requested_frames"],
+               plan["frames"]))
+    if replay_in and not plan["handoff"] and not is_last:
+        warnings.append(
+            "分镜 %d 太短，已自动关闭回放衔接（否则整段都是回放）" % (index + 1))
+    if plan.get("handoff_raised"):
+        warnings.append(
+            "分镜 %d：回放 %.3fs 不在 17k+5 网格上，已上调到 %.3fs（%d 帧）"
+            % (index + 1, replay_in, plan["handoff"], plan["handoff_frames"]))
+    if plan["frames"] <= MIN_SHOT_FRAMES and item["seconds"] > 0:
+        warnings.append("分镜 %d 只有 %d 帧，接近 H3 下限，建议加长"
+                        % (index + 1, plan["frames"]))
+    if item["seconds"] < 5.0:
+        warnings.append(
+            "分镜 %d 时长 %.2fs 低于 H3 的 5–15s 训练区间，可能产生小方块或结构花屏；"
+            "建议至少 5s，并优先使用 960×544 等训练画幅。"
+            % (index + 1, item["seconds"]))
+    if plan["frames"] > MAX_LENGTH:
+        warnings.append(
+            "分镜 %d：%d 帧（%.2fs）超过 H3 训练上限 %d 帧（%.2fs）—— 能渲，"
+            "但这段的动作与口型没有训练保障。要更长请在剧本里把它写成两镜、用回放接起来"
+            "（节点不会替你拆段）。"
+            % (index + 1, plan["frames"], plan["frames"] / float(FPS),
+               MAX_LENGTH, MAX_LENGTH / float(FPS)))
+    # ★ 2026-12-05（第 5 轮排查 F15）到 2026-12-12 为止，这里还有一条"结尾约 N 秒会被
+    #   齐根截断，请拆成两段"的告警。那个口径已经不成立：超过单次生成上限的镜现在由
+    #   :func:`_oversize_guard` 直接停下（既不截断也不自动拆段），走到这里说明每一镜
+    #   都装得下，``content_short_seconds`` 必然在容差以内。
+
+    if not is_last and not on_both_clocks(plan["frames"]):
+        nearest = nearest_chain_length(plan["frames"])
+        warnings.append(
+            "分镜 %d：%d 帧满足 17k+5，但不是 3 的倍数 —— 音频 40 Hz 只能落 "
+            "%d 步，与画面差 %.1f ms，每道接缝都差这么多并逐段累积。"
+            "最近的合法长度是 %d 帧（%.2fs）。"
+            % (index + 1, plan["frames"],
+               audio_latent_frames(plan["frames"]),
+               abs(audio_clock_error_ms(plan["frames"])),
+               nearest, nearest / float(FPS)))
+
+
+def _coerce_h264_gop(value, default=24):
+    """把 UI 里的关键帧间隔收敛成 int；空白按 default 处理。
+
+    ★ 为什么不能直接 ``int(value)``：ComfyUI 在**节点代码执行之前**按 schema
+      的 IO 类型转换控件值。这个控件是后加的，老工作流在该位置存的是空串
+      ``""``，``int("")`` 会在 ``execution.py`` 里抛 ValueError，节点根本没
+      机会运行（日志表现为 "Failed to convert an input value to a INT value"
+      并把自定义校验错误广播到所有输入）。空串与 None 一样，语义就是
+      "用户没动过这个 optional 控件"，按默认值处理。
+    """
+    if value is None:
+        return default
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return default
+    try:
+        gop = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("h264_gop：关键帧间隔必须是整数。")
+    if not 0 <= gop <= 600:
+        raise ValueError(
+            "h264_gop：关键帧间隔必须在 0–600 帧之间（当前 %s）。" % value)
+    return gop
+
+
+#: 交付编码器：值 → PyAV 的编码器名。``h264`` 走 libx264（老行为），
+#: ``av1`` 走 libsvtav1 + 10-bit。刻意**不暴露 av1_nvenc**：实测本机
+#: ``avcodec_open2("av1_nvenc", {...})`` 对 rc/qp/cq/b 一律返回 22（硬失败，
+#: 不像 SVT 那样静默忽略私参），裸开虽然能出文件但默认码控给出 26 Mbps / 帧，
+#: 比 SVT preset 0 还大 7 倍 —— 想快直接用 SVT preset 8（294 帧 1.7 秒）就够了。
+OUT_CODEC_OPTIONS = ("h264", "av1")
+OUT_CODEC_ENCODERS = {"h264": "libx264", "av1": "libsvtav1"}
+
+#: 多视图拆分模式，见 ``_split_ref_views`` 上方的实测注释。
+REF_MULTIVIEW_MODES = ("off", "append", "replace")
+
+
+def _coerce_out_codec(value, default="h264"):
+    """交付编码器：容错 + 归一。
+
+    ★ 默认必须是 ``h264``：这是后加控件，老工作流在这个位置存的是空串，
+      判成"非法"会让整个节点排队失败（``h264_gop`` 用 INT 时踩过一次）。
+    """
+    text = str(value or "").strip().lower()
+    if not text:
+        return default
+    if text in ("av1", "libsvtav1", "svtav1"):
+        return "av1"
+    if text in ("h264", "libx264", "x264"):
+        return "h264"
+    raise ValueError("交付编码器只认 h264 / av1（当前 %r）。" % value)
+
+
+def _coerce_av1_preset(value, default=6):
+    """SVT-AV1 preset：0–12。空串 / None 走默认（同 ``_coerce_h264_gop`` 的教训）。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    try:
+        preset = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("AV1 速度档必须是 0–12 的整数。")
+    if not 0 <= preset <= 12:
+        raise ValueError(
+            "AV1 速度档必须在 0–12 之间（当前 %s）。" % value)
+    return preset
+
+
+def _coerce_ref_view_budget(value, default=3000):
+    """参考 token 预算：非负整数；空串走默认。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    try:
+        budget = int(float(value))
+    except (TypeError, ValueError):
+        raise ValueError("参考 token 预算必须是整数（0 = 不限）。")
+    if budget < 0:
+        raise ValueError("参考 token 预算不能是负数（当前 %s）。" % value)
+    return budget
+
+
+def _coerce_ref_multiview(value, default="off"):
+    """多视图拆分模式。★ 默认 ``off`` —— 后加控件在老工作流里是空串，
+    而且这个开关会**改提示词与参考图集合**（进 segment_key），
+    绝不能在用户没主动选择时悄悄改变成片。"""
+    text = str(value or "").strip().lower()
+    if not text:
+        return default
+    if text in REF_MULTIVIEW_MODES:
+        return text
+    raise ValueError("多视图拆分只认 off / append / replace（当前 %r）。" % value)
+
+
+def _coerce_ref_anchor(value):
+    """参考锚定强度（核心未公开的 ``visual_cond_noise_aug``）。空 = 不动核心默认。
+
+    ★ **刻意默认 None 而不是 0.999**：0.999 是核心 ``VISUAL_COND_TIMESTEP``，只要
+      它被写进 settings，``session.segment_key`` 就会把 ``visual_cond_aug`` 算进
+      payload —— 每个既有会话升级后全量重渲。空才是"用户没碰过"，那时一个键都不写。
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    try:
+        aug = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("参考锚定强度必须是 0–1 之间的小数（留空 = 核心默认）。")
+    if not 0.0 <= aug <= 1.0:
+        raise ValueError("参考锚定强度必须在 0–1 之间（当前 %s）。" % value)
+    return aug
+
+
 class H3DirectorNode(io.ComfyNode):
     """One node to replace: MinimaxH3ScriptBoard + H3ScriptBatchRender +
     H3ChainToVideo + H3SegmentTimeline + H3StoryboardSave + H3ShotSplit."""
@@ -1487,6 +2877,11 @@ class H3DirectorNode(io.ComfyNode):
             node_id="H3Director",
             display_name="H3 导演（剧本/源视频 → 渲染 → 时间线 → 成片）",
             category=CATEGORY,
+            # ★ 2026-12-03：这个节点自己完成渲染/拼接/落盘，输出常常只接到
+            #   预览或干脆悬空。ComfyUI 只保留 "output node" 及其祖先，不标
+            #   这一位时一张合法的工作流会在执行前被判 "prompt_no_outputs"，
+            #   节点根本没机会跑。
+            is_output_node=True,
             description=(
                 "One node for the whole take. Pick 剧本来源, connect `settings` "
                 "(H3_SETTINGS), and the node renders every shot, joins them, "
@@ -1549,15 +2944,19 @@ class H3DirectorNode(io.ComfyNode):
                     optional=True, advanced=True,
                     tooltip="仅「源视频自动切分」生效：high 切得更碎。"),
                 io.Float.Input(
-                    "min_shot_seconds", display_name="最短镜头（秒）", default=1.0,
+                    "min_shot_seconds", display_name="最短镜头（秒）",
+                    default=DEFAULT_MIN_SHOT_SECONDS,
                     min=0.2, max=15.0, step=0.1, round=False, optional=True,
                     advanced=True,
-                    tooltip="短于这个时长的碎镜头会被合并掉。"),
+                    tooltip="仅「源视频自动切分」生效：短于这个时长的碎镜头会被合并掉。"
+                            "「分镜JSON」的段长由 JSON 的 duration 决定，本控件不参与。"),
                 io.Float.Input(
-                    "max_shot_seconds", display_name="最长镜头（秒）", default=15.0,
+                    "max_shot_seconds", display_name="最长镜头（秒）",
+                    default=DEFAULT_MAX_SHOT_SECONDS,
                     min=1.0, max=60.0, step=0.5, round=False, optional=True,
                     advanced=True,
-                    tooltip="长于这个时长的镜头会被再切开（H3 单次上限约 15s）。"),
+                    tooltip="仅「源视频自动切分」生效：长于这个时长的镜头会被再切开"
+                            "（H3 单次上限约 15s）。「分镜JSON」的段长由 JSON 决定。"),
                 io.String.Input(
                     "fallback_prompt", display_name="缺省提示词",
                     default="保持画面内容与镜头运动连贯", multiline=True,
@@ -1595,9 +2994,12 @@ class H3DirectorNode(io.ComfyNode):
                             "（例如 40GB 内存）务必设 0 —— 实测会在重载时 100% CPU 空转卡死。"
                             "设为 0 时每段仍做 gc / 死槽清理 / 清显存，只是不丢权重。"),
                 io.Float.Input(
-                    "crf", default=14.0, min=0.0, max=51.0, step=1.0, optional=True,
+                    "crf", default=10.0, min=0.0, max=51.0, step=1.0, optional=True,
                     advanced=True,
-                    tooltip="拼接成片的质量；0=无损，越低越大。"),
+                    tooltip="拼接成片的质量；0=无损，越低越大。\n\n"
+                            "默认 10（与段缓存同档）：成片只经过这一次必要的编码，"
+                            "低于原来的 14 可以减少快运动处的块状压缩痕迹。"
+                            "已有工作流若保存过 14，会继续用 14。"),
                 io.Float.Input(
                     "stabilize", display_name="亮度稳定", default=0.0, min=0.0,
                     max=1.0, step=0.05, round=False, optional=True,
@@ -1631,9 +3033,18 @@ class H3DirectorNode(io.ComfyNode):
                     options=REF_SIZE_OPTIONS, default=REF_SIZE_MATCH,
                     optional=True, advanced=True,
                     tooltip="参考图统一预处理：match=跟随输出画布的最长边，"
-                            "其余为最长边像素上限。只缩不放，并把宽高对齐到 32"
+                            "其余数字为最长边像素上限。只缩不放，并把宽高对齐到 32"
                             "（H3 的 VAE ÷16 后再 2×2 patch，非 32 倍数会在"
-                            "采样时崩在 patchify）。"),
+                            "采样时崩在 patchify）。"
+                            "★ max=强参考口径，本包不再缩放，交给核心按 2048 **短边**"
+                            "缩放（comfy_extras/nodes_minimax_h3.py 的 "
+                            "REF_IMAGE_SHORT_EDGE）；核心 tooltip 写明它 'for best "
+                            "identity fidelity'，人物/服装/场景绑得更牢。代价也真实："
+                            "参考 token 每一步采样都要带上，显存和耗时成倍涨，"
+                            "8GB 上多张大图很可能 OOM。"
+                            "注意 match 是**按面积**缩：横屏参考喂竖屏画布时整张图会被"
+                            "压到画布面积，多视图拼图每格只剩一两百像素 —— 报告里"
+                            "「进模型」那一列就是缩放后的真实尺寸，会一并给出告警。"),
                 # NOTE: Autogrow.Input has no `advanced` kwarg in comfy_api
                 # (signature: id, template, display_name, optional, tooltip,
                 # lazy, extra_dict). Passing it raises TypeError and takes the
@@ -1758,6 +3169,128 @@ class H3DirectorNode(io.ComfyNode):
                             "960×544，竖屏 544×960，0.4–0.8 MP 是 24fps 的甜点区。"
                             "超出会提示，但不会拦 —— 能渲，坏的是构图与人体结构。\n\n"
                             "⚠ 与「输出宽度」同：两个要么都填要么都留 0。"),
+                # ★ 编码抗花屏（2026-11-29）：必须挂在**列表末尾** —— widget 顺序
+                #   就是已存工作流 widgets_values 的对齐顺序。新增控件不影响
+                #   既有工作流（ComfyUI 会给缺失的 optional 输入填 default）。
+                # ★ 核心 IO 类型用 STRING、前端控件仍用 INT（widgetType）：
+                #   ComfyUI 会对 INT 控件先做 int(value)，而本控件是后加的，
+                #   老工作流在这个位置存的是空串 ""（2026-12-01 实测：整个
+                #   H3Director 被判为无效，连所有输入都被误报）。STRING 只做
+                #   str(value)，空串能安全进节点，再由 _coerce_h264_gop 按默认
+                #   值 24 解释；widgetType=INT + min/max/step 保持数字输入框。
+                io.String.Input(
+                    "h264_gop", display_name="关键帧间隔（帧，0=默认）", default="24",
+                    optional=True, advanced=True,
+                    extra_dict={"widgetType": "INT", "min": 0, "max": 600, "step": 1},
+                    tooltip="成片 / 段 mp4 的 H.264 关键帧间隔。默认 24（约每秒一个）。\n\n"
+                            "ComfyUI 自带编码器用 libx264 默认值 keyint=250、bframes=3："
+                            "8 秒段常常只有段首一个关键帧，拼接处的快运动或硬切只能靠 "
+                            "P/B 帧预测，参考帧跟不上就解码出 16×16 的小方块花屏。"
+                            "缩短 GOP 让每帧最多隔 24 帧就有一个完整参考帧，花屏被限制在"
+                            "很短的一段里。0 = 回到 libx264 默认值。\n\n"
+                            "★ 这是编码参数，不进 segment_key：改动只影响输出文件，"
+                            "不会让已经渲好的段重渲。\n\n"
+                            "★ 老工作流里本控件为空串时按默认 24 处理，不会报错。"),
+                io.Boolean.Input(
+                    "h264_bframes", display_name="允许 B 帧（关=抗花屏）",
+                    default=False, optional=True, advanced=True,
+                    tooltip="默认关。关掉 B 帧后每一帧都只参考过去的帧，解码顺序=显示顺序，"
+                            "接缝处的宏块预测失败不会再出现成片里。\n\n"
+                            "打开可省一点码率、文件更小，但会重新引入 B 帧参考链；"
+                            "只有确认成片没有花屏时才建议打开。\n\n"
+                            "★ 同 h264_gop：不进 segment_key，不会触发重渲。"),
+                # ★ AV1 交付（2026-12-06 第 29 轮）。实测本机（RTX 4070 Laptop +
+                #   PyAV 19.1 / libavcodec 63 / SVT-AV1 4.x）：
+                #     · libsvtav1 可用，yuv420p10le 能塞进 MP4；
+                #     · 294 帧 544×960 preset 6 只要 3.7 秒，preset 0 要 74 秒 ——
+                #       相对单段 80 分钟的渲染，编码耗时是零头；
+                #     · 同 CRF 下 AV1 更小且 PSNR 更高（97 帧真实素材，crf14：
+                #       x264 4.19 MB / 53.98 dB vs AV1 3.15 MB / 57.33 dB）。
+                #   ★ 刻意用「编码器」而不是「容器」：交付仍是 .mp4，Chrome / Edge /
+                #     VLC / mpv 直接放，QuickTime 与旧版 PowerPoint 放不了 —— 需要
+                #     给苹果生态交付就留 h264。
+                io.Combo.Input(
+                    "out_codec", display_name="交付编码器",
+                    options=["h264", "av1"], default="h264", optional=True,
+                    advanced=True,
+                    tooltip="段 mp4 与成片的编码格式。默认 h264（老行为，逐比特不变）。\n\n"
+                            "av1 = SVT-AV1 + **10-bit**（yuv420p10le）。同 CRF 下比 x264 小 "
+                            "25%、PSNR 高 3 dB 以上；10-bit 把同一段斜坡的码字密度提到 4 倍，"
+                            "暗部渐变不必靠量化噪声硬撑。\n\n"
+                            "★ 别把它当暗部救星：第 28 轮量到的「暗部 IQR 28.3 级、p1 0.0"
+                            "（黑场压死）」是**旧链路**的片子。本轮改完工作流后新渲的素材"
+                            "IQR 47.7、p1 2.7，已交付的 h264 crf14 成片 IQR 47.5 —— 编码只"
+                            "掉 0.2 级。所以 AV1 现在省的是体积、买的是保真余量，暗部本身"
+                            "要往渲染侧找。\n\n"
+                            "★ 编码参数不进 segment_key：换编码器不会让已渲好的段重渲。\n"
+                            "★ AV1 文件在 QuickTime / 旧 PowerPoint 里放不了（Chrome、"
+                            "Edge、VLC、mpv 都可以）。要交给苹果生态就留 h264。\n"
+                            "★ 段缓存像素选 ffv1 时，边车仍是 FFV1 无损，不受这里影响。"),
+                io.String.Input(
+                    "av1_preset", display_name="AV1 速度档（0-12）", default="6",
+                    optional=True, advanced=True,
+                    extra_dict={"widgetType": "INT", "min": 0, "max": 12, "step": 1},
+                    tooltip="SVT-AV1 的 preset：0 最慢最省，12 最快。**默认 6**。\n\n"
+                            "实测本素材（544×960，294 帧）：preset 6 = 3.7 s，preset 8 = "
+                            "1.7 s，preset 0 = 74 s；从 6 到 0 只再省约 7% 体积。单段渲染"
+                            "本身要 80 分钟，所以这档基本随便挑 —— 要极致压缩再往下调。\n\n"
+                            "★ 同 h264_gop：STRING 收值 + 前端 INT 控件，老工作流这里的"
+                            "空串按默认 6 处理，不会让节点校验失败。"),
+                # ★ 多视图拼贴拆分：详见 _split_ref_views 上方的实测注释。
+                io.Combo.Input(
+                    "ref_multiview", display_name="多视图拆分",
+                    options=["off", "append", "replace"], default="off",
+                    optional=True, advanced=True,
+                    tooltip="把「一张图里塞了多个视角」的参考拼贴切成单视图分别注入。\n\n"
+                            "为什么值得开：三张 2048×1088 的 Qwen 四视图拼贴，白底占 "
+                            "47--52%，走核心 match（逐张按生成面积缩放）后整张只剩 "
+                            "992×512，三格每格约 17 万像素 —— 脸不到一万像素。先切格再送，"
+                            "每格按自己的比例各拿一份面积预算（约 52 万像素），**单视图"
+                            "有效像素 ×3.1**，代价是每格多约 500 个参考 token。\n\n"
+                            "off（默认）= 完全不切，既有工作流的取图与缓存键逐比特不变。\n"
+                            "append = 保留整张拼贴，再把每格追加进去（视角最全，token 最多）。\n"
+                            "replace = 用第一格替掉整张，再追加其余格（省 token，丢掉总览）。\n\n"
+                            "★ 拆分会挪动 <Picture N> 的编号（核心按接图顺序编号，不是按槽号），"
+                            "所以节点会同步改写提示词里的标签 —— 报告里会写清改了什么。\n"
+                            "★ 只有列投影/行投影都出现明确白缝、且每格都满足官方约束"
+                            "（每边 ≥256、宽高比 0.4–2.5）的图才会被切；实拍图内容连成一片，"
+                            "自然不会被误切。\n"
+                            "⚠ append / replace 会改变提示词与参考图集合 → 进 segment_key，"
+                            "已渲好的段会重渲。"),
+                io.String.Input(
+                    "ref_view_budget", display_name="参考 token 预算（0=不限）",
+                    default="3000", optional=True, advanced=True,
+                    extra_dict={"widgetType": "INT", "min": 0, "max": 100000, "step": 100},
+                    tooltip="多视图拆分最多把参考 token 堆到多少（估算口径：进模型的实际"
+                            "尺寸 ÷16 再 2×2 patch）。0 = 不限，只受 9 张上限约束。\n\n"
+                            "参考 token 每一步采样都要一起算，在 8 GB 卡上这就是时间。"
+                            "实测一格单视图约 520 token，整张拼贴约 500 token，视频本身"
+                            "约 15k–23k token —— 默认 3000 大约允许「两到三个额外视角」，"
+                            "超出预算的格会被丢掉并写进报告。\n\n"
+                            "★ 只裁追加的视图，已接的槽永远保留。"),
+                # ★ 参考锚定强度：核心未公开但**已接线**的 visual_cond_noise_aug
+                #   （comfy/model_base.py:2282 → comfy/ldm/minimax/model.py:570）。
+                #   它是"强化参考注入"里唯一**零 token 成本**的一颗：不动参考图的
+                #   数量与尺寸，只动这些行进 Transformer 时掺多少噪声、标成哪个 timestep。
+                io.String.Input(
+                    "ref_anchor", display_name="参考锚定强度（空=默认）",
+                    default="", optional=True, advanced=True,
+                    extra_dict={"widgetType": "FLOAT", "min": 0.0, "max": 1.0,
+                                "step": 0.05},
+                    tooltip="参考行进模型时被标的「干净程度」，核心默认 0.999。\n\n"
+                            "机制就两行（不是推测）：参考的 latent 行先做 "
+                            "``r = a*r + (1-a)*noise``，再把它的 timestep 标成 ``a``。"
+                            "a=1 → 不掺噪声、标成「完全干净」，模型把参考当**事实**；"
+                            "a 调低 → 掺进 (1-a) 噪声并标成「还没去噪」，模型就敢自己"
+                            "重画细节，参考退化成**草稿**。\n\n"
+                            "怎么用：人物/场景对不上参考 → 往 1.0 推（0.999→1.0 只去掉 "
+                            "0.1% 抖动，收益很小，别指望它换脸）；参考想锁死、画面动不"
+                            "起来 → 往下拉到 0.9 附近松绑。\n"
+                            "★ 留空 = 完全不写这个键，取图、采样与缓存键和旧版逐比特一致。\n"
+                            "★ 本机**没做过 A/B 渲染对比**（一次对比 = 80 分钟），所以上面"
+                            "讲的是机制和方向，不是实测收益。\n"
+                            "⚠ 填上之后它就是像素级参数 → 进 segment_key，改数值会重渲。"),
+
             ],
             outputs=[
                 io.String.Output(
@@ -1774,19 +3307,90 @@ class H3DirectorNode(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, source=SOURCE_JSON, settings=None, shots_json="", video=None,
-                video_path="", global_prompt="", prompt_lines="",
-                sensitivity="medium", min_shot_seconds=1.0,
-                max_shot_seconds=15.0,
-                fallback_prompt="保持画面内容与镜头运动连贯", chain_state=None,
-                session_name="", max_shots=0,
-                handoff_seconds=1.625, resume=True, duration_is_new_content=True,
-                unload_every=2, crf=14.0, stabilize=0.0,
-                build_timeline=True, export_segments=False, ref_images=None,
-                ref_image_size=REF_SIZE_MATCH, pack_info="",
-                ref_classify="", repair_segment=0, run_segments="",
-                refine=None, face_refine=None, seg_cache_codec="h264",
-                width=0, height=0):
+    def validate_inputs(cls, **kwargs):
+        # 验证阶段拿不到连线值，settings 是否为 None 只能由 execute 判断；
+        # 但**控件里的数字**拿得到，这里在排队前就拦下会白烧显卡的输入。
+        crf = kwargs.get("crf")
+        if crf is not None:
+            try:
+                crf = float(crf)
+            except (TypeError, ValueError):
+                return "成片画质 CRF 必须是数字。"
+            # ★ 值域随编码器变：x264/x265 的 CRF 到 51，SVT-AV1 到 63。写死 51
+            #   会把"把 AV1 推到接近无损"这个正当用法在排队阶段就判死。
+            try:
+                codec = _coerce_out_codec(kwargs.get("out_codec"))
+            except ValueError as exc:
+                return str(exc)
+            crf_max = 63.0 if codec == "av1" else 51.0
+            if not 0.0 <= crf <= crf_max:
+                return "成片画质 CRF 必须在 0–%d 之间（当前 %s，编码器 %s）。" % (
+                    int(crf_max), crf, codec)
+        if kwargs.get("ref_anchor") not in (None, ""):
+            try:
+                _coerce_ref_anchor(kwargs.get("ref_anchor"))
+            except ValueError as exc:
+                return str(exc)
+        for key in ("av1_preset", "ref_view_budget", "ref_multiview"):
+            value = kwargs.get(key)
+            if value is None or (isinstance(value, str) and not value.strip()):
+                continue          # 后加控件在老工作流里是空串 = 用户没动过
+            try:
+                {"av1_preset": _coerce_av1_preset,
+                 "ref_view_budget": _coerce_ref_view_budget,
+                 "ref_multiview": _coerce_ref_multiview}[key](value)
+            except ValueError as exc:
+                return str(exc)
+        gop = kwargs.get("h264_gop")
+        if gop is not None:
+            try:
+                _coerce_h264_gop(gop)
+            except ValueError as exc:
+                # 带上字段名：ComfyUI 会把 validate_inputs 的返回值广播到
+                # 每一个输入上，不带字段名时日志像 30 个控件全坏了。
+                return str(exc)
+        lo, hi = kwargs.get("min_shot_seconds"), kwargs.get("max_shot_seconds")
+        if lo is not None and hi is not None:
+            try:
+                if float(lo) > float(hi):
+                    return "最短镜头（%s 秒）不能大于最长镜头（%s 秒）。" % (lo, hi)
+            except (TypeError, ValueError):
+                pass
+        return True
+
+    @classmethod
+    def execute(cls, *args, **kwargs):
+        # ★ 2026-11-28（selfcheck P2）：set_phase(node_id, None) 原先只在
+        #   **成功路径**的末尾调用 —— 渲染中途抛异常（OOM / 队列中断 / 某段
+        #   质检崩）时，routes 的相位心跳会带着"条件编码 → 采样 → …"这个
+        #   相位与一路增长的 elapsed **永远**广播下去，前端小马定格在采样中。
+        #   finally 里清一次是幂等的：成功路径末尾本来就会清，这里只兜异常
+        #   的底。_execute_body 里原路返回 / 抛出都不受影响。
+        node_id = _node_id(cls)
+        try:
+            return cls._execute_body(*args, **kwargs)
+        finally:
+            try:
+                routes_mod.set_phase(node_id, None)
+            except Exception:                              # pragma: no cover
+                pass
+
+    @classmethod
+    def _execute_body(cls, source=SOURCE_JSON, settings=None, shots_json="", video=None,
+                      video_path="", global_prompt="", prompt_lines="",
+                      sensitivity="medium", min_shot_seconds=1.0,
+                      max_shot_seconds=15.0,
+                      fallback_prompt="保持画面内容与镜头运动连贯", chain_state=None,
+                      session_name="", max_shots=0,
+                      handoff_seconds=1.625, resume=True, duration_is_new_content=True,
+                      unload_every=2, crf=10.0, stabilize=0.0,
+                      build_timeline=True, export_segments=False, ref_images=None,
+                      ref_image_size=REF_SIZE_MATCH, pack_info="",
+                      ref_classify="", repair_segment=0, run_segments="",
+                      refine=None, face_refine=None, seg_cache_codec="h264",
+                      width=0, height=0, h264_gop=24, h264_bframes=False,
+                      out_codec="h264", av1_preset=6, ref_multiview="off",
+                      ref_view_budget=3000, ref_anchor=None):
         mode = _source_mode(source)
         node_id = _node_id(cls)
 
@@ -1798,17 +3402,30 @@ class H3DirectorNode(io.ComfyNode):
         # documented default instead of crashing on float(None).
         sensitivity = sensitivity or "medium"
         if min_shot_seconds is None:
-            min_shot_seconds = 1.0
+            min_shot_seconds = DEFAULT_MIN_SHOT_SECONDS
         if max_shot_seconds is None:
-            max_shot_seconds = 15.0
+            max_shot_seconds = DEFAULT_MAX_SHOT_SECONDS
         if max_shots is None:
             max_shots = 0
         if handoff_seconds is None:
             handoff_seconds = 1.625
         if crf is None:
-            crf = 14.0
+            crf = 10.0
         if stabilize is None:
             stabilize = 0.0
+        # 0 由 video_io 解释成 libx264 的 keyint=250；None / 空串（老工作流
+        # 在这个后加控件的位置存的是 ""）都走默认 24，即抗花屏路径。
+        h264_gop = _coerce_h264_gop(h264_gop)
+        h264_bframes = bool(h264_bframes)
+        # ★ 四个新控件全部容错：它们是**后加的**，老工作流在这些位置存的是空串，
+        #   而 int('') 会在节点执行前把整个 H3Director 判为无效（h264_gop 踩过一次，
+        #   见 tests/test_h264_encoding.py 第 ⑤ 组）。
+        out_codec = _coerce_out_codec(out_codec)
+        av1_preset = _coerce_av1_preset(av1_preset)
+        ref_multiview = _coerce_ref_multiview(ref_multiview)
+        ref_view_budget = _coerce_ref_view_budget(ref_view_budget)
+        codec_name = OUT_CODEC_ENCODERS[out_codec]
+        ref_anchor = _coerce_ref_anchor(ref_anchor)
         ref_image_size = ref_image_size or REF_SIZE_MATCH
 
         # 1. Resolve the shot list --------------------------------------------
@@ -1843,6 +3460,7 @@ class H3DirectorNode(io.ComfyNode):
                     "把分镜资产结果JSON 接到 shots_json，或把「剧本来源」"
                     "切成「源视频自动切分」")
             raise ValueError("没有可渲染的分镜。%s" % hint)
+        asset = dict(asset, shots_info=shots)
 
         sess_name = _session_name_from(asset, session_name)
         # 剧本名（落盘第一层）。控件没处填，取分镜 JSON 的 script_name / project：
@@ -1884,16 +3502,24 @@ class H3DirectorNode(io.ComfyNode):
         #   既有会话在升级后凭空全量重渲 —— 那是三十五分钟显卡为一行配置买单。
         #   老工作流没有这个键 ⇒ 落到 "h264"，与开关存在前的行为逐比特一致。
         settings = dict(settings, seg_cache_codec=(seg_cache_codec or "h264"))
+        # ★ 只有用户真的填了才写这个键：它是**像素级**参数（进 segment_key），无条件
+        #   写入会让每个既有会话在升级后全量重渲（同 handoff_remask 那条教训）。
+        if ref_anchor is not None:
+            settings = dict(settings, visual_cond_aug=ref_anchor)
         session_name_note = ""
         # 分歧的双方是「Chain Settings 上写的」和「本轮真正拿到的那个名字」。
         # 自动版本号（r1/r2…）属于布局细节，不算分歧 —— 拿它去比会每次误报。
-        _declared = session_mod.sanitize(_declared_session)
+        _declared = session_mod.derive_session_name(
+            script_name or _declared_script, _declared_session)
         _wanted = session_mod.sanitize(sess_name) if str(sess_name).strip() else ""
+        # ``v5`` 与 ``剧本名_v5`` 是同一个会话（目录都剥回 vN）；链路上写的
+        # 是占位名时也按 PACK 的来。面板会在解析后自动把统一名字同步到
+        # Chain Settings，所以正常流里两边逐字相同。
         if _declared and _wanted and _declared != _wanted:
             session_name_note = (
                 "会话名不一致：H3 链路设置 写的是「%s」，本次实际使用「%s」"
                 "（取自 PACK 头部 Project / 分镜 JSON 的 session_name）。"
-                "要以 Chain Settings 为准，请改 PACK 头部的 Project。"
+                "面板解析后会自动把统一名字「<剧本名>_vN」同步到链路设置。"
                 % (_declared_session, _wanted))
             log("%s", session_name_note)
         # 二采精修（外接 H3 二采精修）。只在**接了并且给了噪声表**时才并进
@@ -1929,8 +3555,70 @@ class H3DirectorNode(io.ComfyNode):
         # 连续接满时两者取图结果完全一致，缓存键不受影响。
         raw_slots = ref_images_mod.collect_slots(ref_images)
         warnings = []
+        if out_codec == "av1" and str(seg_cache_codec or "h264").lower() != "ffv1":
+            # ★ 这条耦合必须出声，否则「切了 AV1 却没拿到 10-bit 的好处」完全静默：
+            #   段缓存留 h264 时，拼接读的是 **8-bit 4:2:0 的段 mp4**，亮度已经量化过
+            #   一轮；成片再怎么 10-bit 编码，也只是把 8-bit 的台阶搬进更大的码字空间。
+            #   实测（49 帧真实素材，同一份 16-bit 输入）：AV1 10-bit crf14 = 1.16 MB /
+            #   PSNR 43.68，x264 8-bit crf14 = 2.06 MB / 53.98 —— 换成 16-bit 输入口径
+            #   后两者不在同一基准上，但「段缓存必须是无损，10-bit 才有意义」这条是
+            #   像素流决定的，不是编码器参数。
+            warnings.append(
+                "交付编码器选了 av1，但段缓存像素仍是 h264 —— 拼接会先解 8-bit 的段 "
+                "mp4 再编 10-bit AV1，**10-bit 的暗部收益被段缓存那一代量化吃掉了**。"
+                "把「段缓存像素」设成 ffv1（额外写一份无损边车；不进 segment_key，"
+                "不会让已渲好的段重渲，但只对本次真重渲的段生效）才吃得到。")
+        _ref_conflict = _ref_size_conflict_note(ref_image_size, settings)
+        if _ref_conflict:
+            warnings.append(_ref_conflict)
         if session_name_note:
             warnings.append(session_name_note)
+        _arrest_note = _drift_arrest_note(settings)
+        if _arrest_note:
+            warnings.append(_arrest_note)
+        if split_meta:
+            warnings.extend(split_meta.get("warnings") or [])
+        plans = _plan_script_shots(
+            asset, shots, handoff_seconds, duration_is_new_content, start_index)
+        # 每段的**镜头**标签（不是段标签）：面板事件与开工报告共用一份，见 _shot_labels。
+        labels = _shot_labels(plans)
+        for index, item in enumerate(plans):
+            _plan_warnings(item, index, len(plans), handoff_seconds, warnings)
+        # ★ F9（2026-12-05）：「最短/最长镜头」只在源视频切分里参与合并/再切，
+        #   分镜JSON 模式一个字都不起作用，却照样被 validate_inputs 校验 —— 用户
+        #   改了数字、跑了渲染、段长没变，报告里一句解释都没有。这里把"不生效"
+        #   说出来，并且只在**真的会误导人**时说话：要么用户动过这两个旋钮，要么
+        #   JSON 里确有镜头落在他自己声明的区间外（后者是段长问题的实际症状）。
+        if mode != "video":
+            _note = _shot_range_note(mode, plans, min_shot_seconds,
+                                     max_shot_seconds)
+            if _note:
+                warnings.append(_note)
+        # ★ 段间回放口径必须自洽（2026-12-01）：第 N 段开头钉的锚，就是第 N-1 段
+        #   结尾切出去的那条尾巴 —— 两者是**同一个数**。分镜可以各自写
+        #   ``replay_in`` / ``tail_out``（PACK 允许），一旦写成不同的值，本段的
+        #   生成预算（gen = 新增 + 回放）与真实被钉住的帧数就对不上：要么白多生成
+        #   一截，要么有一截新内容被钉住的回放吃掉，而**报告上一切正常**。
+        #   这里只报，不改 —— 改哪一边都是替用户改剧本。
+        for index in range(1, len(plans)):
+            # 硬切段按定义没有回放（replay_in 恒 0），上一段留下的尾巴本来
+            # 就不被使用；"0 != 39"不是配置错误，不该报一条把人往反方向引的
+            # 警告。
+            if plans[index]["shot"].get("hard_cut"):
+                continue
+            prev_plan = plans[index - 1]["plan"]
+            this_plan = plans[index]["plan"]
+            if "replay_frames" not in this_plan or "tail_frames" not in prev_plan:
+                continue
+            prev_tail = int(prev_plan["tail_frames"])
+            this_replay = int(this_plan["replay_frames"])
+            if prev_tail != this_replay:
+                warnings.append(
+                    "分镜 %d 的回放 %d 帧与分镜 %d 的尾巴 %d 帧不一致 —— 第 %d 段"
+                    "开头钉住的正是上一段切出来的那条尾巴，两个数必须相等。"
+                    "按剧本里的 replay_in / tail_out 改成一个值（通常都留空，"
+                    "跟随「回放衔接」）。"
+                    % (index + 1, this_replay, index, prev_tail, index + 1))
         if len(raw_slots) > MAX_REFERENCE_IMAGES:
             # collect_slots 已经按槽号裁到 9 了，这里只是兜底提示。
             warnings.append("参考图接了 %d 张，超过 H3 上限 %d 张，多余的会被忽略"
@@ -1940,8 +3628,35 @@ class H3DirectorNode(io.ComfyNode):
         if canvas_range_note:
             warnings.append(canvas_range_note)
         pool_labels = _pool_labels(raw_slots, ref_classify)
+        _mode_note = _ref_classify_mode_note(ref_classify)
+        if _mode_note:
+            warnings.append(_mode_note)
+        # ★ 剧本声明的 <Picture N> 角色 ↔ 实际接进来的图（2026-12-04 实测槽 3/4
+        #   接反）。必须放在 ``_prepare_ref_images`` **之前**：那张图一旦被预缩放，
+        #   统计量就跟着变了；这里要的是用户接进来的**原图**。
+        warnings.extend(_ref_role_notes(raw_slots, info, labels=pool_labels))
+        # ★ 剧本把整镜的「光 / 色」交给了某张参考图（2026-12-12 实测：人物肤色被
+        #   场景色带走）。同样只报不改 —— 改剧本是作者的事，节点不替作者创作。
+        warnings.extend(_colour_authority_notes(
+            plans, labels, info, raw_slots=raw_slots, settings=settings))
         ref_pool, ref_rows = _prepare_ref_images(
-            raw_slots, ref_image_size, settings, labels=pool_labels)
+            raw_slots, ref_image_size, settings, labels=pool_labels,
+            warnings=warnings, multiview=ref_multiview)
+        # ★ 拆分必须吃**未经 _fit_ref_image 缩放**的 raw_slots：先在池子里把整张
+        #   压到 992×512 再切，每格只剩 330×512，×3.1 的有效像素收益就没了。
+        ref_views = (_split_ref_views(raw_slots)
+                     if ref_multiview in ("append", "replace") else {})
+        if ref_multiview in ("append", "replace"):
+            split_note = "、".join(
+                "槽%d→%d格" % (slot, len(cells)) for slot, cells in sorted(ref_views.items()))
+            log("多视图拆分=%s：%s", ref_multiview,
+                split_note or "没检出可拆的拼贴（没有明确的白色缝，或格子不满足"
+                             "每边≥256 / 宽高比 0.4–2.5）")
+            if not ref_views:
+                warnings.append(
+                    "多视图拆分已开，但接进来的参考图里没有检出拼贴 —— 每图的内容在"
+                    "行列投影上都连成一片（或切出的格子不满足官方每边 ≥256、宽高比 "
+                    "0.4–2.5）→ 本次全部按整张注入。")
         # ref_pool 现在是 dict，必须遍历 values()；写成 `for t in ref_pool`
         # 只会拿到槽号（int），pool_ids 就全错了。
         pool_ids = {id(t) for t in ref_pool.values()}
@@ -1949,8 +3664,16 @@ class H3DirectorNode(io.ComfyNode):
 
         # 参考图对账：提示词要 N 张、实际接了几张，差一张就会有人物换脸。
         info = _check_ref_slots(info, shots, raw_slots, warnings)
+        _emit_start_warnings(info, warnings)
 
-        total = len(shots)
+        # ★ 段数账一律按 ``len(plans)`` 算，不按 ``len(shots)``：12-11 拆段让两者不等，
+        #   12-12 起一镜一段又相等了 —— 但账本口径不变，因为下面的进度条
+        #   ``ProgressBar(total)``、``segment_start index=index+1``（index 是 plans 下标）、
+        #   会话全局段号 → 本批段号的 ``_rebase_disk_progress``、以及「选择渲染段」
+        #   ``_parse_run_segments(text, total)`` 的**上界**都以段为准。哪天段数又不等于
+        #   镜数，拿镜头数当段数就会让超出的那一段永远选不到（填 6 被判"没有落在
+        #   1..5 之内"），而「跳过 N 段」会少数一个。
+        total = len(plans)
         rows = []
 
         # A5 选择性渲染：解析 run_segments（"1,3,5-7"）→ 段号集合；空/非法=全部。
@@ -1959,6 +3682,13 @@ class H3DirectorNode(io.ComfyNode):
         if run_segments is None:
             run_segments = ""
         run_set = _parse_run_segments(run_segments, total)
+        # ★ 2026-12-03：写了值却一个合法段都没解析出来（如 5 段会话填 "7"），
+        #   以前静默退化成"整条渲染"—— 本想省 30 分钟，结果白烧一小时。
+        #   空串仍是"全部"；非空且无效必须报错。
+        if run_set is None and str(run_segments).strip():
+            raise ValueError(
+                "选择渲染段 %r 没有落在 1..%d 之内。留空表示全部；"
+                "多段用逗号或区间，如 \"1,3,5-7\"。" % (run_segments, total))
         run_mode = run_set is not None
         # 连续分镜首尾锚定耦合：后段开头是前段尾帧的回放，所以"重渲第 N 段"
         # 物理上必然要求 N 之后所有段一起重渲。实际重渲区间因此是
@@ -2014,10 +3744,11 @@ class H3DirectorNode(io.ComfyNode):
             node_id, event="plan", total=total, session=sess_name,
             done_count=done_count, done_indices=done_indices,
             recovered=recovered,
-            segments=[{"id": s.get("id") or ("S%02d" % (i + 1)),
-                       "duration": s.get("duration"),
-                       "ref_images": s.get("ref_images") or []}
-                      for i, s in enumerate(shots)])
+            segments=[{"id": labels[i],
+                       "duration": item.get("seconds"),
+                       "ref_images": ((item.get("shot") or {})
+                                      .get("ref_images") or [])}
+                      for i, item in enumerate(plans)])
 
         # ---- 修复 / 选择性重渲模式：跳过整条循环，只重渲指定段 ----
         # 两个入口共用同一条通道：
@@ -2028,7 +3759,16 @@ class H3DirectorNode(io.ComfyNode):
         # 「重渲第 N 段必然连累其后所有段」的接缝问题 —— 这正是不再退化成
         # 「从最早选中段渲到结尾」的依据（老口径见 git 历史与 README 的说明）。
         # 互斥：两者同时设时单段修复优先。越界/空 = 走下方整条渲染。
-        repair_mode = bool(repair_segment) and 1 <= int(repair_segment) <= len(shots)
+        try:
+            _repair_no = int(repair_segment or 0)
+        except (TypeError, ValueError):
+            raise ValueError("修复段号必须是 0（不修复）或 1..%d 的整数。"
+                             % total)
+        if _repair_no and not 1 <= _repair_no <= total:
+            raise ValueError(
+                "修复段号 %d 超出范围：本会话只有 %d 段。0 表示不修复。"
+                % (_repair_no, total))
+        repair_mode = bool(_repair_no)
         if repair_mode:
             repair_indices = [int(repair_segment) - 1]
         elif run_mode:
@@ -2038,24 +3778,36 @@ class H3DirectorNode(io.ComfyNode):
 
         if repair_indices is not None:
             rows = []
-            handoff_overrides = []
+            # ★ 2026-12-01：修复 / 选择性重渲**以前完全不参与 unload_every 的计数**。
+            #   单段修复无所谓（跑完链尾那次无条件释放就够），但「选择渲染段」可以
+            #   一次挑 5 段：整轮下来模型一次都不卸载，而用户设 unload_every=2 的
+            #   理由正是内存装不下这套权重（见控件的 tooltip：40GB 内存必须设 0
+            #   才不会在重载时卡死）。这里补上与整条渲染同一套计数与判决 ——
+            #   计数器随 chain 传递，链尾那次无条件释放照旧。
+            _rep_since = int((chain_state or {}).get("since_unload") or 0)
             if run_mode:
                 log("选择性重渲：第 %s 段（共 %d 段）—— 逐段双端锚定，"
                     "未选中的段原样复用磁盘缓存",
                     ",".join(str(i + 1) for i in repair_indices), len(repair_indices))
+            # ★ 2026-12-05（第 6 轮 N2）：面板的「重渲已渲段（原因）」读
+            #   ``segment_start.resume_note``（``h3_director.js:6880``），而这条修复
+            #   通道以前**不发该键** —— 挑 5 段重渲时括号里恒空，用户只看到
+            #   "重渲已渲段"却没有任何理由。这里的理由是确定的：用户自己点了
+            #   「修复段号 / 选择渲染段」，且必然换种子。键名与主路径保持一致。
+            rep_note = ("单段修复（换种子）" if repair_mode
+                        else "选择渲染段（换种子）")
             for ridx in repair_indices:
-                rshot = shots[ridx]
-                r_override = _shot_ref_images(rshot, ref_pool, warnings)
-                r_prompt, r_seconds, r_images = _script_segment(
-                    asset, rshot, ref_images_override=r_override)
-                r_prompt, r_wnotes = wardrobe_mod.process_prompt(r_prompt)
-                for note in r_wnotes:
-                    log("wardrobe[S%02d]: %s", ridx + 1, note)
-                r_from_pool = bool(r_override) and all(id(t) in pool_ids for t in r_override)
-                r_images, r_details = _prepare_ref_images(
-                    r_images, ref_image_size, settings,
-                    labels=None if r_from_pool else
-                    ["分镜%d·图%d" % (ridx + 1, k + 1) for k in range(len(r_images))])
+                # 取消只在采样器内部生效；段间质检/编码动辄几分钟，别让
+                # 已经点了取消的队列继续烧下一段。
+                _throw_if_interrupted()
+                item = plans[ridx]
+                rshot = item["shot"]
+                r_plan = item["plan"]
+                r_images = _prepare_shot_images(
+                    asset, item, ref_pool, settings, ref_image_size,
+                    warnings, ref_rows, ref_seen, pool_ids, start_index + ridx + 1,
+                    ref_views=ref_views, ref_view_budget=ref_view_budget,
+                    ref_view_mode=ref_multiview)
                 # 修复需要已存在的会话：续接模式直接有 chain_state，否则从磁盘读 manifest
                 if chain is None:
                     _sess = session_mod.Session.from_settings(settings)
@@ -2063,39 +3815,54 @@ class H3DirectorNode(io.ComfyNode):
                     # 「重渲第 3 段」会因为只有 1 条记录而报越界。
                     _man = _sess.reconcile(_sess.load())
                     if not _man:
+                        # 以前两种模式共用一句「单段修复需要先整条渲染一次」：用「选择渲染段」
+                        # 的人看到自己被说成点了修复，照着提示去点修复反而更绕。分开说，并把
+                        # 各自真正的出路写出来（首次渲染就该把选择框留空）。
+                        if run_mode:
+                            raise FileNotFoundError(
+                                "「选择渲染段」是**选择性重渲**，未选中的段要复用磁盘缓存，"
+                                "而会话 %s 在磁盘上还没有 manifest。首次渲染请把该框留空"
+                                "（空 = 全部渲染）。" % _sess.name)
                         raise FileNotFoundError(
-                            "单段修复需要先整条渲染一次：会话 %s 在磁盘上找不到 manifest。" % _sess.name)
+                            "单段修复需要先整条渲染一次：会话 %s 在磁盘上找不到 manifest。"
+                            % _sess.name)
                     chain = {"session": _sess.name, "dir": _sess.dir,
                              "segments": _man["segments"], "sess_obj": _sess,
                              "index": len(_man["segments"]) - 1, "key": None}
-                r_replay, r_tail = _shot_windows(rshot, ridx, total, handoff_seconds)
-                r_plan = _shot_plan(r_seconds, r_replay, r_tail,
-                                    duration_is_new_content)
                 routes_mod.emit_progress(
                     node_id, event="segment_start", index=ridx + 1, total=total,
-                    shot_id=rshot.get("id") or ("S%02d" % (ridx + 1)),
+                    timeline_index=item.get("timeline_index", ridx + 1),
+                    shot_id=labels[ridx],
                     frames=r_plan["frames"], gen_seconds=r_plan["gen_seconds"],
-                    task=_infer_task(r_images), refs=len(r_images), session=sess_name)
-                # ★ 传 r_plan["gen_seconds"]（= 新增 + 回放），不是 r_seconds。
-                #   修复节点内部按 ``generation_length(seconds_to_frames(seconds))``
-                #   定段长；传 r_seconds（只含新增）会让修复段比正常渲染**少一整个
-                #   回放窗（39 帧）**，而拼接仍按 39 帧裁 —— 等于吃掉 39 帧正片，
-                #   而且这一段的内部时间轴与剧本写的时间码整体错位。
-                #   正常路径传的就是 plan["gen_seconds"]（见下方渲染调用），
-                #   两条路径必须同口径。
-                # ★ 2026-09-30：修复必须换种子，否则逐比特复现上一次（含要修的瑕疵）。
-                #   理由与取式见 `_repair_reseed`。
-                _rep_seed = _repair_reseed(settings, ridx)
+                    task=_infer_task(r_images), refs=len(r_images), session=sess_name,
+                    resume_note=rep_note)
+                # 修复必须换种子，否则会逐比特复现上一次的瑕疵。
+                _rep_seed = _repair_reseed(settings, start_index + ridx)
                 log("修复第 %d 段：换种子 %d → %d（否则会复现同一结果）",
-                    ridx + 1, _resolve_seed(settings, {"seed": 0}, ridx), _rep_seed)
-                _rep_video, rep_chain, _rep_summary = H3RepairSegmentNode.execute(
-                    settings, settings["session_name"], ridx + 1, r_prompt,
-                    r_plan["gen_seconds"],
-                    r_tail, _rep_seed, True,
-                    images=_images_autogrow(r_images), chain_state=chain_state)
+                    start_index + ridx + 1,
+                    _resolve_seed(settings, {"seed": 0}, start_index + ridx), _rep_seed)
+                # chain_state 的段号是会话全局口径；ridx / 面板事件仍是本批口径。
+                # hard_cut 通过内部 settings 标记下传，修复节点据此断开首尾锚点。
+                r_hard_cut = bool(rshot.get("hard_cut"))
+                r_settings = dict(settings, hard_cut=True) if r_hard_cut else settings
+                r_segment = prepared_segment(item["prompt"], r_images, r_plan)
+                # 传**当前** chain（不是入口那个 chain_state）：修复节点只读它的
+                # reference / since_unload，而这两个值在循环里是会变的。
+                _rep_video, rep_chain, _rep_summary = H3RepairSegmentNode.execute_prepared(
+                    r_settings, settings["session_name"], start_index + ridx + 1,
+                    r_segment, _rep_seed, not r_hard_cut,
+                    chain_state=chain or chain_state)
+                _rep_since += 1
+                _rep_unload = unload_due(_rep_since, unload_every)
+                if _rep_unload:
+                    _rep_since = 0
+                    log("修复第 %d 段：unload_every=%d 到点 -> 卸载模型、清显存",
+                        start_index + ridx + 1, unload_every_int(unload_every))
+                free_between_segments(_rep_unload)
                 routes_mod.emit_progress(
                     node_id, event="segment_done", index=ridx + 1, total=total,
-                    shot_id=rshot.get("id") or ("S%02d" % (ridx + 1)),
+                    timeline_index=item.get("timeline_index", ridx + 1),
+                    shot_id=labels[ridx],
                     frames=r_plan["frames"], elapsed=0, session=sess_name)
                 chain = rep_chain
                 rows.append({
@@ -2103,20 +3870,11 @@ class H3DirectorNode(io.ComfyNode):
                     "requested_frames": r_plan["requested_frames"],
                     "frames": r_plan["frames"],
                     "handoff_frames": r_plan["handoff_frames"],
-                    "cumulative": r_plan["new_seconds"], "elapsed": 0.0,
+                    "cumulative": item["cumulative"], "elapsed": 0.0,
                     "task": _infer_task(r_images), "refs": len(r_images),
                     "status": "已修复",
                 })
-            # 累计列要的是**整条片子**的总长，不是只渲的那几段的长度
-            # （以前这一列恒为 0.00：上面算完又被后面的 `cumulative = 0.0` 冲掉了）。
-            # 按全部分镜重算一遍，纯算术，不碰显卡。
-            cumulative = 0.0
-            for _i, _shot in enumerate(shots):
-                _p, _sec, _img = _script_segment(asset, _shot)
-                _rp, _tl = _shot_windows(_shot, _i, total, handoff_seconds)
-                cumulative += _shot_plan(_sec, _rp, _tl,
-                                         duration_is_new_content)["new_seconds"]
-            handoff_overrides = []
+            cumulative = plans[-1]["cumulative"] if plans else 0.0
 
         header = [
             "H3 导演运行报告",
@@ -2145,8 +3903,8 @@ class H3DirectorNode(io.ComfyNode):
         else:
             header.append("分辨率 %d x %d @ %dfps（%s）"
                           % (_canvas_w, _canvas_h, FPS, _canvas_src))
-        for _canvas_note in canvas_notes:
-            header.append("画布   %s" % _canvas_note)
+        for _note in canvas_notes:
+            header.append("画布   %s" % _note)
         header.append("模式   %s" % ("续接会话：已有 %d 段，本次从第 %d 段开始"
                                      % (start_index, start_index + 1) if chain
                                      else "新建会话"))
@@ -2168,9 +3926,10 @@ class H3DirectorNode(io.ComfyNode):
                                                 guide_length_up(seconds_to_frames(handoff_seconds))))
         if ref_pool:
             resized = sum(1 for r in ref_rows if r["changed"])
-            header.append("参考图 %d 张 · 尺寸 %s（长边 ≤ %s）%s"
+            shows_eff = any(r.get("eff") and r["eff"] != r["new"] for r in ref_rows)
+            header.append("参考图 %d 张 · 尺寸 %s%s%s"
                           % (len(ref_pool), ref_image_size,
-                             _ref_edge_limit(ref_image_size, settings) or "不限",
+                             _ref_size_note(ref_image_size, settings, shows_eff),
                              " · 已缩放 %d 张" % resized if resized else " · 无需缩放"))
         # 二采进报告：它改变的是成片本身，报告里不说就等于让用户去猜画质从哪来。
         if isinstance(settings.get("refine"), dict):
@@ -2190,96 +3949,37 @@ class H3DirectorNode(io.ComfyNode):
                              "接缝淡出" if str(_fr.get("seam_fade")) != "关闭"
                              else "整段修（接缝可能跳）"))
 
-        # 修复 / 选择性重渲上方已经把 rows / cumulative / handoff_overrides 填好了，
-        # 这里不要再把它们重置成 0（以前单段修复的累计列因此恒为 0.00）。
         if repair_indices is None:
             cumulative = 0.0
-            handoff_overrides = []
         # ★ 本次整条渲染里，有几段是**复用磁盘缓存**、几段是**真烧了显卡**
         #   （2026-09-20 第 44 轮）。以前只有日志里零星的 `-- reusing` 能看出来，
         #   面板完全不知道 —— 用户报「断点渲染没从已有的继续渲染」时，
     #   没有任何一处能回答"到底复用了没有"。现在随 finish 事件一起下发。
-        reused_count = 0
-        rendered_count = 0
+        reused_count = (total - len(repair_indices)) if repair_indices is not None else 0
+        rendered_count = len(repair_indices) if repair_indices is not None else 0
         pbar = comfy.utils.ProgressBar(total, node_id=node_id)
 
-        for index, shot in enumerate(shots):
+        # ★ 2026-12-12（第 13 轮）：迭代对象必须是 ``plans``，不是 ``shots``。
+        #   那时拆段让 len(plans) > len(shots)（5 镜渲出 6 段），按 shots 跑循环、
+        #   按 plans 取下标，plans 的**尾部**永远不会被渲 —— v2 实测 6 段计划只渲了
+        #   5 段，S05 整段静默消失，成片以 S04 的续片收尾。这正是 _shot_labels 注释里
+        #   "同一件事两份账" 的第五次，只是这次丢的是整段内容。12-12 之后一镜一段，
+        #   两者长度相等，但段数不该再由镜数推出来 —— 口径留在 plans 上。
+        for index, item in enumerate(plans):
             if repair_indices is not None:
                 break   # 修复 / 选择性重渲已在上面逐段处理完，跳过整条循环
+            _throw_if_interrupted()
             shot_no = start_index + index + 1
-            override = _shot_ref_images(shot, ref_pool, warnings)
-            prompt, seconds, images = _script_segment(
-                asset, shot, ref_images_override=override)
-            prompt, wnotes = wardrobe_mod.process_prompt(prompt)
-            for note in wnotes:
-                log("wardrobe[S%02d]: %s", shot_no, note)
-            from_pool = bool(override) and all(id(t) in pool_ids for t in override)
-            images, details = _prepare_ref_images(
-                images, ref_image_size, settings,
-                labels=None if from_pool else
-                ["分镜%d·图%d" % (shot_no, k + 1) for k in range(len(images))])
-            if not from_pool:
-                for detail in details:
-                    key = (detail["orig"], detail["new"])
-                    if key not in ref_seen:
-                        ref_seen.add(key)
-                        ref_rows.append(detail)
-            is_last = index == total - 1
-            # 段首回放 / 尾部锚点分开取（规范 0.1）：replay_in 进生成时长，
-            # tail_out 只决定渲完切多长的尾巴给下一段。首段 replay_in=0（没有
-            # 上一段可回放），末段 tail_out=0（没有下一段要锚点）。
-            replay_in, tail_out = _shot_windows(shot, index, total,
-                                                handoff_seconds)
-            shot_handoff = replay_in
-            plan = _shot_plan(seconds, replay_in, tail_out,
-                              duration_is_new_content)
-            cumulative += plan["new_seconds"]
+            shot = item["shot"]
+            plan = item["plan"]
+            images = _prepare_shot_images(
+                asset, item, ref_pool, settings, ref_image_size,
+                warnings, ref_rows, ref_seen, pool_ids, shot_no,
+                ref_views=ref_views, ref_view_budget=ref_view_budget,
+                ref_view_mode=ref_multiview)
+            cumulative = item["cumulative"]
             task = _infer_task(images)
-
-            if shot.get("hard_cut"):
-                warnings.append("分镜 %d：HARD CUT，本段不接上一段尾帧" % (index + 1))
-            if abs(shot_handoff - float(handoff_seconds)) > 0.001:
-                handoff_overrides.append((index + 1, shot_handoff))
-            if plan["requested_frames"] != plan["frames"]:
-                warnings.append(
-                    "分镜 %d：%.2fs = %d 帧不在 17k+5 网格上，已上调到 %d 帧"
-                    % (index + 1, plan["gen_seconds"], plan["requested_frames"],
-                       plan["frames"]))
-            if shot_handoff and not plan["handoff"] and not is_last:
-                warnings.append(
-                    "分镜 %d 太短，已自动关闭回放衔接（否则整段都是回放）" % (index + 1))
-            if plan.get("handoff_raised"):
-                warnings.append(
-                    "分镜 %d：回放 %.3fs 不在 17k+5 网格上，已上调到 %.3fs（%d 帧）"
-                    % (index + 1, float(shot_handoff), plan["handoff"],
-                       plan["handoff_frames"]))
-            if plan["frames"] <= MIN_SHOT_FRAMES and seconds > 0:
-                warnings.append("分镜 %d 只有 %d 帧，接近 H3 下限，建议加长"
-                                % (index + 1, plan["frames"]))
-            # ★ 训练上限：核心的 length 只到 3600，362 以上它照收不误。
-            if plan["frames"] > MAX_LENGTH:
-                warnings.append(
-                    "分镜 %d：%d 帧（%.2fs）超过 H3 训练上限 %d 帧（%.2fs）—— 能渲，"
-                    "但这段的动作与口型没有训练保障。要更长请拆成两段用回放接起来。"
-                    % (index + 1, plan["frames"], plan["frames"] / float(FPS),
-                       MAX_LENGTH, MAX_LENGTH / float(FPS)))
-            # ★ 音频时钟：17k+5 只管视频网格，音频潜在是 40 Hz。
-            #   不是 3 的倍数时这一段音频与画面就差几毫秒，且每道接缝都差，
-            #   逐段累积到能听出来（lip-sync 的容忍度约 100ms）。
-            if not is_last and not on_both_clocks(plan["frames"]):
-                nearest = nearest_chain_length(plan["frames"])
-                warnings.append(
-                    "分镜 %d：%d 帧满足 17k+5，但不是 3 的倍数 —— 音频 40 Hz 只能落 "
-                    "%d 步，与画面差 %.1f ms，每道接缝都差这么多并逐段累积。"
-                    "最近的合法长度是 %d 帧（%.2fs）。"
-                    % (index + 1, plan["frames"],
-                       audio_latent_frames(plan["frames"]),
-                       abs(audio_clock_error_ms(plan["frames"])),
-                       nearest, nearest / float(FPS)))
-            if len(images) > MAX_REFERENCE_IMAGES:
-                warnings.append("分镜 %d 用了 %d 张参考图，H3 只认前 %d 张"
-                                % (index + 1, len(images), MAX_REFERENCE_IMAGES))
-
+            segment = prepared_segment(item["prompt"], images, plan)
 
             # 2026-09-19：run_mode（选择渲染段）已经在上方走**双端锚定**逐段处理完，
             # 走到这里时 repair_indices 必为 None —— 也就是只剩下“整条渲染”这一种
@@ -2296,9 +3996,15 @@ class H3DirectorNode(io.ComfyNode):
             #   这里在开渲之前，用**已经记录在 manifest 里的事实**做一次结构化对账：
             #   段长 / 回放帧 / 种子 / 提示词，任何一项与本次规划不同，就说明
             #   入参变了、缓存键必然不同。**只报已证实的差异，不猜哈希。**
-            _resume_note = _why_not_reused(
-                sess, manifest, start_index + index, plan, prompt,
-                _resolve_seed(settings, {"seed": 0}, start_index + index))
+            # ★ 2026-12-05：只在该续渲时才问。resume 关掉时 manifest 压根没加载，
+            #   ``_why_not_reused`` 会一路走到"磁盘上没有 seg_NN.mp4"，于是每段都打
+            #   一行「本次不复用 —— 磁盘上没有 …」—— 用户没开续渲，却被告知每段
+            #   "没复用"，读起来像是缓存坏了。
+            _resume_note = (_why_not_reused(
+                sess, manifest, start_index + index, plan, item["prompt"],
+                _resolve_seed(settings, {"seed": 0}, start_index + index),
+                vae=settings.get("vae"))
+                if resume_eff else None)
             if _resume_note:
                 log("segment %d: 本次不复用 —— %s", index + 1, _resume_note)
             # 不再每段推 send_progress_text —— 跟面板里的 setPony 段起始文案
@@ -2309,7 +4015,8 @@ class H3DirectorNode(io.ComfyNode):
             # 时间线模块：这一段开始跑 → 前端把这一段高亮 + 小马起跑
             routes_mod.emit_progress(
                 node_id, event="segment_start", index=index + 1, total=total,
-                shot_id=shot.get("id") or ("S%02d" % (index + 1)),
+                timeline_index=item.get("timeline_index", index + 1),
+                shot_id=labels[index],
                 frames=plan["frames"], gen_seconds=plan["gen_seconds"],
                 task=task, refs=len(images), session=sess_name,
                 resume_note=_resume_note or "")
@@ -2319,12 +4026,10 @@ class H3DirectorNode(io.ComfyNode):
             # 对应的额外素材，末段则被判成不留锚点。
             routes_mod.set_phase(node_id, "条件编码 → 采样 → AV 解码 → 质检",
                                  index=index + 1, total=total)
-            output = H3RenderSegmentNode.execute(
-                settings, resume_eff, prompt, plan["gen_seconds"],
-                plan["tail_out"], 0,
-                unload_every, chain_state=chain,
-                images=_images_autogrow(images),
-            )
+            shot_settings = (dict(settings, hard_cut=True)
+                             if shot.get("hard_cut") else settings)
+            output = H3RenderSegmentNode.execute_prepared(
+                shot_settings, resume_eff, segment, unload_every, chain_state=chain)
             last_video_path = output[0]
             chain = output[1]
             # ★ 如实统计这一段是"复用"还是"重渲"（2026-09-20 第 44 轮）。
@@ -2340,15 +4045,8 @@ class H3DirectorNode(io.ComfyNode):
                 src = last_video_path.get_stream_source()
                 if isinstance(src, str):
                     last_video_path = src
-            # Drop the reference cycle so the next segment rebuilds anchors, then
-            # sweep whatever the sampler left behind (Comfy leaves dead
-            # LoadedModel slots around after every H3 segment).
-            # ★ 卸载模型这件事**已经不在这里**：它由上面那次 H3RenderSegmentNode.execute
-            #   内部按「每 N 段卸载一次」判定并执行（计数器挂在 chain_state 上，两条路径
-            #   同一套语义）。这里只做不需要卸模型的那半截卫生工作，避免重复卸载
-            #   ——以前两处都按同一个布尔卸，等于卸两遍。
-            free_between_segments(False)
-            cleanup_segment_vram(False)
+            # H3RenderSegmentNode.execute_prepared 已按 unload_every 完成段间清理；
+            # 不在 Director 外层重复清死槽、清预取队列和 CUDA 缓存。
             rows.append({
                 "no": start_index + index + 1,
                 "new_seconds": plan["new_seconds"],
@@ -2363,7 +4061,8 @@ class H3DirectorNode(io.ComfyNode):
             })
             routes_mod.emit_progress(
                 node_id, event="segment_done", index=index + 1, total=total,
-                shot_id=shot.get("id") or ("S%02d" % (index + 1)),
+                timeline_index=item.get("timeline_index", index + 1),
+                shot_id=labels[index],
                 frames=plan["frames"], elapsed=round(time.time() - started, 2),
                 session=sess_name)
             pbar.update(index + 1)
@@ -2375,16 +4074,8 @@ class H3DirectorNode(io.ComfyNode):
             log("director: 链尾释放 —— 卸载模型并清显存（unload_every=%d）",
                 unload_every_int(unload_every))
             free_between_segments(True)
-            cleanup_segment_vram(True)
         else:
             log("director: 链尾不释放 —— unload_every=0，模型交给 ComfyUI 自行回收")
-
-        if handoff_overrides:
-            uniq = sorted({round(v, 3) for _, v in handoff_overrides})
-            warnings.append(
-                "逐镜回放：%d 个分镜用自己的 %s，未跟随全局 %.3fs"
-                % (len(handoff_overrides),
-                   " / ".join("%.3fs" % v for v in uniq), float(handoff_seconds)))
 
         # 3. Join into one cut (same H3ChainToVideo helper) --------------------
         _phase_text(cls, _PHASE_LABELS["join"])
@@ -2396,31 +4087,66 @@ class H3DirectorNode(io.ComfyNode):
             #   join 前用 shots_info 权威 handoff_seconds 回填。
             for _rec in chain["segments"]:
                 _ri = int(_rec.get("index", -1))
-                if int(_rec.get("handoff") or 0) > 0 or _ri < 0 or _ri >= len(shots):
+                _local = _ri - start_index
+                if int(_rec.get("handoff") or 0) > 0 or not 0 <= _local < len(plans):
                     continue
-                try:
-                    _sec = float(shots[_ri].get("handoff_seconds") or 0.0)
-                except (TypeError, ValueError):
-                    _sec = 0.0
-                if _sec > 0.5:
-                    _rec["handoff"] = generation_length(seconds_to_frames(_sec))
-                    log("P2 handoff-stamp: seg %d handoff 0 -> %d frames (shots=%.3fs)",
-                        _ri + 1, _rec["handoff"], _sec)
+                _frames = plans[_local]["plan"]["tail_frames"]
+                if _frames > 0:
+                    _rec["handoff"] = _frames
+                    log("P2 handoff-stamp: seg %d handoff 0 -> %d frames",
+                        _ri + 1, _frames)
             # 成片路径**只由 Session 算**（``<会话目录>/<目录名>.mp4``）。
             # 这里以前自己拼了一遍 ``chain["dir"] + chain["session"] + ".mp4"``，
             # 与 Session.joined_path 是同一条公式的两份副本 —— 布局一改就要记得
             # 改两处，漏一处的后果是拼片写到会话目录外面去。
             out_path = sess.joined_path()
+            # join_report：把拼接测到的每道接缝差异带回来，进报告（见 _seam_block）。
+            # 以前 join 只在日志里写一行，成片里哪一道接缝跳了没人说得清。
+            join_report = {}
             try:
                 joined_path, _frames = video_io.join(
                     _join_parts(chain), out_path,
-                    crf=float(crf), stabilize=float(stabilize))
+                    crf=float(crf), stabilize=float(stabilize),
+                    gop=h264_gop, bframes=h264_bframes, report=join_report,
+                    codec=codec_name, preset=av1_preset)
                 video_out = VideoFromFile(joined_path)
                 log("joined %d segments -> %s",
                     len(chain["segments"]), joined_path)
             except (FileNotFoundError, ValueError) as exc:
-                warnings.append("拼接跳过：%s" % exc)
-                log("director: chain assembled but join skipped (%s)", exc)
+                # ★ 2026-12-03：以前只记一条 warning 就继续，返回空 video ——
+                #   节点显示绿色成功、报告列着"完成"的段，下游却拿到不存在的
+                #   成片（缺段 / 混画布都是真实故障，不该被降级成提示）。
+                #   留给用户可读的原始错误（两条消息本来就写清了怎么修）。
+                log("director: join failed (%s)", exc)
+                raise
+            # 接缝表进报告。header 是列表，_format_report 在后面才消费它，
+            # 所以在拼接点追加是安全的（成片尺寸/帧数也只有这时候才知道）。
+            header.extend(_seam_block(join_report.get("seams")))
+            # ★ 2026-12-08：修复时钉了纯画面结尾锚的段，它的下一段开头回放的是
+            #   **被替换掉的那一版**的声音（实测 v2 seg_01：声音相关 -0.061，画面
+            #   PSNR 20.29 dB，而其余各段是 0.73~0.99 / 45.7~46.7 dB）。这条接缝
+            #   焊得上波形、接不上内容，必须在成片报告里点名，而不是只留在修复
+            #   那次的日志里。措辞是条件式的：只有关掉 pin_ending 重渲过这一段
+            #   （尾巴被重写）之后，下一段的开头才会换掉。
+            _stale = [int(_r.get("index", -1)) + 1 for _r in chain["segments"]
+                      if isinstance(_r, dict) and _r.get("audio_handoff_stale")]
+            if _stale:
+                _stale_msg = (
+                    "第 %s 段是钉着**纯画面**结尾锚修出来的：下一段开头回放的仍是"
+                    "被替换掉的那一版的声音与尾巴（除非关掉 pin_ending 重渲过这一段，"
+                    "否则尾巴不会被重写）。这些接缝两侧是两条不同的 take —— "
+                    "2 ms 焊点接得上波形、接不上内容。"
+                    % "、".join(str(_n) for _n in _stale))
+                log("⚠ 接缝提示：%s", _stale_msg)
+                header.extend(["", "── 修复留下的接缝 ────────────────────────────────",
+                               "  " + _stale_msg])
+            # 接缝连续性探针：回答"哪一道接缝真的需要处理"（见 _seam_probe_block）。
+            header.extend(_seam_probe_block(join_report.get("seams")))
+            # 成片实测帧数 vs 规划帧数 —— 报告里那两栏「新增/成片」秒数以前是同一个数。
+            header.extend(_joined_length_block(
+                join_plan.film_frame_count(chain["segments"], chain["dir"],
+                                           _join_tail_probe(chain)),
+                join_report))
 
         # 4. Save the cleaned JSON next to the session manifest ----------------
         if chain is not None and chain.get("dir"):
@@ -2428,11 +4154,9 @@ class H3DirectorNode(io.ComfyNode):
                 # 照 chain 已经算好的目录认领，不再从名字推第二遍：两层布局下
                 # ``chain["session"]`` 只是版本名，光凭它推不出剧本那一层。
                 sess_disk = session_mod.Session.from_dir(chain["dir"])
-                meta_path = os.path.join(sess_disk.dir, "shots.json")
-                with open(meta_path, "w", encoding="utf-8") as fh:
-                    fh.write(_json_dumps(asset))
+                write_storyboard(sess_disk.dir, _json_dumps(asset))
             except Exception as exc:                             # pragma: no cover
-                log("director: shots.json not written (%s)", exc)
+                log("director: storyboard.json not written (%s)", exc)
 
         # 5. Optional per-segment export ---------------------------------------
         if export_segments and chain is not None and chain.get("segments"):
@@ -2441,6 +4165,10 @@ class H3DirectorNode(io.ComfyNode):
                 header.append("导出   %s" % export_dir)
 
         # 6. Timeline thumbnail --------------------------------------------------
+        # ★ F13（2026-12-05）的结论：这一刀**不能**按"输出有没有接线"来省 ——
+        #   本版本 ComfyUI 没有给节点任何查询输出接线状态的 API（core 里搜不到
+        #   is_output_connected 一类入口），V3 的 execute 是 classmethod，拿不到图。
+        #   能省的那一层已经有控件了（build_timeline，关掉省一次逐段抽帧）。
         timeline_img = _placeholder_timeline()
         if build_timeline and chain is not None and chain.get("segments"):
             try:
@@ -2454,8 +4182,19 @@ class H3DirectorNode(io.ComfyNode):
         # 7. Progress + report ----------------------------------------------------
         records = (chain or {}).get("segments") or []
         chain_dir = (chain or {}).get("dir", "")
-        done = sum(1 for r in records
-                   if os.path.exists(os.path.join(chain_dir, r["file"])))
+        # 只数**本批**（start_index 起 total 段）的产出。append 模式下 chain
+        # 里带着之前整条会话的记录，直接数会出现 "已渲染 8 / 4 段"。
+        done = 0
+        for r in records:
+            if not isinstance(r, dict):
+                continue
+            try:
+                idx = int(r.get("index", -1))
+            except (TypeError, ValueError):
+                continue
+            if start_index <= idx < start_index + total and \
+                    os.path.exists(os.path.join(chain_dir, r["file"])):
+                done += 1
         progress = "已渲染 %d / %d 段，会话：%s" % (done, total, sess.name)
         if total and done == 0:
             progress += "（本次运行未产出，可能是 JSON 为空或每段都被 resume 跳过）"
@@ -2467,8 +4206,12 @@ class H3DirectorNode(io.ComfyNode):
                       % (reused_count, rendered_count, total))
         # 段缓存像素：与 unload_every 同一个理由 —— 控件是可选 widget，老工作流
         # 不带这个键时会静默落到默认值，报告里不说出来用户只能猜开关生效了没有。
-        _sc_n, _sc_bytes = frames_cache.sidecar_summary(chain_dir) if chain_dir else (0, 0)
+        # ★ F13（2026-12-05）：边车统计挪进"开着才数"那一支。以前无条件先扫一遍
+        #   会话目录（listdir + 每个边车一次 stat），而默认口径（H.264）下这两个
+        #   数字根本不会进报告 —— 白做的磁盘 I/O 落在渲染收尾那一帧上。
         if frames_cache.enabled_for(settings):
+            _sc_n, _sc_bytes = (frames_cache.sidecar_summary(chain_dir)
+                                if chain_dir else (0, 0))
             header.append("段缓存 FFV1 无损：%d 个边车，共 %.2f GB（%s）"
                           % (_sc_n, _sc_bytes / 1073741824.0, chain_dir or "无会话目录"))
             if _sc_n == 0 and rendered_count:
@@ -2482,6 +4225,14 @@ class H3DirectorNode(io.ComfyNode):
             header.append("注意   本次一段都没复用。若磁盘上本来就有已渲段，"
                           "往上翻 `本次不复用 —— …` 那几行，那里写了每一段"
                           "缓存键对不上的具体差异。")
+        # 解码路径 + 成片画质实际生效值点名（2026-12-02 FIX5）：这两个是花屏的
+        # 两个成因旋钮，老工作流 / 环境变量会让它们静默落在非默认值。报告里写出来，
+        # 别让人渲完 40 分钟才发现成片花屏却说不清是哪一步开的单路解码。
+        header.append("解码   高分辨率 %d 路中值%s · 成片 CRF %.0f%s" % (
+            DECODE_PASSES,
+            "（多路抗花屏）" if DECODE_PASSES >= 3 else "（<3 路，留 16×16 花屏风险）",
+            float(crf),
+            "" if crf <= 10 else "（>10，比段缓存多一代量化损失）"))
 
         report = _format_report(rows, header + _pack_info_block(info),
                              warnings, ref_rows)
@@ -2498,7 +4249,10 @@ class H3DirectorNode(io.ComfyNode):
 
 def _summarize_chain(chain):
     records = chain["segments"]
-    total = sum(r["length"] for r in records) - sum(r["handoff"] for r in records[:-1])
+    # ★ 走 core.join_plan，不再手写 sum(handoff[:-1])：那种写法不算 hard_cut
+    #   段（硬切接缝一帧都不裁），带硬切的链会把成片报短。
+    total = join_plan.film_frame_count(records, chain["dir"],
+                                       _join_tail_probe(chain))
     return "%d 段 · 成片 %.2fs（%d 帧）· %s" % (
         len(records), total / float(FPS), total, chain["dir"])
 

@@ -8,9 +8,13 @@ step. Get the layout wrong and you do not get an exception, you get a corrupted
 frame. So the tests are deliberately paranoid:
 
 1. **Weights.** Step ratio must fall monotonically as sampling converges, the
-   seam tokens must never drop below ``seam_min`` at any ratio, and ratio=1 must
-   reproduce the static taper exactly (that is what "off by default, identical
-   when it does nothing" means numerically).
+   seam tokens must never drop below ``seam_min`` at any ratio, and the lifted
+   curve must collapse onto the static taper exactly when the ratio is 0
+   (that is what "off by default, identical when it does nothing" means
+   numerically). ★ 2026-12-11 the release profile moved both ends of that taper
+   and turned ``ratio`` into headroom *above* the curve instead of a multiplier
+   down to the floor; the curve's own shape belongs to
+   ``tests/test_v48_handoff_curve.py``, so nothing here copies a number.
 2. **Shapes.** All three layouts ComfyUI actually hands the hook — packed
    ``[B,1,elems]``, 5D video, and nested (video, audio) — must get their temporal
    prefix rewritten and everything else left alone.
@@ -66,24 +70,37 @@ check("ratio clamped to [0,1]", all(0.0 <= r <= 1.0 for r in ratios))
 check("degenerate sigma -> 0", E.next_sigma_ratio(0.0, SIGMAS) == 0.0
       and E.next_sigma_ratio(float("nan"), SIGMAS) == 0.0)
 
+# ★ 2026-12-12：这一段停在 2026-12-11 之前的口径上（远端 1.0、接缝 0.10，ratio 往
+#   floor 乘下去），而 release 曲线把两端都挪了：**远端 = seam_min 的深锁，接缝端释放到
+#   0.80**，ratio 改成在静态曲线**之上**加自由度。曲线形状归
+#   ``tests/test_v48_handoff_curve.py`` 钉（12 条，含 legacy 逐位复现旧曲线）；本文件只管
+#   "钩子按 live_prefix_weights 写时间窗前缀"，所以期望值一律从模块现算，不再抄数字。
 STATIC = E.prefix_token_weights(12, seam_min=0.10)
-check("static taper: head 1.0, seam 0.10",
-      abs(STATIC[0] - 1.0) < 1e-9 and abs(STATIC[-1] - 0.10) < 1e-9, str(STATIC[-4:]))
-check("ratio=1 reproduces the static taper exactly",
-      close(E.live_prefix_weights(12, 1.0, 0.10), STATIC))
-check("ratio=0 flattens everything to seam_min",
-      close(E.live_prefix_weights(12, 0.0, 0.10), [0.10] * 12))
+check("static taper: far end holds at seam_min, seam side releases below 1.0",
+      abs(STATIC[0] - 0.10) < 1e-9 and STATIC[0] < STATIC[-1] < 1.0, str(STATIC[-4:]))
+check("static taper is monotone toward the seam",
+      all(b >= a - 1e-9 for a, b in zip(STATIC, STATIC[1:])), str(STATIC))
+check("ratio=0 is the static curve exactly (nothing added early)",
+      close(E.live_prefix_weights(12, 0.0, 0.10), STATIC))
+check("ratio=1 opens the whole window to full redraw",
+      close(E.live_prefix_weights(12, 1.0, 0.10), [1.0] * 12))
 
 mid = E.live_prefix_weights(12, 0.5, 0.10)
-check("ratio=0.5 scales the head", abs(mid[0] - 0.5) < 1e-9, "%.3f" % mid[0])
+check("ratio=0.5 lifts every token above its static value",
+      all(m > s for m, s in zip(mid, STATIC)), "%.3f" % mid[0])
+check("lift grows with ratio at every token",
+      all(a <= b + 1e-9
+          for r in range(1, 21)
+          for a, b in zip(E.live_prefix_weights(12, (r - 1) / 20.0, 0.10),
+                          E.live_prefix_weights(12, r / 20.0, 0.10))))
 check("seam never below seam_min at any ratio",
-      all(min(E.live_prefix_weights(12, r / 20.0, 0.10)[-4:]) >= 0.10 - 1e-9
+      all(min(E.live_prefix_weights(12, r / 20.0, 0.10)) >= 0.10 - 1e-9
           for r in range(21)))
 check("weights stay within [0,1]",
       all(0.0 <= v <= 1.0 for r in range(21)
           for v in E.live_prefix_weights(12, r / 20.0, 0.10)))
-check("seam_min=0 hard-locks the seam (mask 0 = keep, exactly)",
-      E.live_prefix_weights(12, 0.0, 0.0)[-1] == 0.0)
+check("seam_min=0 hard-locks the far end (mask 0 = keep, exactly)",
+      E.live_prefix_weights(12, 0.0, 0.0)[0] == 0.0)
 
 # --- 2. shapes ---------------------------------------------------------------
 print("\n--- mask shapes ---")
@@ -100,7 +117,9 @@ check("packed: prefix rewritten",
       abs(float(video[0, 0, 0, 0, 0]) - E.live_prefix_weights(
           PREFIX, E.next_sigma_ratio(14.6, SIGMAS), 0.10)[0]) < 1e-5,
       "%.3f" % float(video[0, 0, 0, 0, 0]))
-check("packed: seam token at floor", abs(float(video[0, 0, 11, 0, 0]) - 0.10) < 1e-6,
+check("packed: seam token follows the same curve (no copied floor number)",
+      abs(float(video[0, 0, 11, 0, 0]) - E.live_prefix_weights(
+          PREFIX, E.next_sigma_ratio(14.6, SIGMAS), 0.10)[11]) < 1e-5,
       "%.3f" % float(video[0, 0, 11, 0, 0]))
 check("packed: content past the prefix untouched",
       bool(torch.all(video[0, 0, PREFIX:] == 1.0)))

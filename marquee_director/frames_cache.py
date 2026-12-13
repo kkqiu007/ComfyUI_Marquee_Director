@@ -44,9 +44,14 @@ import os
 import numpy as np
 import torch
 
-from .common import FPS, log, warn
+from .core.grid import FPS
+from .core.log import (
+    log,
+    warn,
+)
+from .core.naming import COMMIT_MARKER_SUFFIX
 
-# log()/warn() 来自 common：全包只有那一处打前缀（见 common.LOG_PREFIX）。
+# 日志前缀全包只有一处：core.log.LOG_PREFIX。
 
 #: 边车后缀：``seg_03.mp4`` 的无损像素在 ``seg_03.frames.mkv``。
 SUFFIX = ".frames.mkv"
@@ -59,10 +64,30 @@ _READ_FMT = "rgb48le"
 #: 16-bit 的满量程，写读两侧共用同一个数，避免两边各写一份 65535 而漂开。
 _FULL_SCALE = 65535.0
 
+#: 边车提交标记。存在期间读侧只信 mp4，避免中断时读到新边车+旧mp4；清理侧
+#: （``cleanup._session_done``）把同一个标记读成"提交在飞、目录冻结"。口径只有
+#: :data:`marquee_director.core.naming.COMMIT_MARKER_SUFFIX` 这一处。
+
 
 def frames_path(clip_path):
     """一条 mp4 对应的无损边车路径（与 ``_wav_path`` / ``latent_path`` 同一套命名）。"""
     return os.path.splitext(clip_path)[0] + SUFFIX
+
+
+def commit_marker_path(clip_path):
+    return os.path.splitext(clip_path)[0] + COMMIT_MARKER_SUFFIX
+
+
+def commit_pending(clip_path):
+    return os.path.exists(commit_marker_path(clip_path))
+
+
+def matches_commit(clip_path, sidecar_path=None):
+    """边车是否可读：mp4/边车存在，且没有未完成的提交标记。"""
+    sidecar_path = sidecar_path or frames_path(clip_path)
+    return (not commit_pending(clip_path)
+            and os.path.isfile(clip_path)
+            and os.path.isfile(sidecar_path))
 
 
 def enabled_for(settings):
@@ -97,13 +122,18 @@ def _frame_to_u16(frame):
         scaled.round().clamp(0, _FULL_SCALE).to(torch.int32).numpy().astype(np.uint16))
 
 
-def write(clip_path, images, fps=FPS):
-    """把 ``images`` 原样写成 ``frames_path(clip_path)``。失败抛异常，由调用方决定响度。
+def _remove_temp(path):
+    """Best-effort cleanup for a staged sidecar."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
 
-    原子落盘（先 ``.tmp.mkv`` 再 ``os.replace``）：崩在写一半不能留下一个看起来
-    完整、实际少几帧的边车 —— ``load_clip`` 会优先信它，那等于把截断的段当成
-    完好段接进成片。
-    """
+
+def _write_temp(clip_path, images, fps=FPS):
+    """Write an FFV1 sidecar to its temporary path without committing it."""
     import av
 
     if not isinstance(images, torch.Tensor) or images.ndim != 4:
@@ -132,20 +162,40 @@ def write(clip_path, images, fps=FPS):
             container.mux(packet)
         container.close()
         container = None
-        os.replace(tmp, target)
-    except Exception:
+    except BaseException:
         if container is not None:
             try:
                 container.close()
             except Exception:           # 拆容器失败不该盖住真正的错误
                 pass
-        try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except OSError:
-            pass
+        _remove_temp(tmp)
         raise
-    return target
+    return tmp
+
+
+def write(clip_path, images, fps=FPS):
+    """把 ``images`` 原样写成 ``frames_path(clip_path)``。失败抛异常，由调用方决定响度。
+
+    原子落盘（先 ``.tmp.mkv`` 再 ``os.replace``）：崩在写一半不能留下一个看起来
+    完整、实际少几帧的边车 —— ``load_clip`` 会优先信它，那等于把截断的段当成
+    完好段接进成片。
+
+    ★ 这条路径**只写像素**，所以它把提交标记删掉（标记一在，读侧整套边车都不信）。
+      生产路径不走这里：``video_io.save_clip`` 是同时暂存 mp4/wav/lufs/边车再一起提交
+      的（video_io.py:706-736），那里删标记等于宣布"配套齐了"。以后若要让谁调这个
+      ``write`` 发一段带音轨的产物，必须连 ``.wav``/``.lufs`` 一起写，否则标记会宣告
+      一套并不配套的边车。
+    """
+    tmp = None
+    try:
+        tmp = _write_temp(clip_path, images, fps=fps)
+        os.replace(tmp, frames_path(clip_path))
+        _remove_temp(commit_marker_path(clip_path))
+    except BaseException:
+        if tmp is not None:
+            _remove_temp(tmp)
+        raise
+    return frames_path(clip_path)
 
 
 def read(clip_path):
@@ -153,20 +203,42 @@ def read(clip_path):
 
     返回值与 ``VideoFromFile(...).get_components().images`` 同一套约定（float、
     [0,1]、NHWC），所以所有既有调用方不需要知道自己读的是哪个文件。
+
+    ★ 2026-12-05（第 7 轮）：以前是"每帧转成 float32 攒进列表，最后 ``torch.stack``"，
+      于是整段像素**同时在列表和 stack 的产物里各存一份**：277×480×864 一段就是
+      1.4 GB 列表 + 2.8 GB 拷贝，峰值接近翻倍 —— 上面按帧分块省下来的内存全在
+      这一步还了回去。现在按 ``stream.frames`` 预分配一个 float32 批次、逐帧写进
+      自己那一行（峰值只有输出那一份）；容器少报时倍增补一次，那是异常路径。
+      数值一个字节都不变：仍是 ``uint16 -> float32`` 之后除同一个 ``_FULL_SCALE``。
     """
     import av
 
     path = frames_path(clip_path)
-    frames = []
+    out = None
+    count = 0
     with av.open(path) as container:
         stream = next(s for s in container.streams if s.type == "video")
+        hint = int(getattr(stream, "frames", 0) or 0)
         for frame in container.decode(stream):
             packed = torch.from_numpy(np.ascontiguousarray(
                 frame.to_ndarray(format=_READ_FMT)))
-            frames.append(packed.to(torch.float32).div_(_FULL_SCALE))
-    if not frames:
+            h, w = int(packed.shape[0]), int(packed.shape[1])
+            if out is None:
+                out = torch.empty((max(1, hint), h, w, 3), dtype=torch.float32)
+            elif count >= int(out.shape[0]):
+                grown = torch.empty((int(out.shape[0]) * 2, h, w, 3),
+                                    dtype=torch.float32)
+                grown[:count].copy_(out[:count])
+                out = grown
+            row = out[count]
+            row.copy_(packed)
+            row.div_(_FULL_SCALE)
+            count += 1
+    if not count:
         raise ValueError("边车 %s 解出 0 帧" % os.path.basename(path))
-    return torch.stack(frames, dim=0)
+    if int(out.shape[0]) != count:
+        out = out[:count]
+    return out
 
 
 def read_if_present(clip_path, expect_frames=None):
@@ -183,6 +255,10 @@ def read_if_present(clip_path, expect_frames=None):
     """
     path = frames_path(clip_path)
     if not os.path.exists(path):
+        return None
+    if not matches_commit(clip_path, path):
+        warn("无损边车 %s 尚未完成提交或与当前 mp4 不配套 —— 这段回退到有损 mp4",
+             os.path.basename(path))
         return None
     try:
         frames = read(clip_path)

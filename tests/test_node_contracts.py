@@ -29,6 +29,7 @@ from marquee_director import MarqueeDirectorExtension                  # noqa: E
 EXPECTED = {
     "H3ChainSettings", "H3Director", "H3PromptPackParser", "H3ScriptTranslate",
     "H3StoryboardSave", "H3StoryboardLoad", "H3Refine", "H3FaceRefine",
+    "H3Preflight",
 }
 
 NODE_ID_RE = re.compile(r"^H3[A-Z][A-Za-z0-9]*$")

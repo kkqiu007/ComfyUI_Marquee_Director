@@ -10,10 +10,13 @@
      → 用例：protect_structure 必须豁免结构行，正负例边界正确。
   B. split_oversized 在 900 字处硬切半句。
      → 用例：切点落在语义边界、逐字守恒、<Picture N> 标签不被劈开。
-  C. _snap_cuts_off_dialogue 为避台词把合规段撑成超限段，制造新的过短段。
-     → 用例：挪动后两侧新增时长必须仍在 [min_new, max_new]。
+  C. ★ 2026-12-12 起本包不再挪边界/拆段（原 `_snap_cuts_off_dialogue`、
+     `_split_oversized_segments` 已随口径退役）。这里改钉反面：段界逐位等于
+     脚本时间码，越界的镜只在 issues 里出声。
+     → 用例：G 段（镜数守恒 + 段界守恒 + 越界只报）。
   D. 拆段出口未复核 → 过短/超限段带进渲染（H3 13.1s 超限 + 尾窗重复语音）。
-     → 用例：_shot_script_plans 出口全部合规。
+     旧修法是把出口段"修到合规"；今天合规是**建议带**，硬边界（单次生成上限）
+     由 director._oversize_guard 叫停，见 test_v61_no_autosplit.py。
 
 用法：作为脚本直接运行，全绿退出码 0，有失败退出码 1。
 """
@@ -78,10 +81,8 @@ _stub_comfy()
 _pkg = types.ModuleType("marquee_director")
 _pkg.__path__ = [PKG]
 sys.modules["marquee_director"] = _pkg
-_c = types.ModuleType("marquee_director.common")
-_c.log = lambda *a, **k: None
-sys.modules["marquee_director.common"] = _c
-_pkg.common = _c
+# 门面的桩删掉：core/ 由 tests/test_layering.py 保证零重型依赖，
+# _pkg.__path__ 指向真包目录，translate_nodes 加载到的就是真的 core.log。
 
 pp = _load(os.path.join(PKG, "prompt_pack.py"), "marquee_director.prompt_pack")
 tn = _load(os.path.join(PKG, "translate_nodes.py"), "marquee_director.translate_nodes")
@@ -258,25 +259,33 @@ check(min(len(p.strip()) for p, _ in pieces) > 20, "无 ≤20 字碎片块")
 
 print()
 print("=" * 72)
-print("C+D. 拆段时间逻辑（出口必须全部合规）")
+print("C+D. 整段式段界：一镜一段、边界连续（★ 2026-12-12 起不再验"
+      "\u201c出口全部合规\u201d）")
 print("=" * 72)
 raw = shot_script_raw()
 if not raw:
     print("  (跳过：找不到工作流剧本原文)")
 else:
     plans, gf = pp._shot_script_plans(raw)
-    bad = []
+    # 镜头数用解析器自己的行首标记正则数 —— 抄一份 \[Shot \d+\] 会把
+    # retention_analysis 里的 "(appears in [Shot 1])" 也算成镜头。
+    heads = len(pp._SHOT_HEAD_RE.findall(raw))
+    check(len(plans) == heads,
+          "段数 == 作者镜头数（%d 镜 → %d 段，节点一镜一段）" % (heads, len(plans)))
+    band = []
     for i, (a, b, lines) in enumerate(plans):
         r = 0.0 if i == 0 else pp.HANDOFF_SECONDS
         nw = b - a - r
         if nw > pp.MAX_NEW_SECONDS + 0.001:
-            bad.append("段%d 超限 new=%.2f" % (i, nw))
+            band.append("段%d 超上限 new=%.2f" % (i, nw))
         elif nw < pp.MIN_NEW_SECONDS - 0.001:
-            bad.append("段%d 过短 new=%.2f" % (i, nw))
+            band.append("段%d 偏短 new=%.2f" % (i, nw))
     print("    段表: " + " | ".join(
-        "%.2f/%.2f" % (a, b) for a, b, _ in plans))
-    check(not bad, "全部段 new ∈ [%.1f, %.1f]（违规 %s）"
-          % (pp.MIN_NEW_SECONDS, pp.MAX_NEW_SECONDS, bad or "无"))
+          "%.2f/%.2f" % (a, b) for a, b, _ in plans))
+    # ★ 越界不再是节点的错，也不该由节点修：以前这里 check(not bad) 等于把
+    #   "拆段器保证出口落在 5–11 秒"当成回归判据。现在只**印**出来，判据交给
+    #   test_v61_no_autosplit（超限必须叫停，而不是必须合规）。
+    print("  · 规范带外（只报，不动分镜）: " + (", ".join(band) if band else "无"))
     check(len(plans) >= 2, "段数 >= 2")
     check(plans[0][0] == 0.0, "首段从 0 起")
     for i in range(1, len(plans)):
@@ -340,10 +349,12 @@ check(pp._residual_cjk_only(
 
 print()
 print("=" * 72)
-print("G. ★ 边界/网格：切点不得把镜头起点 clamp 进回放窗")
+print("G. ★ 边界/网格：段界照抄脚本时间码，切点不得被 clamp 进回放窗")
 print("=" * 72)
-# 背景：_rebalance_shot_bounds 把边界滑到 14.0，[Shot 3]（成片 12.0）的头部行
+# 背景：以前 _rebalance_shot_bounds 会把边界滑到 14.0，[Shot 3]（成片 12.0）的头部行
 # 被 _retime_line 从 t0 向上 clamp → At 00:01.600，落在回放窗 [0,1.625] 内。
+# ★ 2026-12-12：滑边界那一步整体删除，段界逐位等于作者写的时间码 —— 这条 clamp
+#   事故从源头消失，所以这里改成钉两件事：**镜数不丢** + **越界的镜只报不改**。
 _FIXTURE = """\
 subject_definitions:
 <Subject 1> is the person in Picture 1 (Wang).
@@ -394,16 +405,25 @@ _struct_g = [i for i in _issues_g
              if "回放区" not in i and "头部" not in i and "词数" not in i]
 check(not [i for i in _issues_g if "回放区" in i],
       "不再报「回放区内有切点」")
-# 出口长度仍然全部合规
-# ★ 2026-09-30：容差带上 GRID_SLACK_SECONDS —— _build_segment 现在把 gen 对齐
-#   到 17k+5 网格，`new = gen - replay` 最多比名义值大 16/24 ≈ 0.667s
-#   （11.0s 的段在 24fps 下无法精确落在网格上：303 帧 → 311 帧 = 11.333s）。
-for _s in _segs_g:
-    check(pp.MIN_NEW_SECONDS - 1e-3
-          <= _s["new_seconds"]
-          <= pp.MAX_NEW_SECONDS + pp.GRID_SLACK_SECONDS + 1e-3,
-          "段新增 %.3fs 在 [%g, %g+网格容差]"
-          % (_s["new_seconds"], pp.MIN_NEW_SECONDS, pp.MAX_NEW_SECONDS))
+# ★ 2026-12-12：这里**不再**要求"出口长度全部落在 [5, 11+网格容差]" —— 那条断言
+#   钉的是旧的并段/拆段器（把 2s 并回上一段、把 13s 切成两段）。节点现在无权改
+#   分镜，规范带只是**建议**：越界的镜必须原样留着并出 issue。
+_authored_g = [10.0, 2.0, 13.0, 11.0]   # 末镜正文里没有更晚的时刻 → 兜底 MAX_NEW_SECONDS
+check(len(_segs_g) == 4,
+      "4 个 [Shot N] → 4 段（镜数不丢；末镜曾因正文无时间码被整镜吞掉）")
+for _s, _want in zip(_segs_g, _authored_g):
+    check(abs(float(_s.get("new_seconds_nominal") or 0.0) - _want) < 1e-6,
+          "%s 段界 == 作者时间码推出来的 %g s（实得 %s）"
+          % (_s["id"], _want, _s.get("new_seconds_nominal")))
+_short_g = [i for i in _issues_g if "偏短" in i]
+_long_g = [i for i in _issues_g if "超过规范单段上限" in i]
+check(len(_short_g) == 1 and "S02" in _short_g[0],
+      "2s 的镜只报「偏短」，不并段（实得 %d 条）" % len(_short_g))
+check(len(_long_g) == 1 and "S03" in _long_g[0],
+      "13s 的镜只报「超上限」，不拆段（实得 %d 条）" % len(_long_g))
+check(not [f for _s in _segs_g for f in (_s.get("fixes") or [])
+           if re.search(r"拆段|合并段|挪到下一段|边界已", str(f))],
+      "fixes 里没有动过段数/段界的记录")
 
 print()
 print("=" * 72)
@@ -467,18 +487,25 @@ check("1.6 seconds of" not in _rep,
 _rep2 = pp._handoff_replay_en(0.917)
 check("0.917 seconds" in _rep2 and "0.917-second mark" in _rep2,
       "短段回放句用 0.917（按段匹配，不按表）")
-# MUSIC block：边界时间码 + 两处静音窗都必须 1.625
+# MUSIC block：交接窗统一 1.625，但不得把窗外/尾窗声景一刀切静音
 _mb = pp.MUSIC_BLOCK_TEMPLATE.format(style="restrained ambient")
-check("00:01.625" in _mb and "00:01.600" not in _mb,
-      "MUSIC block 边界 = 00:01.625（旧 00:01.600 已清）")
-check("1.625-second opening" in _mb, "MUSIC block 回放窗 = 1.625-second")
-check(_mb.count("1.625") >= 4,
-      "MUSIC block 全部秒数统一 1.625（得 %d 处）" % _mb.count("1.625"))
+check("1.625-second opening" in _mb and "00:01.600" not in _mb,
+      "MUSIC block 回放边界 = 1.625s（旧 1.600s 已清）")
+check("replayed 1.625-second opening" in _mb,
+      "MUSIC block 指定 1.625 秒回放窗内延续原有声音")
+check("closing handoff" in _mb and "Do not cut off a sound bed" in _mb,
+      "MUSIC block 不得在交接尾窗切断声景")
+check("only through the replayed" not in _mb and "no sound effects" not in _mb,
+      "MUSIC block 不得禁止回放窗外/尾窗的音乐与拟音")
 check("1.6 seconds" not in _mb and "1.6-second" not in _mb,
       "MUSIC block 无残留 1.6")
 _mb2 = pp.MUSIC_BLOCK_SFX_TEMPLATE
-check("00:01.625" in _mb2 and "1.625 seconds of any shot" in _mb2,
-      "SFX block 边界与尾窗均 1.625")
+check("replayed 1.625-second opening" in _mb2 and "00:01.600" not in _mb2,
+      "SFX block 只约束 1.625 秒回放窗内不启新声源")
+check("Preserve every sound event" in _mb2 and "closing handoff" in _mb2,
+      "SFX block 保留完整声景与交接尾窗声音")
+check("A few isolated" not in _mb2 and "no sound effects" not in _mb2,
+      "SFX block 不得压缩成少数音效或禁止尾窗音效")
 check("1.6 seconds" not in _mb2 and "1.6 " not in _mb2,
       "SFX block 无残留 1.6")
 

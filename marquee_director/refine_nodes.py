@@ -33,7 +33,7 @@ from __future__ import annotations
 import comfy.samplers
 from comfy_api.latest import io
 
-from .common import (
+from .core.refine_spec import (
     REFINE_FOLLOW_SAMPLER,
     REFINE_SEED_FOLLOW,
     REFINE_SEED_MODES,

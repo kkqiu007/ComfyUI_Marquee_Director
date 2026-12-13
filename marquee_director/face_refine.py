@@ -41,11 +41,9 @@ from comfy_extras.nodes_custom_sampler import (
 )
 
 from . import face_qc
-from .common import (
-    MiniMaxH3ReferenceToVideo,
-    generation_length,
-    log,
-)
+from .h3.core_nodes import MiniMaxH3ReferenceToVideo
+from .core.grid import generation_length
+from .core.log import log
 
 # ★ 与 director.py / pack_nodes.py / json_io_nodes.py 一致：各模块自带 CATEGORY，
 #   不从 .nodes 取。engine.py 在模块层导入本文件，而 nodes.py 又在自己的模块层
@@ -89,6 +87,21 @@ SEED_FOLLOW = "跟随一采"
 SEED_OFFSET = "一采+1"
 
 _DETECTOR_CACHE: dict = {}
+
+
+def _knob(pack, key, default):
+    """取 PACK 里的旋钮：**只有没填**才回落默认值。
+
+    ★ 2026-12-05（第 7 轮）：这里原先一律写 ``pack.get(key) or default``，而这些
+      滑块的 ``min`` 就是 0.0 —— 用户填 0 的意思是"这条关掉"，``0.0 or default``
+      却把它换成一个**非 0 的默认值**。受影响的：身份/稳定下限（0 = 不判）、
+      羽化（0 = 不糊边）、大小脸强度（0 = 不注入）。静默改用户的输入比读不到更糟，
+      因为面板上写的就是 0。判据用 is-None，不用真值。
+    """
+    got = (pack or {}).get(key)
+    if got is None or (isinstance(got, str) and not got.strip()):
+        return default
+    return got
 
 
 def list_detectors():
@@ -145,6 +158,10 @@ def load_detector(name: str):
     except ImportError as exc:
         raise ImportError("「H3 脸部修复」需要 ultralytics：pip install ultralytics") from exc
     model = YOLO(path)
+    # 进程级缓存，每项约 50 MB。正常只会用到一两个检测器，但下拉允许逐个试；
+    # 加个小上限，避免长期运行的进程随试错无限涨内存。
+    if len(_DETECTOR_CACHE) >= 4:
+        _DETECTOR_CACHE.pop(next(iter(_DETECTOR_CACHE)))
     _DETECTOR_CACHE[name] = model
     return model
 
@@ -292,7 +309,7 @@ def track_and_crop(images: torch.Tensor, pack: dict):
             res = detector.predict(_to_bgr_u8(frames[i]), conf=conf, verbose=False)[0]
             boxes = res.boxes.xyxy.tolist() if len(res.boxes) else []
         except Exception as exc:
-            # common.log 是函数不是 logger（它内部走 logging.info），别写 log.debug。
+            # core/log.py 的 log 是函数不是 logger（它内部走 logging.info），别写 log.debug。
             log("face_refine: frame %d detect failed (%s)", i, exc)
             boxes = []
         if not boxes:
@@ -361,11 +378,24 @@ def track_and_crop(images: torch.Tensor, pack: dict):
     face_rect = []
     for i, box in enumerate(boxes):
         bw, bh = max(box[2], 1e-6), max(box[3], 1e-6)
+        # ★ 必须按**裁切框原点**换算，不能假设脸在框正中（2026-12-02 自查）：
+        #   上面算 x/y 时被画面边界钳过（``min(max(cx - bw/2, 0), width - bw)``），
+        #   贴边的脸、大特写、以及 bw/bh 被画面尺寸收过的那几档，都会让
+        #   **框中心 ≠ 脸中心**。按正中换算会让 ``stitch_faces`` 的
+        #   ``face_region_mask`` 最多偏移半个画布落在背景上 —— 于是贴回时
+        #   ``mm_≈0``：真实的那张脸**一个字都没改**，而 QC 只看贴回结果是否可读，
+        #   照样判通过。表现就是"修脸节点跑了、日志正常、脸没变"。
+        #   换算量是「脸中心相对框原点」，再乘画布/框的缩放；钳进画布是为了让
+        #   掩码留在画内（框边贴脸时算出来会是负坐标）。
+        fx = (float(sm_cx[i]) - box[0] - 0.5 * float(sm_fw[i])) / bw * canvas_w
+        fy = (float(sm_cy[i]) - box[1] - 0.5 * float(sm_sz[i])) / bh * canvas_h
+        fw = float(sm_fw[i]) / bw * canvas_w
+        fh = float(sm_sz[i]) / bh * canvas_h
         face_rect.append((
-            float(canvas_w) * 0.5 - 0.5 * float(sm_fw[i]) / bw * canvas_w,
-            float(canvas_h) * 0.5 - 0.5 * float(sm_sz[i]) / bh * canvas_h,
-            float(sm_fw[i]) / bw * canvas_w,
-            float(sm_sz[i]) / bh * canvas_h,
+            min(max(fx, 0.0), max(0.0, canvas_w - fw)),
+            min(max(fy, 0.0), max(0.0, canvas_h - fh)),
+            fw,
+            fh,
         ))
     transform = {
         "boxes": boxes,
@@ -401,9 +431,10 @@ def stitch_faces(base_images, refined_crops, transform, pack):
 
     paste = str(pack.get("paste_region") or "face_only")
     dilation = int(pack.get("mask_dilation") or 16)
-    feather = int(pack.get("feather") or 24)
+    # 羽化与混音比都能合法填 0（0 = 不糊边 / 完全不混），所以走 _knob 而不是 `or`。
+    feather = int(_knob(pack, "feather", 24))
     colour_match = float(pack.get("colour_match") or 1.0)
-    blend = float(pack.get("blend") or 1.0)
+    blend = float(_knob(pack, "blend", 1.0))
     cw, ch = transform["canvas"]
     width, height = transform["src_size"]
     face_rects = transform.get("face_rect")
@@ -490,7 +521,10 @@ def fade_stitch_at_seams(stitched, base, *, head_frames=0, tail_frames=0):
     head = max(0, min(int(head_frames or 0), n))
     tail = max(0, min(int(tail_frames or 0), n))
     if head + tail > n:
-        tail = max(0, n - head)
+        # ★ 两侧都得保住（2026-12-02 自查）：旧写法只削尾巴，`head >= n` 时 tail 直接
+        #   归零 —— 而 tail 保的正是「下一段开头会原样打开的那一帧」，丢掉它等于接缝处
+        #   脸上跳一下（本函数存在的意义）。段很短而 fade 设得大时，对半分才两边都钉住。
+        head = tail = n // 2
     if head < 1 and tail < 1:
         return stitched
     out = stitched[:n, ..., :3].clone()
@@ -581,10 +615,14 @@ def _denoise_for_faces(pack, transform) -> float:
     heights = []
     for box in boxes:
         try:
-            # transform 存的是裁切框，脸高 = y1 - y，再除以 crop_factor
-            # 还原成源像素里的真实脸高。
-            heights.append(abs(float(box[3]) - float(box[1]))
-                           / max(crop_factor, 1e-3))
+            # ★ 框是 ``(x, y, bw, bh)``（``affine_crop`` 顶部就是这么解包的），**不是**
+            #   ``(x0, y0, x1, y1)``。旧写法算的是 ``|bh - y|`` —— 把"框离画面顶部多远"
+            #   当成了脸高。脸越靠画面下方，估出来的"脸"就越小 → denoise 越接近全强度
+            #   → 本来有细节的特写脸被整张重画成另一个人。这恰好是这条自适应路径
+            #   存在的理由（见上面 docstring 最后一段），却把它的输入算反了。
+            #   同款框格式误读在 face_qc 于 2026-12-01 修过，这里漏了一处。
+            #   裁切框 = 脸高 × crop_factor，所以除以 crop_factor 还原源像素脸高。
+            heights.append(max(float(box[3]), 0.0) / max(crop_factor, 1e-3))
         except (TypeError, ValueError, IndexError):
             continue
     if not heights:
@@ -592,8 +630,9 @@ def _denoise_for_faces(pack, transform) -> float:
     face_px = float(np.median(heights))
     small_px = float(pack.get("face_px_small") or 30.0)
     large_px = float(pack.get("face_px_large") or 120.0)
-    lo = float(pack.get("strength_small_face") or 1.0)
-    hi = float(pack.get("strength_large_face") or 0.35)
+    # 强度填 0 = 这类脸不修。`or` 会把它换成 1.0 / 0.35，等于用户关掉的东西又开了。
+    lo = float(_knob(pack, "strength_small_face", 1.0))
+    hi = float(_knob(pack, "strength_large_face", 0.35))
     if large_px <= small_px:
         return lo
     t = (face_px - small_px) / (large_px - small_px)
@@ -761,12 +800,13 @@ def _apply_face_refine_inner(settings, segment, images, pack, *,
 
         verdict = face_qc.judge(
             base, stitched, transform.get("boxes"),
-            identity_floor=float(pack.get("identity_floor")
-                                 or face_qc.IDENTITY_FLOOR),
-            detail_floor=float(pack.get("detail_floor")
-                               or face_qc.DETAIL_RATIO_FLOOR),
-            stability_floor=float(pack.get("stability_floor")
-                                  or face_qc.STABILITY_FLOOR))
+            # 三条下限的滑块 min 都是 0.0，填 0 = 这条不判 —— 不能再被 `or` 换成默认值。
+            identity_floor=float(_knob(pack, "identity_floor",
+                                       face_qc.IDENTITY_FLOOR)),
+            detail_floor=float(_knob(pack, "detail_floor",
+                                     face_qc.DETAIL_RATIO_FLOOR)),
+            stability_floor=float(_knob(pack, "stability_floor",
+                                        face_qc.STABILITY_FLOOR)))
         score = 1.0 if verdict.get("ok") else 0.0
         if best is None or score > best[0]:
             best = (score, stitched)

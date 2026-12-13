@@ -11,6 +11,8 @@
   ② 逐个改这 10 个键，缓存键必须变（逐个证明，不是只测一个代表）。
   ③ 「没接修脸」时 payload 无 face 键 —— 与升级前字节一致，既有会话不因这次
      修复全量重渲（这条与 seam_redraw / teacache 的「等于默认不进键」同一条纪律）。
+  ④ 参考锚定强度（``visual_cond_aug``）同一条纪律：**填了才进键**，且量化到 4 位
+     小数 —— 见 test_visual_cond_aug_only_enters_when_user_sets_it。
 
 跑法（不需要 GPU，也不需要 ComfyUI 在跑）：
     <ComfyUI>/.venv/Scripts/python.exe tests/test_segment_key.py
@@ -145,10 +147,38 @@ def test_refine_and_seam_keys_unaffected():
     print("PASS 邻域回归：refine 进键、其余纪律不变")
 
 
+def test_visual_cond_aug_only_enters_when_user_sets_it():
+    """参考锚定强度：填了才进键，没填时 payload 与升级前逐字节一致。
+
+    这颗是核心 ``visual_cond_noise_aug`` 的拨盘（改的是参考行进 Transformer 的数值，
+    确实改像素），所以填了必须进键。但它**没填时绝不能进键**：默认 0.999 是模型训练
+    时的口径，只要把它当普通参数无条件写进 payload，所有既有会话在升级后都会被判
+    「段变了」→ 整片重渲（handoff_remask / seam_redraw 那条纪律）。round(...,4) 是
+    刻意的量化：前端浮点框拖动会带出 1e-6 级尾数，不量化就会白渲一整段。
+    """
+    base = S.segment_key(_settings(), _segment(), 1.625, "prev")
+    as_none = S.segment_key(dict(_settings(), visual_cond_aug=None),
+                            _segment(), 1.625, "prev")
+    assert as_none == base, "visual_cond_aug=None 也进了键 —— 未拨动时不能改缓存"
+    looser = S.segment_key(dict(_settings(), visual_cond_aug=0.9),
+                           _segment(), 1.625, "prev")
+    hardest = S.segment_key(dict(_settings(), visual_cond_aug=1.0),
+                            _segment(), 1.625, "prev")
+    assert looser != base and hardest != base and looser != hardest, \
+        "拨动锚定强度却没换缓存键 —— 改了开关还拿旧段"
+    same = S.segment_key(dict(_settings(), visual_cond_aug=0.99991),
+                         _segment(), 1.625, "prev")
+    same2 = S.segment_key(dict(_settings(), visual_cond_aug=0.99992),
+                          _segment(), 1.625, "prev")
+    assert same == same2, "量化到 4 位小数没生效（浮点尾数会白渲一整段）"
+    print("PASS 参考锚定强度：填了才进键、量化到 4 位")
+
+
 if __name__ == "__main__":
     test_ten_recovered_keys_change_the_key()
     test_unwired_face_keeps_payload_stable()
     test_existing_face_keys_still_work()
     test_face_without_quality_keys_does_not_crash()
     test_refine_and_seam_keys_unaffected()
+    test_visual_cond_aug_only_enters_when_user_sets_it()
     print("\n全部通过：缓存键与 face_refine 节点下发参数对齐了。")

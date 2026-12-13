@@ -27,6 +27,18 @@ let api = _fromWindow("api");
 
 const EXT = "ComfyUI.H3Continuous.Director";
 
+/** 上游节点上「装上传文件名」的 widget 名。**按名字定位，绝不按位置猜**：
+ *  见 h3LoadImageWidget。本机所有 loader（nodes.py:1754 LoadImage / LoadImageMask /
+ *  kjnodes 的 picker）都叫 image，所以这份名单是有依据的，不是猜的宽度。 */
+const H3_FILE_WIDGET_NAMES = ["image"];
+
+/** /h3/session 在"会话目录不存在"时带的 error_code（routes.SESSION_NOT_FOUND）。
+ *  ★ 以前这里写的是 /会话目录不存在/ 去匹配后端的中文提示：后端改一个字，
+ *    「断点渲染」就会把"没有历史"误判成"读状态失败"，然后拒绝清空进度、
+ *    弹一个 error toast —— 用户看到的是"我无法确认断点"，而真相是"这会话本来就还没渲过"。
+ *    字符串两边都由 tests/test_frontend_contract.py 钉住。 */
+const SESSION_NOT_FOUND = "session_not_found";
+
 console.log("[H3 Director] 扩展已载入 — app:%s api:%s",
             !!(app && app.registerExtension), !!api);
 
@@ -69,22 +81,31 @@ const CSS = `
 .lg-node-widget .h3d { margin-right: -4px; }
 
 /* ============================================================
- * ★ 第 18 轮：Liquid Glass 设计令牌层
+ * ★ 第 19 轮（2026-11-28）：Apple 系统规范校准
  * ------------------------------------------------------------
- * 第 17 轮把参考图卡片做成了 Liquid Glass，但参数全散在那一块的 CSS 里。
- * 现在要把同一套语言铺到**所有版块**，第一件事就是把这些数字提成令牌 ——
- * 否则 20 个版块各写各的 rgba，颜色/模糊早晚漂移，改一处要改二十处。
+ * 第 18 轮建立了 Liquid Glass 令牌层。第 19 轮把散落的取值
+ * 逐项对回 Apple 的**系统规范**（HIG / iOS 26 / macOS Tahoe 系统值），
+ * 性质是校准而不是换语言 —— 令牌名一个不变（类名契约不动，
+ * 全部组件样式继续吃同一套变量）：
  *
- * 令牌分四组：
- *   --h3d-glass-*  玻璃材质（模糊/亮度/饱和/底色）
- *   --h3d-rim-*    边缘高光（specular rim）—— Liquid Glass 的招牌厚度感
- *   --h3d-tint-*   语义色（四类分类 + 危险/主色），统一用"玻璃 tint"手法
- *   --h3d-r-*      圆角刻度（从卡片到胶囊，一套递增关系）
- *   --h3d-ease     Apple 偏爱的动效曲线
- *
- * ★ 为什么令牌里带 alpha 的色值要写整条 rgba() 而不是只存通道：
- *   CSS 变量在 rgba(var(--x), .5) 这种写法里做算术不可靠（旧浏览器/部分内核），
- *   直接存整条 rgba() 最稳。代价是同一色相的多个透明度要各存一条。
+ *   1. 语义色全部换成 **Apple 系统色（暗色模式值）**：
+ *      绿 #30D158 / 紫 #BF5AF2 / 青 #64D2FF / 橙 #FF9F0A /
+ *      红 #FF453A / 蓝 #0A84FF / 灰 #98989D。
+ *      旧值（#30d158 #30d158 等）是自调霓虹色，饱和度远超
+ *      Apple 色板 —— 在玻璃上"烧"，Apple 系统色在玻璃上"染"。
+ *   2. **字阶**提成令牌（--h3d-fs-*，Apple Text Styles 的节点面板
+ *      投影：面板空间窄，取 caption/footnote/body 三档），
+ *      数字一律 tabular-nums —— Apple 对数据行的一贯要求。
+ *   3. **圆角**升级到 iOS 26 尺度：控件 6→8、输入 7→8、卡片
+ *      10→14、面板 12→16。iOS 26 的控件比传统桌面 UI 圆得多。
+ *   4. **焦点环**换成 Apple 双层环：2px 系统蓝描边 + 3.5px 蓝色
+ *      辉光（macOS 键盘焦点导航的标准视觉）。
+ *   5. **按钮交互**去掉 hover 上浮（translateY(-1px)）——
+ *      macOS/iOS 没有悬停位移的惯例，位移是 Web 语言；
+ *      hover 只变填充/描边亮度，active 保留按压缩放。
+ *   6. 玻璃参数微调：regular 12px 不动（节点面板叠在暗色画布上，
+ *      模糊量够用且省合成开销），strong 14→18px 向 iOS 材料
+ *      （ultraThin≈30）靠近一步。
  * ============================================================ */
 .h3d {
   /* ---- 玻璃材质（regular 变体）----
@@ -93,6 +114,7 @@ const CSS = `
    * 变体的定义性特征，缺一不可。brightness 尤其关键：只模糊不调亮度，
    * 浅色背景上的白字照样看不清。 */
   --h3d-glass-blur: 12px;
+  --h3d-glass-blur-strong: 18px;   /* strong 面板（字多）向 iOS 材料靠近一步 */
   --h3d-glass-bright: .94;      /* <1 压暗，保证上面白字可读 */
   --h3d-glass-sat: 165%;        /* >100% 吸背景色，让玻璃"染"上底下的颜色 */
   --h3d-glass-bg: rgba(22, 22, 25, .46);
@@ -117,28 +139,54 @@ const CSS = `
   --h3d-press-bg-hi: rgba(255,255,255,.28);
   --h3d-press-bd-hi: rgba(255,255,255,.50);
 
-  /* ---- 语义色（玻璃 tint 手法：只换色相，不换材质）---- */
-  --h3d-char:  #6affa0;   --h3d-char-a:  rgba(79,255,143,.42);
-  --h3d-prop:  #e2a2f7;   --h3d-prop-a:  rgba(214,140,240,.42);
-  --h3d-scene: #a3c9f5;   --h3d-scene-a: rgba(135,182,235,.42);
-  --h3d-other: #dcdcdc;   --h3d-other-a: rgba(200,200,200,.34);
-  --h3d-warn:  #f5c542;   --h3d-bad:     #ff8b8b;
-  --h3d-acc:   #4fff8f;                          /* accent 绿（本包品牌色）*/
-  --h3d-info-a: rgba(55,138,221,.55);            /* ⇄ 等"信息类"操作 */
-  --h3d-danger-a: rgba(224,75,58,.55);
+  /* ---- Apple 焦点环（accent 双层环）----
+   * macOS 键盘焦点的标准视觉：实心描边 + 外扩辉光。
+   * HIG 里焦点环颜色 = 系统 accent —— 本包品牌 accent 是 systemGreen，
+   * 按钮与输入框（.h3d-in:focus 同一色）由此统一成同一套焦点语言
+   * （v18 之前按钮蓝、输入框绿，同一面板两种焦点色）。 */
+  --h3d-focus: #30d158;
+  --h3d-focus-ring: 2px solid rgba(48,209,88,.92);
+  --h3d-focus-glow: 0 0 0 3.5px rgba(48,209,88,.30);
 
-  /* ---- 圆角刻度 ----
-   * Liquid Glass 是 iOS 26 / macOS Tahoe 语言，圆角明显比传统桌面 UI 松弛。
-   * 一套递增关系：小控件 6 → 输入 7 → 卡片 10 → 面板 12 → 胶囊 999。 */
-  --h3d-r-xs: 6px;
-  --h3d-r-sm: 7px;
-  --h3d-r-md: 10px;
-  --h3d-r-lg: 12px;
+  /* ---- 语义色：Apple 系统色（暗色模式值，iOS 26 / macOS Tahoe 色板）----
+   * 玻璃 tint 手法不变：只换色相，不换材质。
+   *   char  systemGreen   #30D158   角色
+   *   prop  systemPurple  #BF5AF2   道具
+   *   scene systemBlue 灰 #64D2FF   场景（cyan，与 info 蓝拉开距离）
+   *   warn  systemOrange #FF9F0A
+   *   bad   systemRed    #FF453A
+   *   acc   systemGreen   #30D158   accent（本包品牌色 = 系统绿）
+   *   info  systemBlue    #0A84FF */
+  --h3d-char:  #30d158;   --h3d-char-a:  rgba(48,209,88,.40);
+  --h3d-prop:  #bf5af2;   --h3d-prop-a:  rgba(191,90,242,.40);
+  --h3d-scene: #64d2ff;   --h3d-scene-a: rgba(100,210,255,.40);
+  --h3d-other: #98989d;   --h3d-other-a: rgba(152,152,157,.34);
+  --h3d-warn:  #ff9f0a;   --h3d-bad:     #ff453a;
+  --h3d-acc:   #30d158;                          /* accent = Apple systemGreen */
+  --h3d-info-a: rgba(10,132,255,.50);            /* ⇄ 等"信息类"操作 */
+  --h3d-danger-a: rgba(255,69,58,.52);
+
+  /* ---- 圆角刻度（iOS 26：整体比传统桌面 UI 圆得多）----
+   * 一套递增关系：小控件/输入 8 → 卡片 14 → 面板 16 → 胶囊 999。 */
+  --h3d-r-xs: 8px;
+  --h3d-r-sm: 8px;
+  --h3d-r-md: 14px;
+  --h3d-r-lg: 16px;
   --h3d-r-pill: 999px;
 
+  /* ---- 字阶（Apple Text Styles 的节点面板投影）----
+   * 节点面板空间窄，取三档：footnote(数据行) / caption(标签) / subhead(标题)。
+   * 数字一律 tabular-nums（在 .h3d-numwrap/.h3d-item 等处沿用）。 */
+  --h3d-fs-foot: 10px;      /* footnote：次要标签、单位、提示 */
+  --h3d-fs-cap: 10.5px;     /* caption：正文辅助 */
+  --h3d-fs-body: 11px;      /* body：面板正文 */
+  --h3d-fs-subhead: 12px;   /* subhead：数值、强调 */
+
   /* ---- 动效曲线 ----
-   * Apple 偏爱的平滑减速曲线，比 ease / linear 更有"物理感"。 */
+   * Apple 偏爱的平滑减速曲线，比 ease / linear 更有"物理感"。
+   * 按压回弹另配 spring 曲线（轻微过冲）。 */
   --h3d-ease: cubic-bezier(.32, .72, 0, 1);
+  --h3d-ease-spring: cubic-bezier(.4, 1.4, .5, 1);
   --h3d-dur: .18s;
   --h3d-dur-fast: .12s;
 
@@ -161,7 +209,15 @@ const CSS = `
   box-shadow: var(--h3d-rim), var(--h3d-lift-sm);
 }
 .h3d .h3d-glass--strong,
-.h3d-glass--strong { background: var(--h3d-glass-bg-strong); }
+.h3d-glass--strong {
+  background: var(--h3d-glass-bg-strong);
+  backdrop-filter: blur(var(--h3d-glass-blur-strong))
+                  brightness(var(--h3d-glass-bright))
+                  saturate(var(--h3d-glass-sat));
+  -webkit-backdrop-filter: blur(var(--h3d-glass-blur-strong))
+                           brightness(var(--h3d-glass-bright))
+                           saturate(var(--h3d-glass-sat));
+}
 
 /* ========= 外框：只是排版容器，不画任何背景/边框 ========= */
 /* ★ 底部 padding 归零：用户要「背景层紧跟文本框」——节点紫底的下边缘要贴着
@@ -203,6 +259,9 @@ const CSS = `
 .h3d-hd .h3d-tag { font-size: 10px; color: #7d7d7d; }
 .h3d-hd .h3d-tag.is-ok  { color: var(--h3d-acc); }
 .h3d-hd .h3d-tag.is-bad { color: var(--h3d-bad); }
+/* is-warn 以前只是个被赋值却没人样化的类名（js:8125 的"已改 N 段"一直是灰的，
+   与未解析的中性灰分不清）。三档齐全，①-C 的严重级别才有地方落。 */
+.h3d-hd .h3d-tag.is-warn { color: var(--h3d-warn); }
 .h3d-hd .h3d-spacer { flex: 1 1 auto; min-width: 0; }
 
 .h3d-bd { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
@@ -221,26 +280,36 @@ const CSS = `
            transition: background var(--h3d-dur-fast), border-color var(--h3d-dur-fast),
                        color var(--h3d-dur-fast), box-shadow var(--h3d-dur-fast),
                        transform .1s; }
-           /* ★ 第 32 轮：ComfyUI 桌面版（Chromium 内核）按钮获得 focus 时默认
+           /* ★ v19：ComfyUI 桌面版（Chromium 内核）按钮获得 focus 时默认
               套一圈 2px 蓝色 outline，落点在按钮**外侧**。工具栏 4 个按钮
               紧排时，focus 框会跨按钮边界到右侧按钮上 → 「重渲已改段」
               点不到焦点、用户看到的蓝框在它和「刷新状态」之间。
-              改用 inset outline + focus-visible：键盘 Tab 才有 ring（不打扰
-              鼠标操作），环贴在 border 内侧，不溢出。 */
+              改用 inset 环 + focus-visible：键盘 Tab 才有 ring（不打扰
+              鼠标操作），环贴在 border 内侧，不溢出。
+              v19 升级为 Apple 双层环：2px accent 描边 + 外扩辉光（见令牌层），
+              与输入框的聚焦样式同一套语言。 */
 .h3d-btn:focus { outline: 0; }
-.h3d-btn:focus-visible { outline: 2px solid rgba(79,174,255,.85);
-                          outline-offset: -2px; }
+.h3d-btn:focus-visible { outline: var(--h3d-focus-ring);
+                          outline-offset: -2px;
+                          box-shadow: var(--h3d-focus-glow); }
+/* ★ v19（Apple 操作逻辑校准）：hover **不再上浮**。
+ *   translateY(-1px) 是 Web 链接/按钮的悬停语言；macOS/iOS 的按钮
+ *   悬停只变填充亮度，不位移、不加投影 —— 位移会让一排按钮在
+ *   扫过时"跳字"（相邻按钮相对位置变化）。填充 + 描边 + 文字提亮
+ *   已经足够给出"可点"的 affordance。 */
 .h3d-btn:hover { background: var(--h3d-press-bg-hi);
                  border-color: var(--h3d-press-bd-hi); color: #fff;
-                 box-shadow: inset 0 1px 0 rgba(255,255,255,.42), var(--h3d-lift-sm);
-                 transform: translateY(-1px); }
-/* active：按下去回弹，符合 macOS 物理直觉 */
-.h3d-btn:active { transform: translateY(0) scale(.96);
-                  box-shadow: inset 0 1px 2px rgba(0,0,0,.32); }
-.h3d-btn.is-primary { background: rgba(47,158,68,.78); border-color: rgba(79,255,143,.62);
+                 box-shadow: inset 0 1px 0 rgba(255,255,255,.42), var(--h3d-lift-sm); }
+/* active：按下去缩一下再 spring 回弹 —— Apple 的"按压"物理。
+   缩放用 transform（不重排），回弹用轻微过冲的 spring 曲线。 */
+.h3d-btn:active { transform: scale(.96);
+                  box-shadow: inset 0 1px 2px rgba(0,0,0,.32);
+                  transition: transform .09s var(--h3d-ease-spring),
+                              box-shadow .09s var(--h3d-ease-spring); }
+.h3d-btn.is-primary { background: rgba(47,158,68,.78); border-color: rgba(48,209,88,.62);
                       color: #fff; }
 .h3d-btn.is-primary:hover { background: rgba(56,176,74,.88);
-                            border-color: rgba(79,255,143,.85); }
+                            border-color: rgba(48,209,88,.85); }
 .h3d-btn:disabled { opacity: .38; cursor: default; transform: none;
                     box-shadow: none; }
 /* 批量模式进行中：按钮变绿，提示"再点一次退出" */
@@ -279,7 +348,7 @@ const CSS = `
                   padding: 6px 8px; border-radius: var(--h3d-r-sm);
                   background: rgba(255,255,255,.04);
                   border: 1px solid rgba(255,255,255,.07); }
-.h3d-fqc-report.is-ok  { color: var(--h3d-acc);  border-color: rgba(79,255,143,.28); }
+.h3d-fqc-report.is-ok  { color: var(--h3d-acc);  border-color: rgba(48,209,88,.28); }
 .h3d-fqc-report.is-bad { color: var(--h3d-bad);  border-color: rgba(255,139,139,.30); }
 
 /* ========= 2) 参考图（2026-09-16 第 17 轮：Apple Liquid Glass 设计语言）=========
@@ -423,8 +492,8 @@ const CSS = `
                        font-variant-numeric: tabular-nums;
                        text-shadow: 0 1px 2px rgba(0,0,0,.5); }
 .h3d-ref .veil .vtop .cnt { color: rgba(255,255,255,.92); font-weight: 600; }
-.h3d-ref .veil .vtop .cnt.is-warn { color: #f5c542; }
-.h3d-ref .veil .vtop .cnt.is-bad  { color: #ff8b8b; }
+.h3d-ref .veil .vtop .cnt.is-warn { color: #ff9f0a; }
+.h3d-ref .veil .vtop .cnt.is-bad  { color: #ff453a; }
 .h3d-ref .veil .vtop .sid { color: rgba(255,255,255,.5); }
 
 /* ② 中间：分类大字（自动占满剩余高度并居中）——主信息，最醒目。
@@ -436,9 +505,9 @@ const CSS = `
                         letter-spacing: .3px; color: #fff;
                         text-shadow: 0 1px 2px rgba(0,0,0,.55),
                                      0 0 8px rgba(0,0,0,.35); }
-.h3d-ref .veil .vkind.k-char  { color: #6affa0; }
-.h3d-ref .veil .vkind.k-prop  { color: #e2a2f7; }
-.h3d-ref .veil .vkind.k-scene { color: #a3c9f5; }
+.h3d-ref .veil .vkind.k-char  { color: #30d158; }
+.h3d-ref .veil .vkind.k-prop  { color: #bf5af2; }
+.h3d-ref .veil .vkind.k-scene { color: #64d2ff; }
 .h3d-ref .veil .vkind.k-other { color: #dcdcdc; }
 /* 判不出来 → 提示可手动指定，用暗灰小字，别冒充一个分类 */
 .h3d-ref .veil .vkind.is-none { font-size: 10px; font-weight: 400;
@@ -500,7 +569,7 @@ const CSS = `
                        color: transparent; }
 .h3d-ref.is-just-clicked .dot::after {
   animation: h3d-dot-pulse .55s ease-out;
-  color: var(--h3d-dot-ring, #4fff8f);   /* 默认绿，JS 会按分类色覆写 */
+  color: var(--h3d-dot-ring, #30d158);   /* 默认绿，JS 会按分类色覆写 */
 }
 @keyframes h3d-dot-pulse {
   0%   { opacity: 0; transform: translate(-50%, -50%) scale(1); }
@@ -586,7 +655,7 @@ const CSS = `
 /* 多选模式 = 卡片四周描边变绿，浮出左上角勾选圈
  * 多选模式下点击 = 选中/取消选中，不再是切分类 */
 .h3d-ref.is-selecting { cursor: pointer; }
-.h3d-ref.is-selected { border-color: #4fff8f; box-shadow: inset 0 0 0 1.5px #4fff8f; }
+.h3d-ref.is-selected { border-color: #30d158; box-shadow: inset 0 0 0 1.5px #30d158; }
 .h3d-ref .pick { display: none;
                  position: absolute; top: 4px; left: 4px; z-index: 4;
                  width: 18px; height: 18px; border-radius: 50%;
@@ -594,7 +663,7 @@ const CSS = `
                  color: #fff; font-size: 12px; line-height: 1;
                  align-items: center; justify-content: center; }
 .h3d-ref.is-selecting .pick { display: flex; }
-.h3d-ref.is-selected .pick { background: #4fff8f; border-color: #4fff8f; color: #0d1a11; }
+.h3d-ref.is-selected .pick { background: #30d158; border-color: #30d158; color: #0d1a11; }
 .h3d-ref.is-selected .pick::after { content: "✓"; font-weight: 700; }
 
 /* 「添加图片」占位卡片（第 17 轮：圆角跟卡片一起升到 10px，
@@ -609,8 +678,8 @@ const CSS = `
                       border-radius: inherit; pointer-events: none;
                       box-shadow: inset 0 1px 0 rgba(255,255,255,.14);
                       transition: box-shadow .12s; }
-.h3d-ref-add:hover { border-color: #4fff8f; color: #4fff8f; background: #1a1f1a; }
-.h3d-ref-add:hover::after { box-shadow: inset 0 1px 0 rgba(79,255,143,.35); }
+.h3d-ref-add:hover { border-color: #30d158; color: #30d158; background: #1a1f1a; }
+.h3d-ref-add:hover::after { box-shadow: inset 0 1px 0 rgba(48,209,88,.35); }
 .h3d-ref-add .plus { font-size: 17px; line-height: 1; }
 .h3d-file { display: none; }
 
@@ -624,7 +693,7 @@ const CSS = `
                               background: rgba(232,184,58,.18); color: #e8b83a;
                               font-size: 9.5px; line-height: 1.4; }
 /* 「已齐」用暗绿，跟「缺 N」的黄形成对比；不是错误态就不该抢视线 */
-.h3d-hd .h3d-refstat .miss.is-ok { background: rgba(79,255,143,.14); color: #4fff8f; }
+.h3d-hd .h3d-refstat .miss.is-ok { background: rgba(48,209,88,.14); color: #30d158; }
 
 /* 批量应用条：进入多选 + 至少选一张时，从面板底部滑出。
  * 第 17 轮：这是**第二处浮在内容之上的功能层**，按规则①也算 Liquid Glass 的适用范围
@@ -684,7 +753,7 @@ const CSS = `
 .h3d-bar { flex: 1 1 auto; height: 5px; background: #2a2a2a;
            border-radius: 3px; overflow: hidden; min-width: 40px; }
 .h3d-bar > i { display: block; height: 100%; width: 0;
-               background: linear-gradient(90deg, #2a6b4a, #4fff8f);
+               background: linear-gradient(90deg, #2a6b4a, #30d158);
                border-radius: 3px; transition: width .15s ease; }
 .h3d-bar-text { font-size: 10px; color: #8a8a8a; flex: none;
                 font-variant-numeric: tabular-nums; }
@@ -716,12 +785,12 @@ const CSS = `
                                     inset 0 -1px 0 rgba(0,0,0,.32); }
 /* ★ 与 .h3d-ref .dot 同款：渲染状态点用参考图同色令牌（--h3d-acc / --h3d-bad /
    灰中点），统一两个区域的状态语言。 */
-.h3d-seg.is-done   { border-color: rgba(79,255,143,.42); }
+.h3d-seg.is-done   { border-color: rgba(48,209,88,.42); }
 /* is-active 的发光已经不在 rim 那一层（rim 搬去了 ::after），这里只剩 glow。
    与 .h3d-seg:hover 的 rim 升级叠加即可："正在渲 + 被悬停"时同时亮。 */
 .h3d-seg.is-active { border-color: var(--h3d-acc);
-                     box-shadow: 0 0 0 1px rgba(79,255,143,.35),
-                                 0 0 12px rgba(79,255,143,.22); }
+                     box-shadow: 0 0 0 1px rgba(48,209,88,.35),
+                                 0 0 12px rgba(48,209,88,.22); }
 .h3d-seg video, .h3d-seg img { width: 100%; height: 100%; object-fit: cover;
                                display: block; }
 .h3d-seg .blank { width: 100%; height: 100%; opacity: .5;
@@ -733,9 +802,9 @@ const CSS = `
 /* 段块右上"绿勾 ✓" —— 用户第 23 轮明确要求保留不动，沿用旧写法 */
 .h3d-seg .st { position: absolute; top: 2px; right: 4px; z-index: 2;
                font-size: 9.5px; line-height: 1; }
-.h3d-seg .st.is-done   { color: #4fff8f; }
+.h3d-seg .st.is-done   { color: #30d158; }
 .h3d-seg .st.is-todo   { color: #6a6a6a; }
-.h3d-seg .st.is-active { color: #4fff8f; animation: h3d-blink .9s infinite; }
+.h3d-seg .st.is-active { color: #30d158; animation: h3d-blink .9s infinite; }
 @keyframes h3d-blink { 50% { opacity: .25; } }
 /* ★ 第 23 轮新增：参考图同款圆形状态点。
    位置：缩略图右下角（避开 .no 段号左上 / .st 状态右上 / .dur 时长右下=其实会撞，
@@ -759,6 +828,13 @@ const CSS = `
                   font-size: 9.5px; line-height: 1; color: #ffcf6b;
                   text-shadow: 0 1px 3px rgba(0,0,0,.95); }
 .h3d-seg.is-dirty { box-shadow: 0 0 0 1px #ffcf6b99 inset; }
+/* 质检不干净的段：右下角 ⚠（躲开右上 ✎ 与底部 .dur 那一排）。红色描边和上面
+   琥珀的 .is-dirty（提示词已改待重渲）是两件事 —— 一个说"内容改了要重烧"，
+   一个说"烧出来质检没放过"。 */
+.h3d-seg .qc { position: absolute; bottom: 16px; right: 4px; z-index: 5;
+               font-size: 10px; line-height: 1; color: #ff6b6b;
+               text-shadow: 0 1px 3px rgba(0,0,0,.95); }
+.h3d-seg.is-qc { box-shadow: 0 0 0 1px #ff6b6b99 inset; }
 
 /* ★ 第 28 轮：段块「重渲」按钮改成参考图同款 Liquid Glass 浮窗 + 圆形按钮。
    之前是底部横条（"↻ 重渲该段"），占满段宽、跟视频画面抢戏；
@@ -866,10 +942,10 @@ const CSS = `
                 border-color: rgba(255,255,255,.85); color: #fff; }
 /* 勾选态：绿底白勾（data-run="on" 触发）—— 用户明确要求还原成这个可勾选的小框 */
 .h3d-seg .run[data-run="on"] {
-                background: #4fff8f; border-color: #4fff8f;
+                background: #30d158; border-color: #30d158;
                 color: #0d1a11; }
 .h3d-seg .run[data-run="on"]::before { content: "✓"; font-weight: 700; }
-.h3d-seg.is-run { box-shadow: inset 0 0 0 1px rgba(79,255,143,.5); }
+.h3d-seg.is-run { box-shadow: inset 0 0 0 1px rgba(48,209,88,.5); }
 
 /* 本段没有解析到提示词正文（数据缺口，不是显示故障）：红边提示，与
    .is-dirty（提示词已改待重渲）的琥珀色区分开。 */
@@ -906,7 +982,7 @@ const CSS = `
                            rgba(255,255,255,.14) 18%,
                            rgba(255,255,255,.14) 82%, transparent); }
 .h3d-segs { outline: none; }
-.h3d-segs:focus-visible { outline: 1px solid #4fff8f; outline-offset: 2px; }
+.h3d-segs:focus-visible { outline: 1px solid #30d158; outline-offset: 2px; }
 
 /* ========= 分镜时间线：可缩放 + 横向滚动 =========
  * 参考 ComfyUI-Video-Frame-Extractor 的 DAW 式交互：
@@ -960,7 +1036,7 @@ const CSS = `
            font-size: 10px; white-space: nowrap; cursor: pointer; }
 .h3d-tok img { width: 12px; height: 12px; border-radius: 2px; object-fit: cover; }
 .h3d-tok.is-missing { background: #2a2222; border-color: #6b3a3a; color: #e8a0a0; }
-.h3d-tok:hover { border-color: #4fff8f; color: #fff; }
+.h3d-tok:hover { border-color: #30d158; color: #fff; }
 
 /* @ 提及菜单（B2）：挂在 body 下、position: fixed，避免被面板 overflow 裁切。
    与 .h3d-ctx 同为悬浮功能层 → 同一套 Liquid Glass 材质（strong 变体）。 */
@@ -1004,8 +1080,8 @@ const CSS = `
 .h3d-tokwarn { width: 100%; font-size: 9.5px; color: #e8a0a0; line-height: 1.4; }
 .h3d-tokok { width: 100%; font-size: 9.5px; color: #6f7f74; line-height: 1.4; }
 /* 参考图卡片被胶囊/提及点中时的高亮闪一下 */
-.h3d-ref.is-flash { border-color: #4fff8f !important;
-                    box-shadow: 0 0 0 2px rgba(79,255,143,.5); transition: none; }
+.h3d-ref.is-flash { border-color: #30d158 !important;
+                    box-shadow: 0 0 0 2px rgba(48,209,88,.5); transition: none; }
 
 /* hover 视频预览。★ 必须用 position: fixed —— 面板长在节点内部，从 DOM
  * widget 容器到画布层普遍带 overflow 裁剪，absolute 浮层会被切掉一半。
@@ -1146,7 +1222,7 @@ const CSS = `
   background: repeating-linear-gradient(90deg,
     #3a3a3a 0 4px, transparent 4px 7px); }
 .h3d-rail-seg > .fill { position: absolute; left: 0; top: 0; height: 1px;
-  width: 0; background: #4fff8f; box-shadow: none;
+  width: 0; background: #30d158; box-shadow: none;
   transition: width .08s linear, background .08s linear; }
 
 /* 蹄印：奔马每跑一段落一只，落下后自己淡出，不堆积 */
@@ -1193,18 +1269,18 @@ const CSS = `
                         padding: 1px 6px; border-radius: 3px;
                         background: #242424; border: 1px solid #343434;
                         font-size: 10px; letter-spacing: .02em; }
-.h3d-status .h3d-pill { color: #4fff8f; font-weight: 600;
+.h3d-status .h3d-pill { color: #30d158; font-weight: 600;
                         padding: 1px 6px; border-radius: 3px;
                         background: #1d3a26; border: 1px solid #2c4a38;
                         font-size: 10px; letter-spacing: .02em; }
 
 .h3d-status.is-rendering { color: #c8ffd6; border-color: #2c4a38; }
-.h3d-status.is-rendering::before { background: #4fff8f;
+.h3d-status.is-rendering::before { background: #30d158;
                                    animation: h3d-pulse 1.6s ease-in-out infinite; }
 .h3d-status.is-rendering .h3d-c   { color: #c8ffd6; }
 
 .h3d-status.is-done { color: #9ed7b5; border-color: #2c4a38; }
-.h3d-status.is-done::before { background: #4fff8f; }
+.h3d-status.is-done::before { background: #30d158; }
 .h3d-status.is-done .h3d-c   { color: #9ed7b5; }
 
 .h3d-status.is-error { color: #ffb8b8; border-color: #4a2c2c; }
@@ -1212,8 +1288,8 @@ const CSS = `
 .h3d-status.is-error .h3d-c   { color: #ffb8b8; }
 
 @keyframes h3d-pulse {
-  0%, 100% { opacity: 1;    box-shadow: 0 0 0   #4fff8f00; }
-  50%      { opacity: .4;   box-shadow: 0 0 6px #4fff8f88; }
+  0%, 100% { opacity: 1;    box-shadow: 0 0 0   #30d15800; }
+  50%      { opacity: .4;   box-shadow: 0 0 6px #30d15888; }
 }
 .h3d-empty { font-size: 10.5px; color: #6f6f6f; padding: 4px 0; }
 
@@ -1237,6 +1313,7 @@ const CSS = `
  *   左栏 textarea / 右栏 video 的交互区一律不吃 pointer-events。 */
 .h3d-plan-inline { margin-top: 9px; padding-top: 8px;
                    border-top: 1px dashed #2e2e2e; min-width: 0; }
+.h3d-plan-inline.is-standalone { margin-top: 0; padding-top: 0; border-top: 0; }
 /* ★ 2026-09-19：标题、语言/写回工具栏、重选（或 parser 段按钮）**同处一行**。
    此前工具栏（.h3d-plan-tools）自己占第二行，导致「重选」孤挂在标题行右端、
    与下方 4 个胶囊错开一行，视觉上不成组（用户截图反馈「按钮没水平对齐」）。
@@ -1247,6 +1324,9 @@ const CSS = `
 .h3d-plan-bar-lb { font-size: 10px; color: #7d7d7d; letter-spacing: .02em;
                    margin-right: 2px; }
 .h3d-plan-bar .h3d-btn { margin-left: auto; }
+.h3d-seg-btns { max-width: 100%; max-height: 76px; overflow-y: auto;
+                padding: 2px; scrollbar-width: thin;
+                scrollbar-color: #343434 transparent; }
 .h3d-plan-grid { display: flex; gap: 9px; min-width: 0; }
 .h3d-plan-card { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column;
                  border: 1px solid rgba(255,255,255,.10);
@@ -1257,10 +1337,10 @@ const CSS = `
                              box-shadow var(--h3d-dur); }
 /* 选中态：accent 绿描边 + 外发光。第 18 轮从 4px 圆角升到 12px，
  * 圆角变大后描边也要跟着柔化，硬描边在大圆角上会显脏。 */
-.h3d-plan-card.is-selected { border-color: rgba(79,255,143,.45);
+.h3d-plan-card.is-selected { border-color: rgba(48,209,88,.45);
                              box-shadow: var(--h3d-rim),
-                                         0 0 0 1px rgba(79,255,143,.22) inset,
-                                         0 0 10px rgba(79,255,143,.12); }
+                                         0 0 0 1px rgba(48,209,88,.22) inset,
+                                         0 0 10px rgba(48,209,88,.12); }
 .h3d-plan-card .h3d-plan-hd { display: flex; align-items: center; gap: 7px;
                               padding: 5px 9px;
                               background: rgba(255,255,255,.03);
@@ -1283,7 +1363,7 @@ const CSS = `
                                              font-variant-numeric: tabular-nums; }
 .h3d-plan-card .h3d-plan-hd .stat { margin-left: auto; font-size: 9.5px;
                                      color: #6f6f6f; letter-spacing: .02em; }
-.h3d-plan-card .h3d-plan-hd .stat.is-ok  { color: #4fff8f; }
+.h3d-plan-card .h3d-plan-hd .stat.is-ok  { color: #30d158; }
 .h3d-plan-card .h3d-plan-hd .stat.is-bad { color: #ff8080; }
 .h3d-plan-card .h3d-plan-bd { padding: 8px 10px 9px; flex: 1 1 auto;
                               min-height: 0; min-width: 0; }
@@ -1436,7 +1516,7 @@ const CSS = `
 .h3d-lang-tab:active { transform: translateY(0) scale(.95); }
 .h3d-lang-tab.is-active { color: #dfffee; background: rgba(47,158,68,.42);
   border-color: rgba(106,255,160,.62);
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.28), 0 0 10px rgba(79,255,143,.22); }
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.28), 0 0 10px rgba(48,209,88,.22); }
 /* 左栏内容区 padding 归零：textarea 铺满内容区，边界与右栏视频一致（齐平）。
    textarea 自己的 padding 7px 9px 保证文字不贴边，视觉上不受影响。
    ★ flex column + textarea flex:1 —— 让 textarea **填满**整个内容区：
@@ -1469,9 +1549,9 @@ const CSS = `
 
 /* 分镜时间线缩略图被选中态：边框 + 内阴影 + 微小放大 */
 .h3d-seg.is-plan-selected {
-  outline: 1px solid #4fff8f;
+  outline: 1px solid #30d158;
   outline-offset: -1px;
-  box-shadow: 0 0 0 1px #2c4a3888 inset, 0 0 8px #4fff8f33;
+  box-shadow: 0 0 0 1px #2c4a3888 inset, 0 0 8px #30d15833;
 }
 
 /* ========= 版块头：序号徽标 + 标题（顺序即操作顺序）=========
@@ -1498,6 +1578,11 @@ const CSS = `
              flex-wrap: wrap; }
 .h3d-field > .lb { flex: none; width: 52px; font-size: 10px; color: #7d7d7d; }
 .h3d-field .unit { font-size: 10px; color: #6f6f6f; white-space: nowrap; }
+/* v19：网格吸附提示（→ N 帧）。footnote 级、弱化，hover 有 title 全文 ——
+   它是"数据的注释"不是控件，绝不能抢输入框的注意力。 */
+.h3d-gridhint { font-size: var(--h3d-fs-foot); color: #6f6f6f;
+               white-space: nowrap; font-variant-numeric: tabular-nums;
+               cursor: help; }
 .h3d-field .arrow { font-size: 11px; color: #4a4a4a; padding: 0 1px; }
 /* 多行字段：标签在上、控件占满整行（textarea 塞进 52px 标签右边太窄） */
 .h3d-field.is-block { flex-direction: column; align-items: stretch; gap: 3px; }
@@ -1517,9 +1602,9 @@ const CSS = `
                       background var(--h3d-dur-fast); }
 .h3d-in:hover { border-color: rgba(255,255,255,.20); }
 .h3d-in:focus { background: rgba(0,0,0,.46);
-                border-color: rgba(106,255,160,.66);
+                border-color: rgba(48,209,88,.66);
                 box-shadow: inset 0 1px 2px rgba(0,0,0,.42),
-                            0 0 0 2px rgba(79,255,143,.16); }
+                            0 0 0 2px rgba(48,209,88,.16); }
 .h3d-in:disabled { opacity: .4; cursor: default; }
 .h3d-in.is-num { width: 60px; text-align: right; }
 select.h3d-in.is-sel { width: 150px; cursor: pointer; }
@@ -1532,7 +1617,7 @@ textarea.h3d-in { height: auto; min-height: 42px; padding: 4px 7px;
 .h3d-chk input { width: 13px; height: 13px; margin: 0; cursor: pointer;
                  accent-color: #2f9e44; }
 .h3d-chk:hover { color: #eee; }
-.h3d-out { font-size: 11.5px; font-weight: 600; color: #4fff8f;
+.h3d-out { font-size: 11.5px; font-weight: 600; color: #30d158;
            font-variant-numeric: tabular-nums; letter-spacing: .01em; }
 .h3d-out.is-mute { color: #5f5f5f; font-weight: 400; }
 .h3d-note { font-size: 9.5px; color: #666; line-height: 1.5;
@@ -1546,7 +1631,193 @@ textarea.h3d-in { height: auto; min-height: 42px; padding: 4px 7px;
    用户误以为满屏都是问题（以前混在 issues 里打成「注意：…已自动补…台词行
    缺少 (Sx)…」一长串，根本分不清哪条是 bug 哪条是节点代改好的）。 */
 .h3d-note.is-fix { color: #4f9d6a; }
-.h3d-note.is-link:hover { color: #4fff8f; }
+.h3d-note.is-link:hover { color: #30d158; }
+
+/* ============================================================
+ * v20 · Apple HIG 导航壳
+ * ------------------------------------------------------------
+ * 19 轮已经把「材质 / 语义色 / 字阶 / 圆角 / 焦点环」对齐到 Apple 系统值；
+ * v20 补的是**信息架构**：长节点按任务切成「总览 / 准备 / 剧本 / 渲染 /
+ * 诊断」五个视图，用 segmented control 切换（iOS/macOS 的标准导航控件），
+ * 默认「总览」保持旧版一屏全展开的行为，既有用户不受影响。
+ * 规则：同一时间只有一个真相源；切视图只改 hidden，不销毁 DOM，
+ *       所以 PACK 解析、进度事件、参考图监听全部照常工作。
+ * ============================================================ */
+.h3d-appbar { display: flex; align-items: center; justify-content: space-between;
+              gap: 8px; margin: 0 0 8px; padding: 0 2px; }
+.h3d-appbar-titles { min-width: 0; line-height: 1.25; }
+.h3d-appbar-title { font-size: var(--h3d-fs-subhead, 12px); font-weight: 600;
+                    color: #f5f5f7; letter-spacing: .01em; }
+.h3d-appbar-sub { font-size: var(--h3d-fs-foot, 10px); color: #8e8e93;
+                  margin-top: 2px; }
+.h3d-pill { display: inline-flex; align-items: center; gap: 5px;
+            padding: 3px 8px; border-radius: var(--h3d-r-pill, 999px);
+            font-size: var(--h3d-fs-foot, 10px); white-space: nowrap;
+            border: 1px solid rgba(255,255,255,.14);
+            background: rgba(255,255,255,.08); color: #d1d1d6;
+            cursor: pointer; font-variant-numeric: tabular-nums; }
+.h3d-pill:hover { background: rgba(255,255,255,.14); }
+.h3d-pill:focus-visible { outline: var(--h3d-focus-ring, 2px solid #30d158);
+                          outline-offset: 2px; }
+.h3d-pill .dot { width: 6px; height: 6px; border-radius: 50%;
+                 background: #98989d; flex: none; }
+.h3d-pill.is-ok .dot { background: #30d158; }
+.h3d-pill.is-warn .dot { background: #ff9f0a; }
+.h3d-pill.is-error .dot { background: #ff453a; }
+.h3d-pill.is-unknown .dot { background: #98989d; }
+
+.h3d-seg { display: flex; gap: 2px; padding: 2px; margin: 0 0 8px;
+           border-radius: 9px; background: rgba(0,0,0,.28);
+           border: 1px solid rgba(255,255,255,.08);
+           overflow-x: auto; scrollbar-width: none; }
+.h3d-seg::-webkit-scrollbar { display: none; }
+.h3d-seg button { flex: 1 0 auto; min-width: 52px; padding: 5px 7px;
+                  border: 0; border-radius: 7px; background: transparent;
+                  color: #98989d; font: inherit;
+                  font-size: var(--h3d-fs-cap, 10.5px); font-weight: 500;
+                  cursor: pointer; transition: background var(--h3d-dur, .18s)
+                  var(--h3d-ease, ease), color var(--h3d-dur, .18s); }
+.h3d-seg button:hover { color: #e5e5ea; background: rgba(255,255,255,.07); }
+.h3d-seg button[aria-selected="true"] { color: #fff; background: rgba(255,255,255,.15);
+                  box-shadow: inset 0 1px 0 rgba(255,255,255,.16),
+                              0 1px 3px rgba(0,0,0,.28); }
+.h3d-seg button:focus-visible { outline: var(--h3d-focus-ring, 2px solid #30d158);
+                                outline-offset: -2px; }
+.h3d-view[hidden], .h3d-sec[hidden] { display: none !important; }
+.h3d-view { display: flex; flex-direction: column; }
+
+.h3d-pf { display: flex; flex-direction: column; gap: 5px; }
+.h3d-pf-row { display: grid; grid-template-columns: 14px 1fr auto; gap: 7px;
+              align-items: start; padding: 7px 9px; border-radius: 10px;
+              background: rgba(255,255,255,.045);
+              border: 1px solid rgba(255,255,255,.07); }
+.h3d-pf-row.is-error { border-color: rgba(255,69,58,.38);
+                       background: rgba(255,69,58,.07); }
+.h3d-pf-row.is-warn { border-color: rgba(255,159,10,.32);
+                      background: rgba(255,159,10,.06); }
+.h3d-pf-dot { width: 7px; height: 7px; border-radius: 50%; margin-top: 3px;
+              background: #98989d; }
+.h3d-pf-row.is-ok .h3d-pf-dot { background: #30d158; }
+.h3d-pf-row.is-warn .h3d-pf-dot { background: #ff9f0a; }
+.h3d-pf-row.is-error .h3d-pf-dot { background: #ff453a; }
+.h3d-pf-name { font-size: var(--h3d-fs-body, 11px); color: #f2f2f7;
+               font-weight: 500; }
+.h3d-pf-detail { font-size: var(--h3d-fs-foot, 10px); color: #a1a1a6;
+                 line-height: 1.5; margin-top: 2px; word-break: break-word; }
+.h3d-pf-fix { font-size: var(--h3d-fs-foot, 10px); color: #64d2ff;
+              line-height: 1.5; margin-top: 3px; }
+.h3d-pf-count { font-size: var(--h3d-fs-foot, 10px); color: #8e8e93;
+                font-variant-numeric: tabular-nums; white-space: nowrap; }
+.h3d-pf-actions { display: flex; gap: 6px; margin: 0 0 7px; }
+.h3d-pf-btn { border: 1px solid rgba(255,255,255,.22); border-radius: 8px;
+              background: rgba(255,255,255,.12); color: #f5f5f7;
+              padding: 5px 10px; font: inherit; font-size: 10.5px;
+              cursor: pointer; transition: background var(--h3d-dur-fast, .12s); }
+.h3d-pf-btn:hover { background: rgba(255,255,255,.2); }
+.h3d-pf-btn:active { transform: scale(.97); }
+.h3d-pf-btn:focus-visible { outline: var(--h3d-focus-ring, 2px solid #30d158);
+                            outline-offset: 2px; }
+.h3d-pf-btn:disabled { opacity: .45; cursor: default; }
+
+/* ============================================================
+ * v21 · Apple 风格项目总览与可访问性校准
+ * ============================================================ */
+.h3d {
+  --h3d-fs-foot: 11px;
+  --h3d-fs-cap: 12px;
+  --h3d-fs-body: 12px;
+  --h3d-fs-subhead: 13px;
+  --h3d-blue: #0a84ff;
+  --h3d-blue-a: rgba(10,132,255,.20);
+  --h3d-card-bg: rgba(28,28,30,.72);
+  --h3d-card-bd: rgba(255,255,255,.10);
+}
+.h3d-overview { gap: 12px; }
+.h3d-hero {
+  position: relative; overflow: hidden; padding: 16px;
+  border-radius: 18px; border: 1px solid rgba(255,255,255,.12);
+  background:
+    radial-gradient(120% 140% at 100% 0%, rgba(10,132,255,.22), transparent 55%),
+    linear-gradient(145deg, rgba(255,255,255,.10), rgba(255,255,255,.03));
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.18), 0 8px 24px rgba(0,0,0,.22);
+}
+.h3d-eyebrow { color: #64d2ff; font-size: 10px; font-weight: 700;
+               letter-spacing: .14em; margin-bottom: 6px; }
+.h3d-hero-title { color: #f5f5f7; font-size: 19px; line-height: 1.25;
+                 font-weight: 650; letter-spacing: -.02em; overflow-wrap: anywhere; }
+.h3d-hero-sub { color: #a1a1a6; font-size: 12px; line-height: 1.5; margin-top: 6px; }
+.h3d-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.h3d-badge { display: inline-flex; align-items: center; min-height: 22px;
+             padding: 2px 8px; border-radius: 999px; border: 1px solid rgba(255,255,255,.12);
+             background: rgba(255,255,255,.08); color: #d1d1d6;
+             font-size: 10.5px; font-weight: 550; white-space: nowrap; }
+.h3d-badge.is-blue { color: #bfe1ff; border-color: rgba(100,210,255,.34);
+                     background: rgba(10,132,255,.16); }
+.h3d-badge.is-ok { color: #c8f7d2; border-color: rgba(48,209,88,.32);
+                   background: rgba(48,209,88,.13); }
+.h3d-badge.is-error { color: #ffd1ce; border-color: rgba(255,69,58,.36);
+                      background: rgba(255,69,58,.14); }
+.h3d-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.h3d-metric { min-width: 0; padding: 11px 12px; border-radius: 14px;
+              border: 1px solid var(--h3d-card-bd); background: var(--h3d-card-bg);
+              box-shadow: inset 0 1px 0 rgba(255,255,255,.07); }
+.h3d-metric-k { color: #8e8e93; font-size: 10.5px; margin-bottom: 5px; }
+.h3d-metric-v { color: #f5f5f7; font-size: 15px; line-height: 1.2;
+                font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.h3d-metric-sub { color: #77777c; font-size: 9.5px; margin-top: 4px; }
+.h3d-card { padding: 14px; border-radius: 16px; border: 1px solid var(--h3d-card-bd);
+            background: var(--h3d-card-bg); box-shadow: inset 0 1px 0 rgba(255,255,255,.07); }
+.h3d-card-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.h3d-card-title { color: #f2f2f7; font-size: 12px; font-weight: 650; margin-bottom: 9px; }
+.h3d-card-hd .h3d-card-title { margin-bottom: 0; }
+.h3d-run-text { color: #c7c7cc; font-size: 12px; line-height: 1.5; margin: 4px 0 10px;
+                overflow-wrap: anywhere; }
+.h3d-progress { height: 6px; border-radius: 999px; overflow: hidden;
+                background: rgba(255,255,255,.10); box-shadow: inset 0 1px 2px rgba(0,0,0,.35); }
+.h3d-progress-fill { height: 100%; width: 0; border-radius: inherit;
+                     background: linear-gradient(90deg, #30d158, #64d2ff);
+                     transition: width .25s var(--h3d-ease, ease); }
+.h3d-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.h3d-actions.is-compact { margin-top: 10px; }
+.h3d-btn-hero { min-height: 38px; padding: 0 14px; font-size: 12px; border-radius: 11px; }
+.h3d-btn-hero.is-primary { background: rgba(10,132,255,.88); border-color: rgba(100,210,255,.55); }
+.h3d-btn-hero.is-primary:hover { background: rgba(10,132,255,.96); }
+.h3d-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.h3d-next { display: flex; flex-direction: column; gap: 4px; }
+.h3d-next-row { display: grid; grid-template-columns: 7px 1fr auto; align-items: center; gap: 9px;
+                width: 100%; min-height: 42px; padding: 7px 4px; text-align: left;
+                border: 0; border-radius: 10px; background: transparent; color: inherit;
+                cursor: pointer; font: inherit; }
+.h3d-next-row:hover { background: rgba(255,255,255,.06); }
+.h3d-next-row:focus-visible { outline: var(--h3d-focus-ring); outline-offset: -2px; }
+.h3d-next-dot { width: 7px; height: 7px; border-radius: 50%; background: #64d2ff; }
+.h3d-next-copy { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.h3d-next-label { color: #e5e5ea; font-size: 11.5px; font-weight: 550; }
+.h3d-next-detail { color: #8e8e93; font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
+.h3d-next-arrow { color: #636366; font-size: 18px; }
+.h3d-output-list { display: flex; flex-direction: column; gap: 7px; }
+.h3d-output-row { display: flex; align-items: flex-start; justify-content: space-between;
+                  gap: 10px; font-size: 10.5px; line-height: 1.4; }
+.h3d-output-k { color: #8e8e93; flex: none; }
+.h3d-output-v { color: #d1d1d6; text-align: right; overflow-wrap: anywhere; }
+.h3d-lang-tab:hover, .h3d-hd .h3d-ix:hover { transform: none; }
+.h3d-lang-tab, .h3d-hd .h3d-ix { min-width: 28px; min-height: 28px; }
+.h3d-btn, .h3d-pf-btn { min-height: 30px; }
+.h3d-seg button { min-height: 32px; }
+.h3d-pill { min-height: 30px; }
+.h3d-in { min-height: 28px; }
+button.vact { font: inherit; }
+.h3d-title:focus-visible, .h3d-ix:focus-visible { outline: var(--h3d-focus-ring); outline-offset: 2px; }
+@media (max-width: 720px) {
+  .h3d-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .h3d-detail-grid { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .h3d *, .h3d *::before, .h3d *::after {
+    animation-duration: .001ms !important; animation-iteration-count: 1 !important;
+    transition-duration: .001ms !important; scroll-behavior: auto !important;
+  }
+}
 `;
 
 function injectCss() {
@@ -1682,18 +1953,25 @@ function graphNodes() {
   return (g && (g._nodes || g.nodes)) || [];
 }
 
-function upstream(node, inputName) {
-  const input = (node.inputs || []).find((i) => i.name === inputName);
-  if (!input || input.link == null) return null;
-  const g = app.graph;
-  let link = null;
-  try {
-    if (g.links && typeof g.links.get === "function") link = g.links.get(input.link);
-    else if (g.links) link = g.links[input.link];
-  } catch (e) {
-    link = null;
+function inputLink(node, inputName) {
+  const inputs = (node && node.inputs) || [];
+  const index = inputs.findIndex((input) => input && input.name === inputName);
+  if (index < 0) return null;
+  if (typeof node.getInputLink === "function") {
+    try { return node.getInputLink(index); } catch (e) { return null; }
   }
+  const input = inputs[index];
+  const id = input && input.link;
+  if (id == null) return null;
+  const links = app.graph && app.graph.links;
+  if (links && typeof links.get === "function") return links.get(id) || null;
+  return links && links[id] || null;
+}
+
+function upstream(node, inputName) {
+  const link = inputLink(node, inputName);
   if (!link) return null;
+  const g = app.graph;
   const originId = link.origin_id != null ? link.origin_id
     : (link.originId != null ? link.originId : link[1]);
   try {
@@ -1735,10 +2013,13 @@ function refSlotImages(node) {
     const src = upstream(node, input.name);
     let file = "";
     if (src) {
-      const w = src.widgets && src.widgets[0];
+      // 同一个解析器，读写口径必须一致。以前这里是 src.widgets[0]：上游换成
+      // 别的类时把 frame_rate / prompt 当成"文件名"显示，面板于是报"这一槽
+      // 已有图"，而那个值根本不是图片路径（点了预览打不开）。
+      const w = h3LoadImageWidget(src);
       if (w && typeof w.value === "string") file = w.value;
     }
-    out.push({ slot: i + 1, file, linked: !!input.link, node: src });
+    out.push({ slot: i + 1, file, linked: !!inputLink(node, input.name), node: src });
   }
   try { _refSlotsMemo.set(node, { stamp: now, slots: out }); }
   catch (e) { /* WeakMap 不可用就退化成每次都算 */ }
@@ -1757,15 +2038,14 @@ function refSlotImages(node) {
  *    永远 undefined → 时间线上"分镜提示词"整排不渲染（用户报的「不见了」）。
  *    这里按「full_fields 的具体字段 → prompt 正文 → 空」逐级回落，两种形态
  *    （六字段 PACK / [Shot N] 脚本 PACK）都能出摘要。
- *    仍然保留对老 ``fields`` 的兼容：万一有别的调用方传进来，不至于静默失效。
+ *    ★ 不要再"顺手兼容 seg.fields"（2026-12-04 清）：那个键任何后端路径都不
+ *      会产生，留着只会让下一个读代码的人以为存在两种字段形态，然后把回落
+ *      顺序改错。契约由 tests/test_frontend_contract.py 钉住。
  */
 function segBrief(seg) {
   if (!seg) return "";
   const norm = (s) => String(s || "").replace(/\s+/g, " ").trim();
-  const f = seg.fields || {};
   const ff = seg.full_fields || {};
-  const direct = norm(f.scene || f.action || f.subject_definitions);
-  if (direct) return stripTaskPrefix(direct);
   // 六字段形态：summary 最像"这一段讲什么"，其次 detailed_description
   // ★ summary 规范要求以 [reference generation] 之类开头（后端校验会查），
   //   但时间线那一行容不下这个前缀 —— 展示层剥掉，数据层不动。
@@ -1826,7 +2106,6 @@ function segAllText(seg) {
   };
   push(seg.full_fields);
   push(seg.full_fields_zh);
-  push(seg.fields);
   if (typeof seg.prompt === "string" && seg.prompt) parts.push(seg.prompt);
   return parts.join("\n");
 }
@@ -1859,7 +2138,6 @@ function segPerShotText(seg) {
     };
     put(seg.full_fields);
     put(seg.full_fields_zh);
-    put(seg.fields);
   } catch (e) { /* 取不到就当空 */ }
   // prompt = detailed_description 正文（本身就是逐段字段），也纳入
   if (typeof seg.prompt === "string" && seg.prompt) parts.push(seg.prompt);
@@ -1940,10 +2218,8 @@ function segPlotPicScores(seg) {
   try {
     const ff = seg.full_fields || {};
     const fz = seg.full_fields_zh || {};
-    const f = seg.fields || {};
     const text = [ff.summary, ff.detailed_description,
-                  fz.summary, fz.detailed_description,
-                  f.summary, f.detailed_description]
+                  fz.summary, fz.detailed_description]
       .filter((v) => typeof v === "string" && v).join("\n");
     if (!text) return scores;
     const subjToPic = subjectPicMap(seg);
@@ -2459,13 +2735,34 @@ function sectionHead(ix, titleText) {
   return { hd, badge, title, tag };
 }
 
+let _h3dBodySeq = 0;
+
 /** 点标题（或序号徽标）折叠这个版块。折叠后节点高度要跟着缩，所以走 refit。 */
 function collapsible(node, bd, ...clickables) {
+  const bodyId = "h3d-body-" + (++_h3dBodySeq);
+  bd.id = bodyId;
   const fn = () => {
-    bd.classList.toggle("collapsed");
+    const collapsed = bd.classList.toggle("collapsed");
+    clickables.forEach((el) => {
+      if (el) el.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    });
     refit(node);
   };
-  clickables.forEach((el) => { if (el) el.onclick = fn; });
+  const key = (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      fn();
+    }
+  };
+  clickables.forEach((el) => {
+    if (!el) return;
+    el.setAttribute("role", "button");
+    el.setAttribute("tabindex", "0");
+    el.setAttribute("aria-controls", bodyId);
+    el.setAttribute("aria-expanded", "true");
+    el.onclick = fn;
+    el.addEventListener("keydown", key);
+  });
 }
 
 /* ---- 在整张画布上按节点类型找节点 ---- */
@@ -2500,8 +2797,7 @@ function setWidget(node, name, value) {
   const prev = w.value;
   w.value = value;
   try {
-    if (w.inputEl && w.inputEl.value !== undefined) w.inputEl.value = String(value);
-    else if (w.element && w.element.value !== undefined) w.element.value = String(value);
+    if (w.element && w.element.value !== undefined) w.element.value = String(value);
   } catch (e) { /* 没有 DOM 元素就算了 */ }
   if (String(prev) !== String(value) && typeof w.callback === "function") {
     try { w.callback(value, app && app.canvas, node, [0, 0], null); } catch (e) { /* 回调可选 */ }
@@ -2578,7 +2874,6 @@ function hideWidget(node, name) {
   //    累加一个负值，refit 据此把 node.size[1] 算得比面板 DOM 元素（hhReport）
   //    矮，导致节点紫色背景盖不到底部（时间线/功能规划掉到画布深色上）。
   try { w.computeSize = () => [0, 0]; } catch (e) { /* 只读就算了 */ }
-  try { if (w.inputEl) w.inputEl.style.display = "none"; } catch (e) { /* 没有 DOM */ }
   try { if (w.element) w.element.style.display = "none"; } catch (e) { /* 没有 DOM */ }
   // ① .5 新版 litegraph 的布局判断只看这个标志，不看 computeSize；老版本
   //    没这个属性，多写一个也无害（不会被任何地方读到）。
@@ -2994,20 +3289,20 @@ const PARAM_SECTIONS = [
       { name: "source", label: "剧本来源", kind: "sel" },
       { name: "sensitivity", label: "切点灵敏度", kind: "sel" },
       { name: "min_shot_seconds", label: "最短镜头", kind: "num",
-        unit: "秒", min: 0.1, step: 0.1 },
+        unit: "秒", min: 0.1, step: 0.1, grid: "chain" },
       { name: "max_shot_seconds", label: "最长镜头", kind: "num",
-        unit: "秒", min: 0.1, step: 0.1 },
+        unit: "秒", min: 0.1, step: 0.1, grid: "chain" },
       { name: "max_shots", label: "最多分镜", kind: "num",
         unit: "段", min: 0, step: 1, int: true, ph: "0 = 全部" },
       { name: "handoff_seconds", label: "回放衔接", kind: "num",
-        unit: "秒", min: 0, step: 0.05 },
+        unit: "秒", min: 0, step: 0.05, grid: "handoff" },
       { name: "fallback_prompt", label: "缺省提示词", kind: "area" },
     ],
   },
   {
     title: "渲染设置",
     fold: true,
-    note: "画质与显存。步数 / 调度器 / 闪电渲染已收起，默认跟随上游采样器。",
+    note: "画质与显存。步数 / 调度器 / 闪电渲染已收起，默认跟随上游采样器；选段与断点续接统一在「渲染」页的时间线操作。",
     fields: [
       { name: "crf", label: "成片质量", kind: "num",
         min: 0, max: 51, step: 1, ph: "越小越清晰" },
@@ -3015,11 +3310,6 @@ const PARAM_SECTIONS = [
         min: 0, max: 1, step: 0.05 },
       { name: "unload_every", label: "每 N 段卸载模型", kind: "num",
         unit: "段", min: 0, max: 99, step: 1, int: true, ph: "0 = 从不" },
-      // 「选择渲染段」2026-09-19 起是真的只渲选中段（逐段双端锚定），
-      // 以前只在节点的高级输入里，没人找得到 —— 提到面板里并给出格式示例。
-      { name: "run_segments", label: "选择渲染段（只渲这些段）", kind: "str",
-        ph: "空=全部；如 1,3,5-7" },
-      { name: "resume", label: "断点续接", kind: "chk" },
       { name: "duration_is_new_content", label: "duration = 新增时长", kind: "chk" },
     ],
   },
@@ -3043,6 +3333,8 @@ const PARAM_SECTIONS = [
 const SILENT_WIDGETS = [
   // 纯数据：由连线 / 面板自己写入，不需要人改
   "shots_json", "pack_info", "ref_classify",
+  // 渲染执行状态：只由时间线命令写回，准备页不再重复代理
+  "run_segments", "resume",
   // 纯内部驱动：只被 repairSegment() 用 setWidget() 直接改值，面板里没有
   // 对应的代理控件，用户也不该手填——之前漏掉了，非 Nodes 2.0 下就是「单段
   // 修复 (0=关闭)」这个原生控件裸露在节点上的来源。
@@ -3055,6 +3347,34 @@ const SILENT_WIDGETS = [
 const ALL_HIDDEN_WIDGET_NAMES = PARAM_SECTIONS
   .flatMap((spec) => spec.fields.map((f) => f.name))
   .concat(SILENT_WIDGETS);
+
+/* ------------------------------------------------------------------ */
+/* 双时钟网格的吸附预览（v19，2026-11-28）                              */
+/* ------------------------------------------------------------------ */
+/* 后端把段长**向上**吸附到 39+51n 帧（17k+5 视频网格 ∩ 音频 40Hz 网格，
+ * 两张钟只在 39+51n 上重合），回放衔接**向上**吸附到 17k+5（5/22/39/56…）。
+ * 用户填 5.0s 实际渲 5.875s（141 帧），填 1.6s 实际锚 39 帧 —— 以前这
+ * 只在渲完后的时间线/报告里才可见，输入的那一刻面板一声不吭。
+ *
+ * ★ 权威永远在后端（prompt_pack._build_segment / common.chain_length，
+ *   两处有 16000 采样点的同源测试钉死），这里只是**只读镜像**，用于显示。
+ *   前后端一旦漂移：显示会与时间线对不上，而渲染行为不受任何影响 ——
+ *   这条注释和后端 common.py 的网格表就是两处必须一起改的地方。
+ */
+const H3_FPS = 24;
+function snapUpTo(frames, base, step) {          // base + step*n，向上吸附
+  frames = Math.round(frames);
+  if (frames <= base) return base;
+  return base + Math.ceil((frames - base) / step) * step;
+}
+/** 回放衔接：17k+5（guide_length_up） */
+function gridHandoffFrames(seconds) {
+  return snapUpTo(Math.max(1, seconds * H3_FPS), 5, 17);
+}
+/** 段长：39+51n（chain_length，双时钟网格） */
+function gridChainFrames(seconds) {
+  return snapUpTo(Math.max(39 / H3_FPS, seconds) * H3_FPS, 39, 51);
+}
 
 function buildWidgetSection(node, spec) {
   const sec = h("div", "h3d-sec"
@@ -3074,7 +3394,25 @@ function buildWidgetSection(node, spec) {
 
   spec.fields.forEach((f) => {
     const w = findWidget(node, f.name);
-    if (!w) return;                                  // 这版没有该参数就跳过
+    if (!w) {
+      // ★ v19（2026-11-28 selfcheck P2）：以前是静默 return —— 后端 schema 改名 /
+      //   删字段后，面板上这一行直接消失，无任何提示，「面板代理清单与节点
+      //   schema 漂移」这个问题（SILENT_WIDGETS 注释里自己承认漏过
+      //   repair_segment 一次）就永远埋在不可见处。现在大声报：
+      //   console 留痕 + diag 面板计数。
+      //   ★ 只对 H3Director 报：本面板同时挂到 H3PromptPackParser 上
+      //   （isDirector 两个都认），而 PARAM_SECTIONS 的字段清单是按
+      //   H3Director 的 schema 写的 —— PACK 节点上少字段是设计，不是漂移。
+      const ownSchema = String(node.comfyClass || node.type || "") === "H3Director";
+      const wired = (node.inputs || []).some((i) => i && i.name === f.name);
+      if (ownSchema && !wired) {
+        const msg = "面板代理字段在节点上找不到: " + f.name;
+        if (typeof console !== "undefined" && console.warn) console.warn("[h3d] " + msg);
+        diag.drift = (diag.drift || 0) + 1;
+        diag.lastErr = msg;
+      }
+      return;
+    }
     const row = h("div", "h3d-field");
 
     if (f.kind === "chk") {
@@ -3161,6 +3499,26 @@ function buildWidgetSection(node, spec) {
       if (el.__h3TokView) row.appendChild(el.__h3TokView);
     }
 
+    // v19：网格吸附提示。f.grid ∈ {"handoff" | "chain"}，见上方镜像函数
+    // 注释。只挂提示，不改值 —— 吸附发生在后端，这里让它"可见"。
+    if (f.kind === "num" && f.grid) {
+      const hint = h("span", "h3d-gridhint");
+      const upd = () => {
+        const v = parseFloat(el.value);
+        if (!isFinite(v) || v <= 0) { hint.textContent = ""; hint.title = ""; return; }
+        const fr = f.grid === "handoff" ? gridHandoffFrames(v) : gridChainFrames(v);
+        hint.textContent = "→ " + fr + " 帧";
+        hint.title = "吸附到双时钟网格 " + (f.grid === "handoff" ? "17k+5" : "39+51n")
+          + "：实际渲 " + fr + " 帧 ≈ " + (fr / H3_FPS).toFixed(2) + "s";
+      };
+      el.addEventListener("input", upd);
+      el.addEventListener("change", upd);
+      // write() 路径（外部改值/载入 PACK）不派发事件，挂到元素上让它捎带刷新
+      el.__h3GridUpd = upd;
+      upd();
+      row.appendChild(hint);
+    }
+
     ctrls.push({
       w,
       write: () => {
@@ -3171,6 +3529,8 @@ function buildWidgetSection(node, spec) {
           // 值被外部改写（载入 PACK / 切换会话）不会触发 input 事件，得手动重画胶囊
           if (el.__h3TokView) refreshTokenViews();
         }
+        // v19：网格吸附提示同步刷新（write 路径不派发事件）
+        if (el.__h3GridUpd) el.__h3GridUpd();
       },
     });
     box.appendChild(row);
@@ -3244,9 +3604,12 @@ function buildPackPanel(node, state) {
 
   collapsible(node, bd, head.title, head.badge);
 
+  let parseRequest = 0;
   async function parse() {
+    const req = ++parseRequest;
     const text = state.packText();
     if (!text || !text.trim()) {
+      if (req !== parseRequest) return;
       // 「读不到 PACK 文本」兜底：徽标 + console.error，不写 issueBox
       // （issueBox 已被用户要求删除）。
       tag.textContent = "无 PACK";
@@ -3272,7 +3635,9 @@ function buildPackPanel(node, state) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(Object.assign({ text: text }, pkArgs)),
       });
+      if (!res || !res.ok) throw new Error("HTTP " + (res ? res.status : "网络错误"));
       const data = await res.json();
+      if (req !== parseRequest) return;
       if (!data.ok) throw new Error(data.error || "解析失败");
       const head = data.header || {};
 
@@ -3314,10 +3679,9 @@ function buildPackPanel(node, state) {
 
       // ★ 用户定版（2026-09-24 18:33）：面板只显示框中 6 项头部，
       //   issues / fixes **不在面板渲染**（要看去 ①-C 报告）。
-      //   这里只保留致命判定（整段正文为空）的徽标变红提示，避免用户
-      //   误以为「解析成功」其实首段是空的。
-      const issues = Array.isArray(data.issues) ? data.issues : [];
-      const fatal = issues.filter((s) => H3_FATAL_ISSUE_RE.test(String(s)));
+      //   这里只保留致命判定的徽标变红提示，避免用户误以为「解析成功」其实首段
+      //   是空的。判据 = 后端下发的 ``fatal``（见 h3IssueList）。
+      const fatal = h3IssueList(data.issues).filter((it) => it.fatal);
 
       // ★ 0 段必须按失败处理（2026-09-25）：后端 ok=true 却一段都没有时，
       //   徽标若还是绿的「0 段」，用户看到的就是「剧本 PACK / 参考图 /
@@ -3345,6 +3709,7 @@ function buildPackPanel(node, state) {
       state.hasZh = !!data.has_zh;
       state.onPack(data);
     } catch (err) {
+      if (req !== parseRequest) return;
       const msg = (err && err.message) || String(err);
       tag.textContent = "解析失败";
       tag.className = "h3d-tag is-bad";
@@ -3352,6 +3717,7 @@ function buildPackPanel(node, state) {
       console.error("[H3 Director] PACK 解析失败：", err,
         "—— 面板上的段数 / 参考图引用是上一次成功解析的结果。");
       state.onPackFail("PACK 解析失败：" + msg);
+      h3PackToast("error", "PACK 解析失败", msg + "；已保留上一次成功结果。");
     }
     refit(node);   // PACK 解析完，项目信息那行会变宽，节点要跟着贴合
   }
@@ -3537,7 +3903,7 @@ function buildFaceQcPanel(node, state) {
     report.className = "h3d-fqc-report" + (ok === false ? " is-bad" : " is-ok");
   }
 
-  return { sec, bd, render, setReport, node: faceNode };
+  return { sec, bd, badge: head.badge, render, setReport, node: faceNode };
 }
 
 function buildOutputPanel(node, state) {
@@ -3943,6 +4309,7 @@ function buildOutputPanel(node, state) {
       noteDur.textContent = "PACK 段标题写明了时长的（如 10s+1.6=11.6）以 PACK 为准；没写才用「缺省段长」。";
     }
     noteDur.className = "h3d-note";
+    state.outputInfo = { label: (outRes && outRes.textContent) || tag.textContent || "" };
 
     refit(node);   // 分辨率/时长行数会随模式变，节点高度跟着贴合
   }
@@ -4261,7 +4628,11 @@ function buildRefPanel(node, state) {
         assign(free, name);
       }
     } catch (err) {
+      const msg = (err && err.message) || String(err);
+      _refErr = "上传失败：" + msg;
       console.error("[H3 Director] 参考图上传失败：", err);
+      h3PackToast("error", "参考图上传失败", msg);
+      render();
     }
   };
 
@@ -4536,15 +4907,21 @@ function buildRefPanel(node, state) {
      * ▾「从 input 已有图里挑一张」**不恢复** —— 它和画布上的 LoadImage 是同一件
      * 事的两条路径，两条路径互相打架正是「换图没反应」的根源。 */
     const vacts = h("div", "vacts");
-    const rep = h("div", "vact", "↻");
+    const rep = h("button", "vact", "↻");
+    rep.type = "button";
+    rep.setAttribute("aria-label", "替换参考图");
     rep.title = "替换这张参考图（上传新文件，直接写回画布上的 LoadImage）";
     rep.onclick = (e) => { e.stopPropagation(); _targetSlot = slot; fileInput.click(); };
     vacts.appendChild(rep);
-    const cyc = h("div", "vact is-cycle", "⇄");
+    const cyc = h("button", "vact is-cycle", "⇄");
+    cyc.type = "button";
+    cyc.setAttribute("aria-label", "切换参考图分类");
     cyc.title = "切换分类（自动 / 角色 / 环境 / 道具 / 自行判断）";
     cyc.onclick = (e) => { e.stopPropagation(); cycleKind(); };
     vacts.appendChild(cyc);
-    const del = h("div", "vact is-danger", "×");
+    const del = h("button", "vact is-danger", "×");
+    del.type = "button";
+    del.setAttribute("aria-label", "移除参考图");
     del.title = "移除这张参考图（断开画布上的连线，不删文件）";
     del.onclick = (e) => {
       e.stopPropagation();
@@ -4608,8 +4985,8 @@ function buildRefPanel(node, state) {
           // ⚠ 能力判断：离线测试桩的假 DOM 没实现 setProperty
           if (typeof dot.style.setProperty === "function") {
             dot.style.setProperty("--h3d-dot-ring",
-              ({"k-char":"#4fff8f","k-prop":"#d68cf0","k-scene":"#87b6eb","k-other":"#b0b0b0"}
-                [KIND_CLS[k] || "k-other"]) || "#4fff8f");
+              ({"k-char":"#30d158","k-prop":"#bf5af2","k-scene":"#64d2ff","k-other":"#b0b0b0"}
+                [KIND_CLS[k] || "k-other"]) || "#30d158");
           }
         }
       }
@@ -4858,8 +5235,7 @@ function buildTimelinePanel(node, state) {
   // 「重渲已改段」：把编辑过提示词的段（及因链式缓存键失效而必须一起重渲的
   // 后续段）从最早那段起重渲，未改的前段复用磁盘缓存。
   const btnRerunDirty = h("button", "h3d-btn", "重渲已改段");
-  btnRerunDirty.title = "编辑过分镜提示词的段：从最早改过的那段起重渲到结尾，"
-    + "之前的段复用磁盘缓存（提示词改动只影响本段及其后，因为缓存键是链式的）";
+  btnRerunDirty.title = "只重渲编辑过提示词的选中段；后端用首尾双端锚定，未选中段原样复用。";
   renderBtns.appendChild(btnFull);
   renderBtns.appendChild(btnResume);
   renderBtns.appendChild(btnRerunDirty);
@@ -5162,17 +5538,22 @@ function buildTimelinePanel(node, state) {
     timelineTrack.classList.add("is-dragging");
     e.preventDefault();
   });
-  window.addEventListener("mousemove", function (e) {
+  function timelineMouseMove(e) {
     if (!_dragging) return;
     timelineTrack.scrollLeft = _dragStartScroll - (e.clientX - _dragStartX);
-  });
-  window.addEventListener("mouseup", function () {
+  }
+  function timelineMouseUp() {
     if (!_dragging) return;
     _dragging = false;
     timelineTrack.classList.remove("is-dragging");
-  });
+  }
+  window.addEventListener("mousemove", timelineMouseMove);
+  window.addEventListener("mouseup", timelineMouseUp);
 
   const status = h("div", "h3d-status", "空闲");
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  status.setAttribute("aria-atomic", "true");
   bd.appendChild(status);
 
   // 让「在跟踪哪个会话」可见 —— 会话名错了时间线就是空的，而这以前
@@ -5187,6 +5568,22 @@ function buildTimelinePanel(node, state) {
   let railSpans = [];          // 每段的轨道块（小马按段跑 + 填充都要用）
   // 段数漂移警示文案（磁盘段数 ≠ 当前分镜段数时非空）——刷新后显示在状态栏
   let panelDriftHint = "";
+  // 质检待复核警示文案（有段带着不干净的判决时非空），见 absorbSession
+  let panelQcHint = "";
+  // /h3/session 每段的 ``qc`` 标记 → 人话。后端只发 ASCII 标记：改这里的措辞
+  // 不会改坏判据（第 7 轮 F-A，见 marquee_director/contracts/api.py）。
+  const SEG_QC_TEXT = {
+    subtitle_skipped: "烧字没扫过（OCR 没装或不可用）",
+    subtitle_exhausted: "烧字重渲到次数用尽仍在",
+    dialogue_skipped: "台词没核对成（ASR 不可用）",
+    dialogue_mismatch: "台词与剧本对不上",
+    dialogue_exhausted: "台词不符，重渲到次数用尽仍在",
+  };
+  // 未知标记照原样露出来，别静默吞掉：后端加了新判决而这里没跟上时，
+  // 看得见一个怪词比"这段明明有问题却显示干净"好查得多。
+  function qcFlagText(flag) {
+    return SEG_QC_TEXT[flag] || ("质检标记 " + flag);
+  }
   // 标尺上的动态游标元素（paintRuler 每次重建时换新，详见其后的注释）
   let rulerCursor = null;
   // 三行的 px↔秒 映射表（paintRuler 量完真实几何后重建，详见 buildRulerMap）
@@ -5202,11 +5599,25 @@ function buildTimelinePanel(node, state) {
   const HOOF_STEP = 14;        // 每前进 14px 落一只蹄印
   const HOOF_MAX = 60;         // 蹄印数量上限（animationend 没触发时的兜底）
   let _raf = null, _x = 0, _running = false, _hoofAcc = 0, _hoofAlt = false;
+  // 上一次**真的画过一帧**的时刻。_running 只代表"我们打算跑"，不代表 rAF 还在跑：
+  // 背景标签页会冻结 rAF、step() 里任何一次抛错会把递归调度整条掐断 —— 两种情况下
+  // _running 都还是 true，于是只看 _running 的自愈分支永远不会重启动画（第 8 轮
+  // 用户报的「小马不动了」就是这个形状：状态栏的字还在按事件跳，马停在 0px）。
+  let _lastFrameAt = 0;
+  const motionReduced = () => {
+    try { return window.matchMedia("(prefers-reduced-motion: reduce)").matches; }
+    catch (e) { return false; }
+  };
   let _t0 = 0;                 // 起跑时刻，用来算步态相位
   /* 当前段已跑比例（0..1）。render() 会把段块 DOM 整个重建，重建后必须按这个值
    * 把当前段的实线重画回去 —— 以前 render() 在跑动中写死 paintRail(0)，每次
    * 重画都把当前段已经长出来的实线清零（进度事件一来一次，看着像闪断）。 */
   let _progress = 0;
+  /* 真实采样进度（0..1），来自心跳里的 step/step_max；null = 这个相位没有步进
+   * 可报（拼接 / 解码 / 质检 / 老后端），此时退回"马跑到哪儿算哪儿"的装饰行为。
+   * ★ 为什么单开一个变量而不是直接写 _progress：step() 每帧都会重算 _progress，
+   *   直接写进去下一帧就被覆盖，等于什么都没做。 */
+  let _trueProgress = null;
 
   function span() { return Math.max(0, (railLine.offsetWidth || 0) - PONY_W); }
 
@@ -5219,13 +5630,20 @@ function buildTimelinePanel(node, state) {
     const w = el.offsetWidth || 0;
     if (!total || w <= 0) return null;
     const a = Math.max(0, Math.min(el.offsetLeft || 0, total - PONY_W));
-    const b = Math.max(a, Math.min(total - PONY_W, a + w - PONY_W));
-    return (b > a) ? [a, b] : null;
+    const maxX = Math.max(0, total - PONY_W);
+    const end = Math.min(maxX, a + w - PONY_W);
+    // 窄分镜容不下整只小马时，把小马停在该段中心；不能把它误判成
+    // "没有活动段"，否则步进逻辑会退回整条轨道。
+    if (end <= a) {
+      const center = Math.max(0, Math.min(maxX, a + w / 2 - PONY_W / 2));
+      return [center, center];
+    }
+    return [a, end];
   }
 
   /** 小马脚下的线：p=0 全是暗虚线，p=1 整段是亮实线。
    *  由虚到实 —— .fill 盖在 .base 上，宽从 0 长到 100%；
-   *  由暗到亮 —— 颜色从 #1e5a38 插值到 #4fff8f，辉光同步变强。 */
+   *  由暗到亮 —— 颜色从 #1e5a38 插值到 #30d158，辉光同步变强。 */
   const RAIL_DIM = [30, 90, 56];
   const RAIL_LIT = [79, 255, 143];
 
@@ -5237,7 +5655,7 @@ function buildTimelinePanel(node, state) {
       Math.round(v + (RAIL_LIT[i] - v) * p));
     fill.style.background = "rgb(" + c[0] + "," + c[1] + "," + c[2] + ")";
     fill.style.boxShadow = p > 0.02
-      ? "0 0 " + (3 + 5 * p).toFixed(1) + "px rgba(79,255,143,"
+      ? "0 0 " + (3 + 5 * p).toFixed(1) + "px rgba(48,209,88,"
         + (0.12 + 0.5 * p).toFixed(2) + ")"
       : "none";
   }
@@ -5297,38 +5715,128 @@ function buildTimelinePanel(node, state) {
   }
 
   function step() {
-    // 正在渲第 N 段 → 只在这一段里跑；否则（准备 / 未知）跑全程
-    const r = activeRange();
-    const from = r ? r[0] : 0;
-    const to = r ? r[1] : span();
-    if (to > from) {
-      // 段切换 / 段块重排后 _x 可能落在区间外，先拉回段首
-      if (_x < from || _x > to) _x = from;
-      _x += PONY_SPEED;
-      if (_x >= to) {                // 跑到段尾 → 回到段首再跑一圈
+    _lastFrameAt = gaitClock();
+    try {
+      // 正在渲第 N 段 → 只在这一段里跑；否则（准备 / 未知）跑全程
+      const hasActiveSegment = activeIndex >= 1;
+      const r = activeRange();
+      // 活动分镜的 DOM 可能正处于重排或隐藏状态。等待几何恢复，不能
+      // 把"区间暂不可测"当成准备阶段并放开到全轨道。
+      if (hasActiveSegment && !r) {
+        ponyGait(pony, gaitClock() - _t0);
+      } else {
+      const from = r ? r[0] : 0;
+      const to = r ? r[1] : span();
+      if (to > from) {
+        // 段切换 / 段块重排后 _x 可能落在区间外，先拉回段首
+        if (_x < from || _x > to) _x = from;
+        if (_trueProgress != null) {
+          /* 有真实采样进度：位置由 step/step_max 决定，不再自由跑。
+           * 蹄印仍然按位移落 —— 但只在真的往前走了才落，否则进度不动时
+           * 地上会持续掉蹄印，读起来像"在跑"（正是要消掉的那种错觉）。 */
+          const target = from + (to - from) * _trueProgress;
+          const moved = target - _x;
+          _x = target;
+          if (moved > 0) {
+            _hoofAcc += moved;
+            if (_hoofAcc >= HOOF_STEP) { _hoofAcc = 0; dropHoof(_x); }
+          }
+          pony.wrap.style.left = Math.round(_x) + "px";
+          paintRulerCursor(_x);
+          _progress = _trueProgress;
+          paintRail(_progress);
+        } else {
+          _x += PONY_SPEED;
+          if (_x >= to) {                // 跑到段尾 → 回到段首再跑一圈
+            _x = from;
+            clearHoofs();
+          }
+          pony.wrap.style.left = Math.round(_x) + "px";
+          // 标尺动态游标：跟小马同一个 x 走（渲染中 = 该段实时位置）
+          paintRulerCursor(_x);
+          _hoofAcc += PONY_SPEED;
+          if (_hoofAcc >= HOOF_STEP) { _hoofAcc = 0; dropHoof(_x); }
+          // 脚下的线跟着小马走：跑到哪儿，实线就长到哪儿、亮到哪儿
+          // ★ 有当前段（r）时按小马位置画；没进任何段（准备阶段跑全程）时也要画一次，
+          //   否则 render() 重建 DOM 之后新段块的填充没人管，会一直停在 0。
+          _progress = r ? (_x - from) / (to - from) : 0;
+          paintRail(_progress);
+        }
+      } else {
         _x = from;
-        clearHoofs();
+        pony.wrap.style.left = Math.round(_x) + "px";
+        _progress = _trueProgress == null ? 0 : _trueProgress;
+        paintRail(_progress);
       }
-      pony.wrap.style.left = Math.round(_x) + "px";
-      // 标尺动态游标：跟小马同一个 x 走（渲染中 = 该段实时位置）
-      paintRulerCursor(_x);
-      _hoofAcc += PONY_SPEED;
-      if (_hoofAcc >= HOOF_STEP) { _hoofAcc = 0; dropHoof(_x); }
-      // 脚下的线跟着小马走：跑到哪儿，实线就长到哪儿、亮到哪儿
-      // ★ 有当前段（r）时按小马位置画；没进任何段（准备阶段跑全程）时也要画一次，
-      //   否则 render() 重建 DOM 之后新段块的填充没人管，会一直停在 0。
-      _progress = r ? (_x - from) / (to - from) : 0;
-      paintRail(_progress);
-    } else {
-      pony.wrap.style.left = "0px";
-      _progress = 0;
+      ponyGait(pony, gaitClock() - _t0);   // 四蹄交替 + 身子起伏
+      }
+    } catch (e) {
+      // 帧里抛错**不能**断掉递归调度：早先出错的那一帧走到哪里算哪里，下一帧不再
+      // 排，_running 却还是 true —— 结果是一条永久静止的小马，而且没有任何地方说
+      // 过为什么。报一次（同一页面里只报一次，免得刷日志），然后继续跑。
+      if (!step._errored) {
+        step._errored = 1;
+        console.warn("[H3 Director] 进度动画帧出错（本页面只报这一次）：", e);
+        setPonyText("⚠ 进度动画出错（小马会卡住，渲染本身不受影响）："
+          + String((e && e.message) || e).slice(0, 60));
+      }
     }
-    ponyGait(pony, gaitClock() - _t0);   // 四蹄交替 + 身子起伏
     if (_running) _raf = requestAnimationFrame(step);
   }
 
+  /* prefers-reduced-motion 下的替身：1 Hz 离散步进。
+   * 只挪位置、画轨道、动游标 —— 不做步态（四蹄固定）、不掉蹄印、不走 rAF。
+   * 平均速度与连续动画一致（PONY_SPEED 像素/帧 × 60 帧/秒），所以两种模式下
+   * "马走到段尾"的耗时是可比的，用户换设置不会换出一套不同的进度语义。 */
+  let _stepTimer = null;
+  function stepTick() {
+    if (!_running) { stopStepTick(); return; }
+    _lastFrameAt = gaitClock();
+    try {
+      const hasActiveSegment = activeIndex >= 1;
+      const r = activeRange();
+      if (hasActiveSegment && !r) return;
+      const from = r ? r[0] : 0;
+      const to = r ? r[1] : span();
+      if (to > from) {
+        if (_x < from || _x > to) _x = from;
+        if (_trueProgress != null) {
+          // 减少动效模式下同样按真实进度定位（不位移、不掉蹄印）
+          _x = from + (to - from) * _trueProgress;
+          pony.wrap.style.left = Math.round(_x) + "px";
+          paintRulerCursor(_x);
+          _progress = _trueProgress;
+          paintRail(_progress);
+        } else {
+          _x += PONY_SPEED * 60;
+          if (_x >= to) { _x = from; clearHoofs(); }
+          pony.wrap.style.left = Math.round(_x) + "px";
+          paintRulerCursor(_x);
+          _progress = (_x - from) / (to - from);
+          paintRail(_progress);
+        }
+      } else if (r) {
+        _x = from;
+        pony.wrap.style.left = Math.round(_x) + "px";
+        _progress = _trueProgress == null ? 0 : _trueProgress;
+        paintRail(_progress);
+      }
+      ponyGait(pony, 0);
+    } catch (e) {
+      console.warn("[H3 Director] 进度步进出错（已停止步进，渲染本身不受影响）：", e);
+      stopStepTick();
+    }
+  }
+  function startStepTick() {
+    if (_stepTimer) return;
+    stepTick();
+    _stepTimer = setInterval(stepTick, 1000);
+  }
+  function stopStepTick() {
+    if (_stepTimer) { clearInterval(_stepTimer); _stepTimer = null; }
+  }
+
   /** 只更新状态栏文案，**不碰小马**（位置 / rAF / 轨道填充 / 蹄印都不动）。
-   *
    *  为什么需要它：渲染途中有一些"顺手刷新"（每段完成后的 /h3/session 拉取、
    *  用户点「刷新状态」）不该把小马按停，但状态栏仍应如实反映最新计数。 */
   function setPonyText(text) {
@@ -5336,6 +5844,7 @@ function buildTimelinePanel(node, state) {
     // 解析成 caption / shot_id 徽标 / task 绿色徽标；纯文字（空闲/错误/断点提示）走兜底。
     _renderStatusText(status, text, _running);
     node.setDirtyCanvas(true, true);
+    if (state.onTimeline) state.onTimeline();
   }
 
   function setPony(running, text) {
@@ -5343,9 +5852,25 @@ function buildTimelinePanel(node, state) {
     if (_raf) { cancelAnimationFrame(_raf); _raf = null; }
     if (_running) {
       _t0 = gaitClock();
-      _progress = 0;          // 新的一段从段首起跑，实线从 0 长起
-      _raf = requestAnimationFrame(step);
+      _progress = 0;
+      if (motionReduced()) {
+        /* 系统/浏览器开了「减少动效」时的正确做法**不是把马钉住**。
+         * 钉住 = 用户看到"动画坏了、进度死了"（第 8 轮、2026-12-06 两次报的都是这个，
+         * 实测 `matchMedia("(prefers-reduced-motion: reduce)").matches === true`，
+         * 而 rAF 本身每秒几百次正常触发）。
+         * reduced-motion 要减的是**连续动画**，不是**进度**：所以这里改成 1 Hz 的
+         * 离散步进 —— 马不动腿、不刷蹄印、不做逐帧位移，但每秒按真实进度挪一格，
+         * 轨道实线与游标照常跟着走。渲染与进度数据完全不受影响。 */
+        console.info("[H3 Director] prefers-reduced-motion：连续动画按系统设置停用，"
+          + "进度改为每秒步进（小马不动腿，但会沿轨道往前走）。");
+        _progress = 0;
+        startStepTick();
+      } else {
+        stopStepTick();
+        _raf = requestAnimationFrame(step);
+      }
     } else {
+      stopStepTick();
       // 空闲时停在「已渲染前沿」，蹄印收干净，四蹄回到静止张角
       const segs = state.segments();
       const frac = segs.length ? (doneSet.size / segs.length) : 0;
@@ -5363,7 +5888,11 @@ function buildTimelinePanel(node, state) {
       _progress = 1;
       paintRail(1);   // 停下来了：当前段（如果有）算跑满，其余按 done 画
     }
-    setPonyText(text);
+    /* ★ 没给文字 = 纯几何归位（render / resize / ResizeObserver 都在调）。
+     *   以前这里无条件 setPonyText(undefined)，把「✓ 全部完成」「✓ 刷新：已渲
+     *   N 段」这些刚写好的状态行一帧之内清空 —— 用户看到的就是「渲染完了时间线
+     *   却一片安静，像没联动」。真正的文案更新都有显式 text 走这里。 */
+    if (text !== undefined && text !== null) setPonyText(text);
   }
 
   /** 会话名 —— 决定时间线去查哪个会话目录，**必须和后端落盘用的同名**。
@@ -5723,6 +6252,9 @@ function buildTimelinePanel(node, state) {
   function render(force) {
     // 签名没变 = 段块外观一模一样，重建只会闪断 <video>，直接跳过。
     // force=true 用于「宁可重画一次也不要陈旧」的调用点。
+    // ★ 签名只在 renderInner() **成功之后**才记：以前先记再画，任何一次
+    //   段块渲染异常（某段数据坏 / 布局量测抛错）都会把签名钉在坏状态上，
+    //   之后所有事件都被短路掉 —— 表面就是「时间线再也不更新、视频不回填」。
     const sig = renderSignature();
     if (!force && sig === _lastRenderSig) {
       /* ★ 短路不等于「什么都不做」。renderInner() 末尾除了重建 DOM，还做三件
@@ -5739,9 +6271,9 @@ function buildTimelinePanel(node, state) {
       try { refit(node); } catch (e) { /* 老版本没有 */ }
       return;
     }
-    _lastRenderSig = sig;
     try {
       renderInner();
+      _lastRenderSig = sig;   // 画成功了才算数，失败留着下次重试
     } catch (err) {
       console.error("[H3 Director] 时间线渲染失败：", err);
       status.textContent = "⚠ 时间线渲染失败：" + ((err && err.message) || err)
@@ -5858,6 +6390,17 @@ function buildTimelinePanel(node, state) {
         //   状态本身仍可见：段块琥珀描边 .is-dirty + 右上 ✎ 角标。
         cell.appendChild(dm);
         cell.classList.add("is-dirty");
+      }
+      // ★ 2026-12-05（第 7 轮 F-A）：质检不干净的段标 ⚠（右下角，躲开右上 ✎ 与
+      //   .dur）。这段画面/声音照常交付，只是质检没放过它 —— 判决原本只写在控制台
+      //   日志里，而日志会轮转，于是"重渲三次仍烧字"的段在时间线上看着和干净的
+      //   段没两样。现在标记从 /h3/session 的 qc 来（ASCII 码，文案见 SEG_QC_TEXT）。
+      const qcFlags = state.segQc && state.segQc.get(idx);
+      if (qcFlags && qcFlags.length) {
+        const qm = h("div", "qc", "⚠");
+        qm.title = qcFlags.map(qcFlagText).join("；");
+        cell.appendChild(qm);
+        cell.classList.add("is-qc");
       }
 
       // A4：段块时长角标（新增时长），选中态（.is-plan-selected）下由 CSS 反白强调
@@ -6083,6 +6626,7 @@ function buildTimelinePanel(node, state) {
     paintRuler();   // A2：标尺刻度随段数 / 宽度重排
     maybeAutoFit(); // pack 换版本（段数/总时长变了）时把整条轴铺进视口
     refit(node);   // 段数/进度变了，时间线块会换行，节点高度跟着贴合
+    if (state.onTimeline) state.onTimeline();
   }
 
   /* ★ 段完成即刷新（第 20 轮）：后端 segment_done 事件**不带**视频 url，
@@ -6092,6 +6636,19 @@ function buildTimelinePanel(node, state) {
        · 单段修复（total=1 之外的情形）压根不触发。
      多次事件合并成一次请求 —— 只做合流、不设上限，保证最后一次一定发出去。 */
   let _refreshTimer = null;
+  let _sessionReqSeq = 0;
+  let _statusTimer = null;
+  let _statusInFlight = false;
+  let _lastStatusState = "";
+  // 连续拉不到 /h3/status 的次数。后端进程没了的时候 fetch 直接 reject，
+  // 老代码只在 !_running 时 console.warn 一句，渲染中（_running=true）则**完全静默**：
+  // 于是小马停在原地、文案停在最后一次 segment_start，用户看到的是"UI 卡死"，
+  // 而真相是"ComfyUI 已经不在了"（2026-12-06 那次报的就是这个）。
+  let _statusFails = 0;
+  // 5s 一跳，4 次 ≈ 20s 才定性 —— 短时间的 HTTP 抖动、整页 GC 卡顿不该误报。
+  const STATUS_FAIL_LIMIT = 4;
+  let _lastSessionName = "";
+  let _visHandler = null;
   function scheduleRefreshRendered(delay) {
     if (_refreshTimer) clearTimeout(_refreshTimer);
     _refreshTimer = setTimeout(() => {
@@ -6119,10 +6676,19 @@ function buildTimelinePanel(node, state) {
     const rows = data.segments || [];
     const limit = (typeof total === "number" && total > 0) ? total : Infinity;
     state.rendered.clear();
+    state.segQc.clear();
     const idxs = [];
     let dropped = 0;
     rows.forEach((s) => {
-      if (!s.url) return;
+      // 质检判决与"这段渲好没渲好"是两回事，所以在两道剔除门**之前**收：0 字节的
+      // 壳子与越界幽灵段也留个标记。段块只在面板真有这一段时才画角标，多出来的
+      // 键读不到，不会串号。
+      if (Array.isArray(s.qc) && s.qc.length) state.segQc.set(s.index, s.qc);
+      // ★ 2026-12-05（第 6 轮 N3）：0 字节的是"崩在编码中途"留下的壳子，不算已渲。
+      //   /view 本来就不服务空文件，把它算进来只是多一个坏播放器 + 断点续渲跳过它。
+      //   `size` 这个键在 contracts/api.py 里登记的就是这条判据（"0 字节坏片一眼
+      //   能看出来"），以前没人读。缺 size 的旧后端按原样处理，不改变行为。
+      if (!s.url || s.size === 0) return;
       if (s.index > limit) { dropped++; return; }   // 幽灵段：磁盘有、面板没有
       state.rendered.set(s.index,
         s.url + "&t=" + (s.mtime != null ? s.mtime : "0"));
@@ -6151,10 +6717,21 @@ function buildTimelinePanel(node, state) {
          + " 段 ≠ 当前分镜 " + (Number.isFinite(limit) ? limit : "?")
          + " 段（PACK 改过？）：已渲缩略图与段号可能错位，重跑该会话可对齐")
       : "";
+    // ★ 2026-12-05（第 7 轮 F-A）：质检不干净的段。判决原本只进控制台日志，而
+    //   日志按大小轮转 —— 「重渲三次仍烧字」的段和干净的段在面板上一模一样。
+    //   这里只列面板真有的一段（越界的不喊），标记文案见 SEG_QC_TEXT。
+    const qcIdx = Array.from(state.segQc.keys())
+      .filter((i) => i > 0 && i <= limit).sort((a, b) => a - b);
+    panelQcHint = qcIdx.length
+      ? ("⚠ 第 " + qcIdx.join("、") + " 段质检没通过（段块右下角 ⚠ 写了哪一项）："
+         + "画面照常交付，需人工复核或单独重渲这几段")
+      : "";
     // 时间线区域内的常驻横幅：状态栏提示会被后续文案覆盖，这里躲不掉
     if (driftBar) {
-      if (showDrift) {
-        driftBar.textContent = panelDriftHint;
+      // 段数错位排在质检前：错位时段块对的是另一段的内容，⚠ 打在哪一段都不可信。
+      const barText = panelDriftHint || panelQcHint;
+      if (barText) {
+        driftBar.textContent = barText;
         driftBar.style.display = "";
       } else {
         driftBar.style.display = "none";
@@ -6177,47 +6754,194 @@ function buildTimelinePanel(node, state) {
    *    见 absorbSession。丢这个参数 = 放弃幽灵段剔除与 drift 警示。
    */
   async function refreshRendered(silent) {
+    const req = ++_sessionReqSeq;
     try {
       const planned = state.segments();
       const res = await api.fetchApi(
         "/h3/session?name=" + encodeURIComponent(sessionName())
         + "&segs=" + encodeURIComponent(planned.length));
+      if (!res || !res.ok) throw new Error("HTTP " + (res ? res.status : "网络错误"));
       const data = await res.json();
+      const currentSession = sessionName();
+      if (data && data.ok === false && data.error_code === SESSION_NOT_FOUND) {
+        // ★ 与正常分支一样必须有序号守卫：这条分支会**清空** state.rendered /
+        //   doneSet / state.done。若一次更早的请求（旧会话名）晚返回，撞上用户
+        //   已经切到新会话且新请求先返回了数据，旧响应会把新会话的进度抹成 0 —
+        //   — 面板显示「已渲 0/Y」，用户以为要重渲整条链。
+        //   序号守卫让过期响应只被丢弃，不碰任何共享状态。
+        if (req !== _sessionReqSeq) return;
+        if (currentSession !== _lastSessionName) {
+          state.rendered.clear();
+          doneSet = new Set();
+        }
+        _lastSessionName = currentSession;
+        state.done = 0;
+        absorbSession({ segments: [], done: 0, disk_count: 0 }, planned.length);
+        render();
+        if (!silent && !_running) setPony(false, "尚无已渲分段，可从第 1 段开始");
+        return;
+      }
+      if (!data || data.ok === false) {
+        throw new Error((data && data.error) || "服务端未返回会话数据");
+      }
+      _lastSessionName = currentSession;
+      if (req !== _sessionReqSeq) return;
       state.done = Number(data.done || 0);
       absorbSession(data, planned.length);
       render();
-      if (silent) return;
-      /* ★★ 第 41 轮：渲染途中**绝不能**碰小马。
-         以前这里无条件 setPony(false, …)，于是「每段完成 → 400ms 后自动刷新」
-         这一枪正好落在**下一段**的渲染中途：
-           段 N 完成 → segment_start(N+1) 让小马起跑 → 400ms 后本次刷新把
-           小马按停、状态栏改写成「✓ 刷新：已渲 N / M 段」→ 接下来整段
-           （本机实测 40+ 分钟）小马一动不动、文案也不再更新。
-         断点渲染把这条路径放到了最大：前几段全是磁盘缓存、毫秒级走完，
-         最后一次刷新必然落在**唯一真正在烧显卡的那一段**里 —— 用户看到的就是
-         「断点渲染，小马就不联动了」。
-         正确做法：渲染中只同步缩略图与计数（render() 已做），小马的位置、
-         rAF 与轨道填充都交给它自己的 rAF 循环，一个字都别动。 */
-      if (_running) return;
-      // 空闲时才把 pony 摆回「已渲前沿」：按 doneSet / total 算 frac 重新定位，
-      // 蹄印收干净、四蹄回到静态站姿。一定要在 render() 之后 ——
-      // state.segments() 要从刚重建过的 segsRow 拿。
+      if (silent || _running) return;
       const segs = state.segments();
-      if (panelDriftHint) {
-        // 段数漂移：优先说清错位风险，别让「已渲 N/M」盖住它
-        setPony(false, panelDriftHint);
+      if (panelDriftHint || panelQcHint) {
+        // 段数错位优先：错位时段块对的是另一段的内容，⚠ 打在哪一段都不可信。
+        setPony(false, panelDriftHint || panelQcHint);
         return;
       }
       setPony(false, segs.length
         ? "✓ 刷新：已渲 " + doneSet.size + " / " + segs.length + " 段"
         : "✓ 刷新：磁盘上没有已完成的段");
-    } catch (e) { /* 会话还不存在，正常 */ }
+    } catch (e) {
+      if (req !== _sessionReqSeq) return;
+      const msg = (e && e.message) || String(e);
+      console.error("[H3 Director] 会话同步失败：", e);
+      h3PackToast("error", "会话同步失败", msg + "；已保留上次结果，可稍后重试。");
+      if (!_running) setPony(false, "⚠ 会话同步失败：" + msg.slice(0, 100));
+    }
+  }
+
+  async function refreshStatus() {
+    if (_statusInFlight || !sec.isConnected) return;
+    _statusInFlight = true;
+    try {
+      const res = await api.fetchApi(
+        "/h3/status?node_id=" + encodeURIComponent(node.id)
+        + "&name=" + encodeURIComponent(sessionName()));
+      if (!res || !res.ok) throw new Error("HTTP " + (res ? res.status : "网络错误"));
+      const data = await res.json();
+      if (!data || data.ok === false) throw new Error((data && data.error) || "状态不可用");
+      _statusFails = 0;
+      const signature = [data.state, data.prompt_id, data.node_id].join("|");
+      if (data.active) {
+        // ★ `_running` 只代表"我们打算跑"，不代表 rAF 还在跑：背景标签页会冻结 rAF，
+        //   帧里任何一次抛错也会把递归调度掐断（见 `_lastFrameAt`）。后端说在渲、
+        //   这里却几分钟没落过一帧 —— 那就按"停过"处理，把动画重新拉起来，否则
+        //   用户看到的是一条永久静止的小马（第 8 轮报的「小马不动了」）。
+        //   reduced-motion 走的是 1 Hz 步进，`stepTick()` 同样会更新 `_lastFrameAt`，
+        //   所以这里不需要为它开特例：步进器万一死了（setInterval 被节流/打断），
+        //   这一样能把它的时钟救回来。
+        const stalled = _running && (gaitClock() - _lastFrameAt > 6000);
+        if (!_running || stalled) {
+          activeIndex = data.repair_segment > 0 ? data.repair_segment : -1;
+          render();
+          setPony(true, stalled ? "▶ 进度动画已重连 · 任务正在渲染"
+            : (data.state === "queued"
+              ? "⏳ 已恢复：任务仍在队列中"
+              : "▶ 已恢复：任务正在渲染"));
+        }
+        if (signature !== _lastStatusState) {
+          setPonyText(data.state === "queued"
+            ? "⏳ 已排队 · 任务 " + String(data.prompt_id || "").slice(0, 8)
+            : "▶ 正在渲染 · 任务 " + String(data.prompt_id || "").slice(0, 8));
+        }
+        scheduleRefreshRendered(250);
+      } else if (_running) {
+        activeIndex = -1;
+        render();
+        // state 的取值集合由后端 history_state() 决定（success / error /
+        // interrupted / unknown，外加在跑的 running / queued）。后端过去把
+        // "用户点取消"也归到 error，所以这里显示过「渲染失败」；现在 interrupted
+        // 是真的会下发的一档。"cancelled" 从来没有哪个生产者发过，删掉。
+        const label = data.state === "error" ? "渲染失败"
+          : data.state === "interrupted" ? "已中断"
+          : data.state === "success" ? "全部完成" : "执行结束";
+        setPony(false, label + " · 已渲 " + doneSet.size + " 段，可点「断点渲染」继续");
+        scheduleRefreshRendered(0);
+      }
+      _lastStatusState = signature;
+    } catch (e) {
+      _statusFails++;
+      const msg = String((e && e.message) || e || "未知").slice(0, 60);
+      if (!_running) {
+        console.warn("[H3 Director] 运行状态恢复失败：", e);
+      } else if (_statusFails === STATUS_FAIL_LIMIT) {
+        // 定性：后端问不到答案，进度就不能再"装作在跑"。小马按实况停到
+        // 已渲前沿，把原因写在状态栏里；之后任意一次 /h3/status 成功都会由
+        // data.active 分支重新拉起动画（"▶ 已恢复"），无需用户刷新页面。
+        console.warn("[H3 Director] 连续 " + _statusFails + " 次拉不到 /h3/status：", e);
+        activeIndex = -1;
+        render();
+        setPony(false, "⚠ 后端无响应（连续 " + _statusFails + " 次 · " + msg
+          + "）：无法确认任务是否还在跑 —— 多半是 ComfyUI 已退出。"
+          + "已渲 " + doneSet.size + " 段还在盘上，服务起来后点「断点渲染」继续");
+        h3PackToast("error", "后端无响应",
+          "连续 " + _statusFails + " 次问不到 /h3/status（" + msg
+          + "）。进度动画已按实况停住；若 ComfyUI 控制台窗口已关闭，重新启动后点「断点渲染」继续。");
+      }
+    } finally {
+      _statusInFlight = false;
+    }
+  }
+
+  function startStatusWatch() {
+    if (_statusTimer) return;
+    refreshStatus();
+    _statusTimer = setInterval(() => {
+      if (!sec.isConnected || document.hidden) return;
+      refreshStatus();
+    }, 5000);
+    // 标签页在后台时上面那一跳是空转的（浏览器同时也会冻结 rAF），所以切回前台
+    // 的这一刻必须立刻补一次，否则用户看到的是"切回来小马还停在几分钟前的位置"。
+    if (!_visHandler) {
+      _visHandler = () => {
+        if (document.visibilityState !== "visible" || !sec.isConnected) return;
+        _statusFails = 0;
+        refreshStatus();
+        scheduleRefreshRendered(0);
+      };
+      document.addEventListener("visibilitychange", _visHandler);
+    }
+  }
+
+  async function queueDirector(message) {
+    setPony(true, message);
+    /* ★ 第 8 轮：`queuePrompt()` 的**返回值**不能单独当"接受 / 拒绝"判据。
+       新版前端（2026-12 的 Vue 重写队列）的实现是先 `app.queueItems.push(...)`，
+       **然后**如果队列泵正在跑就 `return false` —— 这个 false 的意思是"泵已经在处理
+       了，你不用管"，任务**已经排上了**。老写法把它读成"未接受任务"，于是在渲染进行
+       中点「断点渲染 / 全部渲染 / 重渲已改段 / 单段修复」= 报一条假错误 + 把小马按停
+       + 界面看上去什么都没发生（用户报的「点了断点渲染不动」）。
+       判据换成看队列条目有没有变长：变长 = 已入队；`return false` 且没变长才是真拒绝
+       （现在唯一已知的真拒绝是 `trigger_source === "auto_queue"` 那条早退，它在 push
+       **之前**返回）。老前端没有 `queueItems` 时退回原判断，不至于把成功当失败。 */
+    const qBefore = (app && Array.isArray(app.queueItems)) ? app.queueItems.length : -1;
+    let accepted = null;
+    let queueErr = null;
+    try {
+      accepted = await app.queuePrompt(0, 1);
+    } catch (e) {
+      queueErr = e;
+    }
+    const qAfter = (app && Array.isArray(app.queueItems)) ? app.queueItems.length : -1;
+    const enqueued = qBefore >= 0 ? qAfter > qBefore : accepted !== false;
+    if (queueErr || (!enqueued && accepted === false)) {
+      const msg = queueErr ? ((queueErr && queueErr.message) || String(queueErr))
+        : "ComfyUI 未接受任务，请检查缺失节点或参数";
+      /* 顺序要紧：先按真实状态决定动画，再报错文。渲染其实还在跑时**不该**把小马
+         按停（这次的假错误正是这么把动画弄"死"的），refreshStatus 会按后端的
+         active 重新拉起；拿不到状态才落到 ⚠ 空闲文案。 */
+      setPony(false, "⚠ 排队失败：" + String(msg).slice(0, 120));
+      h3PackToast("error", "任务未加入队列", msg);
+      refreshStatus();
+      refreshRendered(true);
+      return false;
+    }
+    startStatusWatch();
+    return true;
   }
 
   /* 单段修复：直接驱动本 Director 的 repair_segment 控件，只重渲那一段。
      复用后端 H3RepairSegmentNode 的首尾锚定逻辑，写回同一会话并更新 manifest，
      再走统一的拼接 / 时间线收尾。跑完自动复位为 0，不影响下次整条渲染。 */
-  function repairSegment(index) {
+  async function repairSegment(index) {
     const w = findWidget(node, "repair_segment");
     if (!w) {
       setPony(false, "⚠ 本 Director 没有「单段修复」控件，请更新 H3Director 节点");
@@ -6226,13 +6950,8 @@ function buildTimelinePanel(node, state) {
     const sess = sessionName();
     w.value = index;
     if (node.setDirtyCanvas) node.setDirtyCanvas(true, true);
-    setPony(true, "⏳ 已排队：重渲第 " + index + " 段（"
+    await queueDirector("⏳ 已排队：重渲第 " + index + " 段（"
       + (sess || "自动：最新一版") + "）");
-    try {
-      app.queuePrompt(0, 1);
-    } catch (e) {
-      setPony(false, "⚠ 排队失败：" + (e && e.message ? e.message : e));
-    }
     setTimeout(() => {
       // 还原：避免下一次整条渲染时只渲了一段
       if (w && w.value === index) w.value = 0;
@@ -6241,41 +6960,61 @@ function buildTimelinePanel(node, state) {
   }
 
   // 全部渲染：force-all（resume=false）排队
-  btnFull.onclick = (e) => {
-    e.stopPropagation();
+  async function fullRender(e) {
+    if (e) e.stopPropagation();
     const w = findWidget(node, "resume");
-    const oldVal = w ? w.value : true;
     if (w) w.value = false;
     if (node.setDirtyCanvas) node.setDirtyCanvas(true, true);
-    setPony(true, "▶ 已排队：全部渲染（忽略缓存，整条重渲）");
-    try { app.queuePrompt(0, 1); }
-    catch (err) { setPony(false, "⚠ 排队失败：" + (err && err.message ? err.message : err)); }
+    await queueDirector("▶ 已排队：全部渲染（忽略缓存，整条重渲）");
     setTimeout(() => {
-      if (w && w.value === false) w.value = true;     // 复位成安全的「断点」模式
+      if (w && w.value === false) w.value = true;
       if (node.setDirtyCanvas) node.setDirtyCanvas(true, true);
     }, 2000);
-  };
+  }
+  btnFull.onclick = fullRender;
   /* 断点渲染：先问后端「这个会话在磁盘上渲到第几段」，再按 resume=true 排队。
      进度取自 output\h3_continuous\<会话>\ 下真实存在的 seg_NN.mp4，而不是
      manifest —— manifest 可能比磁盘落后（少记了已经渲好的段），后端这次会
      按磁盘补齐记录，那些段就不再重烧。 */
-  btnResume.onclick = async (e) => {
-    e.stopPropagation();
+  async function resumeRender(e) {
+    if (e) e.stopPropagation();
     let done = 0;
     try {
       const segs = state.segments();
       const res = await api.fetchApi(
         "/h3/session?name=" + encodeURIComponent(sessionName())
         + "&segs=" + encodeURIComponent(segs.length));
+      if (!res || !res.ok) throw new Error("HTTP " + (res ? res.status : "网络错误"));
       const data = await res.json();
+      if (!data || data.ok === false) {
+        const e = new Error((data && data.error) || "状态不可用");
+        // 错误码挂在 Error 上带到 catch：那边要区分"这个会话确实还没渲过"和
+        // "后端真的读不到"，靠正则匹配那句给人看的中文是契约错位。
+        e.code = (data && data.error_code) || "";
+        throw e;
+      }
       done = Number(data.done || 0);
       state.done = done;
       absorbSession(data, segs.length);
       render();
-      if (panelDriftHint) {
-        setPony(false, panelDriftHint);
+      if (panelDriftHint || panelQcHint) {
+        // 段数错位优先：错位时段块对的是另一段的内容，⚠ 打在哪一段都不可信。
+        setPony(false, panelDriftHint || panelQcHint);
       }
-    } catch (err) { /* 会话还不存在：从第 1 段开始，正常 */ }
+    } catch (err) {
+      const msg = (err && err.message) || String(err);
+      if ((err && err.code) === SESSION_NOT_FOUND) {
+        done = 0;
+        state.rendered.clear();
+        doneSet = new Set();
+        absorbSession({ segments: [], done: 0, disk_count: 0 }, state.segments().length);
+        render();
+      } else {
+        setPony(false, "⚠ 无法确认断点：" + msg.slice(0, 100));
+        h3PackToast("error", "断点渲染已取消", "读取会话失败，未清空现有进度：" + msg);
+        return;
+      }
+    }
 
     const total = (state.segments() || []).length || 0;
 
@@ -6294,24 +7033,21 @@ function buildTimelinePanel(node, state) {
     const w = findWidget(node, "resume");
     if (w) w.value = true;
     if (node.setDirtyCanvas) node.setDirtyCanvas(true, true);
-    setPony(true, done > 0
+    await queueDirector(done > 0
       ? "↻ 断点渲染：已识别 " + done + " 段，从第 " + (done + 1) + " 段继续"
         + (total ? "（共 " + total + " 段）" : "")
       : "↻ 断点渲染：磁盘上没有已完成的段，从第 1 段开始");
-    try { app.queuePrompt(0, 1); }
-    catch (err) { setPony(false, "⚠ 排队失败：" + (err && err.message ? err.message : err)); }
     setTimeout(() => {
       // 断点本来就是默认；万一用户事先把它关过，这里还原
       if (w && w.value !== true) w.value = true;
       if (node.setDirtyCanvas) node.setDirtyCanvas(true, true);
     }, 2000);
-  };
+  }
+  btnResume.onclick = resumeRender;
 
-  /* 一键重渲「提示词已改」的段：把 dirty 段号全部写进 run_segments 集合
-     （不是只写一个起点）。后端按 min(run_set) 从最早改过的段起重渲到结尾，
-     链式缓存键让 N 之后也跟着失效。勾哪个亮哪个（集合语义）。 */
-  btnRerunDirty.onclick = (e) => {
-    e.stopPropagation();
+  /* 只重渲编辑过提示词的选中段；未选中段通过双端锚定原样复用。 */
+  async function rerunDirty(e) {
+    if (e) e.stopPropagation();
     const dirty = Array.from(state.dirtySegs || []).filter((i) => i > 0);
     if (!dirty.length) {
       setPony(false, "没有「已改待重渲」的段 —— 先在分镜提示词框里改内容");
@@ -6319,27 +7055,40 @@ function buildTimelinePanel(node, state) {
     }
     const sorted = dirty.slice().sort(function (a, b) { return a - b; });
     const total = (state.segments() || []).length || 0;
-    // ★ 第 38 轮：写入完整集合（不是只写 min），段块视觉立即同步显示勾选状态。
     setWidget(node, "run_segments", sorted.join(","));
     syncRunSegmentsToUI();
     const w = findWidget(node, "resume");
-    if (w) w.value = true;          // 未改的前段复用磁盘缓存
+    if (w) w.value = true;
     if (node.setDirtyCanvas) node.setDirtyCanvas(true, true);
-    setPony(true, "↻ 已排队：勾选段 " + sorted.join(",") + " 起重渲"
-      + "（已改 " + sorted.length + " 段"
-      + (total ? "，共 " + total + " 段" : "")
-      + "；后端按最早段号起到结尾）");
-    try { app.queuePrompt(0, 1); }
-    catch (err) { setPony(false, "⚠ 排队失败：" + (err && err.message ? err.message : err)); }
+    await queueDirector("↻ 已排队：只重渲第 " + sorted.join(",") + " 段"
+      + "（共 " + sorted.length + " 个已改段"
+      + (total ? "，时间线共 " + total + " 段" : "")
+      + "；未选中段原样复用）");
     setTimeout(() => {
       if (w && w.value !== true) w.value = true;
       if (node.setDirtyCanvas) node.setDirtyCanvas(true, true);
     }, 2000);
-  };
+  }
+  btnRerunDirty.onclick = rerunDirty;
 
   btnRefresh.onclick = (e) => { e.stopPropagation(); refreshRendered(); };
 
   /* Director 进度推送 */
+  function timelineIndexForEvent(d) {
+    const explicit = Number(d.timeline_index);
+    if (explicit >= 1) return explicit;
+    const segs = state.segments() || [];
+    const shotId = String(d.shot_id || "").trim();
+    if (shotId) {
+      const found = segs.findIndex((seg) => String(seg.id || "").trim() === shotId);
+      if (found >= 0) return found + 1;
+      const numbered = shotId.match(/^第\s*(\d+)\s*镜$/);
+      if (numbered && Number(numbered[1]) <= segs.length) return Number(numbered[1]);
+    }
+    const index = Number(d.index);
+    return index >= 1 && index <= segs.length ? index : -1;
+  }
+
   function timelineProgressHandler(ev) {
     const d = ev.detail || {};
     if (String(d.node_id) !== String(node.id)) return;
@@ -6358,8 +7107,16 @@ function buildTimelinePanel(node, state) {
         for (let i = 1; i <= n; i++) doneSet.add(i);
       }
       activeIndex = -1;
+      _trueProgress = null;      // 新一版规划：上一版的采样进度不能带到这一段上
       render();
-      setPony(true, "准备渲染 " + d.total + " 段…");
+      /* `recovered` = manifest 里靠**磁盘补齐**的段数
+       * （它们没有原始缓存键，只能按
+       * 段长/链条完整性判复用）。这个数字原先只进运行报告，面板不读 → 用户看到
+       * 「已渲 4/6」并不知道其中 2 段是补出来的，等它们被重渲时完全没有心理准备。 */
+      setPony(true, "准备渲染 " + d.total + " 段"
+        + (Number(d.recovered || 0)
+          ? "（磁盘补齐 " + d.recovered + " 段：没有原始缓存键，段长对不上就重渲）"
+          : "") + "…");
     } else if (d.event === "segment_start") {
       /* ★★ 不再把这一段从 doneSet 删掉（2026-09-20 第 44 轮，断点渲染）。
        *
@@ -6373,21 +7130,37 @@ function buildTimelinePanel(node, state) {
        * 已经足够，不必靠删计数 —— 两个信息本来就不冲突：**磁盘上有** 和
        * **本次正在重做** 是两回事，各自如实显示即可。
        * 真渲完时 segment_done 会再 add 一次，计数不会错。 */
-      const wasDone = doneSet.has(d.index);
-      activeIndex = d.index;
+      const timelineIndex = timelineIndexForEvent(d);
+      const wasDone = doneSet.has(timelineIndex);
+      activeIndex = timelineIndex;
+      // 上一段留下的采样进度必须清掉：不清的话新段在第一个 phase 事件到达前
+      // 会顶着"上一段 100%"的实线，读起来像"这段一秒就渲完了"。
+      _trueProgress = null;
       render();
       // 视口跟随：正在渲的这段搬进视口中央（它在视口外的话，小马/游标/高亮
       // 全都看不见 —— 用户看到的就是"没有动态跟随"）
-      scrollSegIntoView(d.index);
+      if (timelineIndex >= 1) scrollSegIntoView(timelineIndex);
+      /* ★ 2026-12-05（第 5 轮排查 F16）：后端在 segment_start 里一直带
+       *   `resume_note`（= 日志那行「本次不复用 —— …」，出自 `_why_not_reused`），
+       *   面板却一个字都没读。于是勾了「断点续渲」却整条重渲时，用户看到的是
+       *   「已渲 3/6 · 正在跑第 4 段」这种**没有任何理由**的重做，只能去翻日志；
+       *   而最典型的原因（参考图被压成 32×32 → digest 全变）恰恰是日志里才有的。
+       *   只在磁盘上本来有这一段时说 —— 全新的一段没什么好解释的，报出来是噪音。 */
       setPony(true, "第 " + d.index + "/" + d.total + " 段 · " + d.shot_id
         + " · " + d.frames + " 帧 · " + (d.task || "")
         + " · 参考图 " + d.refs + " 张"
-        + (wasDone ? " · 重渲已渲段" : ""));
+        + (wasDone ? (" · 重渲已渲段"
+          + (d.resume_note ? "（" + d.resume_note + "）" : "")) : ""));
     } else if (d.event === "segment_done") {
-      doneSet.add(d.index);
+      const timelineIndex = timelineIndexForEvent(d);
+      const shotPart = Array.isArray(d.shot_part) ? d.shot_part : null;
+      if (!shotPart || Number(shotPart[0]) >= Number(shotPart[1])) {
+        doneSet.add(timelineIndex >= 1 ? timelineIndex : d.index);
+      }
       // 该段已用新提示词重渲完成 → 清掉「已改待重渲」角标
-      if (state.dirtySegs) state.dirtySegs.delete(d.index);
+      if (state.dirtySegs && timelineIndex >= 1) state.dirtySegs.delete(timelineIndex);
       activeIndex = -1;
+      _trueProgress = null;
       render();
       if (d.index < d.total) {
         setPony(true, "✓ 第 " + d.index + "/" + d.total + " 段完成（"
@@ -6399,13 +7172,63 @@ function buildTimelinePanel(node, state) {
       //   刚落盘的 seg_NN.mp4，把时间线上的参考图换成真实分段视频。
       //   末段多留 1.2s 给后端收尾（拼接 / 写 manifest）。
       scheduleRefreshRendered(d.index >= d.total ? 1200 : 400);
-        } else if (d.event === "phase") {
-      /* 相位心跳（2026-10-02）：渲染途中每 4s 一次 —— 状态行走秒、小马不停蹄。
-         只动文案不碰小马（setPonyText 的设计用途正在于此：渲染途中的顺手刷新）。 */
-      setPonyText("第 " + d.index + "/" + d.total + " 段 · " + (d.phase || "")
-        + " · 已渲 " + (d.elapsed != null ? Math.round(d.elapsed) + "s" : ""));
-} else if (d.event === "finish") {
+    } else if (d.event === "phase") {
+      if (d.dead || d.phase === "idle") {
+        activeIndex = -1;
+        render();
+        setPony(false, "⚠ 渲染心跳超时，已停止进度动画；请检查日志后断点续渲");
+        refreshStatus();
+        return;
+      }
+      /* ★ 2026-12-05（第 6 轮 N4）：段号只有**带 extra 的那次** set_phase 才有
+       *   （导演每段一次，index/total 跟着下来）。「解析剧本 / 加载视频」「拼接导出」
+       *   这些相位走的是 ``set_phase(node_id, label)``，没有 extra —— 于是状态栏在这
+       *   两段里一路写「第 undefined/undefined 段」，而 4 秒一次的心跳还会把它反复重播
+       *   （拼接动辄几分钟）。退回去用本次运行已经记住的段号（segment_start 设的
+       *   activeIndex）与当前分镜段数；都没有就只报阶段名 —— 没得说的时候不编一个。
+       *   后面那个数是**本阶段**已经跑了多久（routes 的 t0），不是"已渲"多少秒，
+       *   以前写「已渲 3s」会让人以为这段只用 3 秒就出来了。 */
+      const segNo = (d.index != null && d.total != null)
+        ? ("第 " + d.index + "/" + d.total + " 段 · ")
+        : (activeIndex >= 1
+            ? ("第 " + activeIndex + "/"
+               + ((state.segments && state.segments().length) || "?") + " 段 · ")
+            : "");
+      /* ★ 2026-12-06（第 22 轮）：核心的 step 计数以前只喂文本日志，面板拿不到。
+       *   8 GB 卡上一段采样 13 分钟，状态栏只有「本阶段 789s」这个一直在涨的数 ——
+       *   "在推进"与"卡死了"在面板上长得一模一样。现在心跳把 step/step_max/
+       *   rate_s/eta_s 一起带下来（见 routes._step_progress_payload），这里直接说人话：
+       *   「采样 3/10 · 每步 12.4s · 剩余约 1m27s」。
+       *   拿不到就**不说**（拼接 / 解码 / 质检这些相位本来没有 step），
+       *   绝不补一个 0/0 的假进度条。 */
+      /* ★ 2026-12-06：核心登记表在采样真正开始前是 (0,1)（ProgressBar 初值），
+       *   照它算会把小马钉在段首 —— 条件编码那 1–2 分钟里马一动不动，像卡死。
+       *   H3 没有 1 步的采样表（turbo 也是 4 步），所以 step_max<=1 不算进度。 */
+      const hasStep = (d.step != null && Number(d.step_max) > 1);
+      const stepDone = hasStep && Number(d.step) >= Number(d.step_max);
+      /* ★ 采样走完但相位名还挂着「条件编码 → 采样 → AV 解码 → 质检」时，
+       *   最容易被误读成"还在采样"。实测（2026-12-06）8 GB 卡 + --cpu-vae 上
+       *   AV 解码比采样本身还长：第 3 段采样 10 步 5 分钟，解码跑了 20 分钟以上。
+       *   step 走到 max 就说明采样这一关已经过了，直接写明后面在干什么 ——
+       *   用户不用再去猜"为什么 step 不动了"。 */
+      const stepTxt = !hasStep ? ""
+        : (stepDone
+            ? ("采样已完成（" + Math.round(Number(d.step_max)) + " 步）· AV 解码 / 质检中")
+            : ("采样 " + Math.round(Number(d.step)) + "/" + Math.round(Number(d.step_max))
+               + (Number(d.rate_s) > 0 ? (" · 每步 " + fmtRulerLong(d.rate_s)) : "")
+               + (Number(d.eta_s) > 0 ? (" · 剩余约 " + fmtRulerLong(d.eta_s)) : "")));
+      /* 小马与轨道实线改为**按真实采样进度**走（_trueProgress），没有 step 时才
+       * 退回原来的自由跑。以前那段实线只是"马跑到哪儿就画到哪儿"的装饰，
+       * 与真实进度无关 —— 用户看到 90% 的实线以为快好了，其实才第 2 步。 */
+      _trueProgress = hasStep
+        ? Math.min(1, Math.max(0, Number(d.step) / Number(d.step_max)))
+        : null;
+      setPonyText(segNo + (d.phase || "")
+        + " · 本阶段 " + (d.elapsed != null ? Math.round(d.elapsed) + "s" : "")
+        + (stepTxt ? (" · " + stepTxt) : ""));
+    } else if (d.event === "finish") {
       activeIndex = -1;
+      _trueProgress = null;
       render();
       /* ★ 断点续渲到底复用了没有（2026-09-20 第 44 轮）。
        * 后端随 finish 一起报上来。以前「没从已有的继续渲染」这件事在面板上
@@ -6437,6 +7260,7 @@ function buildTimelinePanel(node, state) {
     if (d.node_id != null && String(d.node_id) !== String(node.id)) return;
     if (!_running) return;             // 没在跑就不抢（别覆盖空闲态的"✓ 刷新"）
     activeIndex = -1;
+    _trueProgress = null;
     render();
     if (kind === "interrupted") {
       setPony(false, "⏹ 已中断（已渲 " + doneSet.size + " 段，"
@@ -6496,10 +7320,18 @@ function buildTimelinePanel(node, state) {
     try { api.removeEventListener("execution_interrupted", _onExecInterrupted); } catch (e) { /* 同上 */ }
     try { api.removeEventListener("execution_success", _onExecSuccess); } catch (e) { /* 同上 */ }
     try { window.removeEventListener("resize", windowResizeHandler); } catch (e) { /* 不支持移除就算了 */ }
+    try { window.removeEventListener("mousemove", timelineMouseMove); } catch (e) { /* 忽略 */ }
+    try { window.removeEventListener("mouseup", timelineMouseUp); } catch (e) { /* 忽略 */ }
     try { if (_railRO) _railRO.disconnect(); } catch (e) { /* 已断开就算了 */ }
     if (_raf) { cancelAnimationFrame(_raf); _raf = null; }
+    stopStepTick();
     // 面板销毁后别再往 /h3/session 打请求（节点删除 / 折叠重建时走这里）
     if (_refreshTimer) { clearTimeout(_refreshTimer); _refreshTimer = null; }
+    if (_statusTimer) { clearInterval(_statusTimer); _statusTimer = null; }
+    if (_visHandler) {
+      try { document.removeEventListener("visibilitychange", _visHandler); } catch (e) { /* 同上 */ }
+      _visHandler = null;
+    }
     // 浮层挂在 body 上，不随节点 DOM 一起消失 —— 必须显式清掉，否则删节点
     // 之后这些浮层会永远留在页面上（还各自持着一个 <video>）。
     _pops.forEach((el) => { try { el.remove(); } catch (e) { /* 已没了 */ } });
@@ -6522,10 +7354,16 @@ function buildTimelinePanel(node, state) {
 
   sec.appendChild(hd);
   sec.appendChild(bd);
+  startStatusWatch();
   // bd 一并暴露：「功能规划」的内容要挂进来，才能跟着本版块一起折叠。
   // refreshDirty：提示词被改后由 state.onDirty 回调，重绘段块刷新「✎ 已改」角标。
   return { sec, bd, badge: head.badge, render, refreshRendered, setPlanHighlight,
-           refreshDirty: render, cleanup: cleanupTimeline };
+           refreshDirty: render, cleanup: cleanupTimeline,
+           full: fullRender, resume: resumeRender, rerunDirty,
+           repairSegment, refresh: () => refreshRendered(),
+           getStatus: () => ({ running: _running, done: doneSet.size,
+             total: state.segments().length, activeIndex,
+             text: status.textContent || "空闲" }) };
 }
 
 /* ==================================================================== */
@@ -6540,11 +7378,25 @@ function buildTimelinePanel(node, state) {
 const H3_FIELD_ORDER = ["subject_definitions", "summary", "retention_analysis",
   "detailed_description", "overall_soundscape", "non_diegetic_music"];
 
-/** 后端 /h3/pack_preview 的 issues 里，哪些算「这段已经废了」需要红字告警。
- *  判据对应后端 routes._pack_preview 追加的那条「整段正文为空」，以及
- *  prompt_pack 自己报的「缺少 detailed_description 字段」。
- *  ★ 第 30 轮新增：以前 issues 整条不展示，坏 PACK 全程静默。 */
-const H3_FATAL_ISSUE_RE = /(正文为空|缺少\s*detailed_description|没有解析到任何分镜)/;
+/** /h3/pack_preview 的 ``issues`` 归一化：后端下发 ``{text, code, fatal}``。
+ *
+ *  ★ 为什么还兼容裸字符串：ComfyUI 更新时**浏览器缓存的 JS 与后端不是同一次
+ *    部署**（面板文件带版本、后端进程可能还是旧的，或反之）。旧后端的字符串
+ *    照旧显示文案，只是致命档退化成黄色「注意」——这比整块报告渲染成
+ *    ``[object Object]`` 好得多。判红**只看 ``fatal``**，绝不看文案。
+ *  ★ 这里曾有 ``H3_FATAL_ISSUE_RE = /(正文为空|缺少\\s*detailed_description|
+ *    没有解析到任何分镜)/``：后端把任一句改成同义词，面板就静默不再标红
+ *    （剧本明明坏了，用户看到的仍是黄色）。判据已下沉到生产点
+ *    ``prompt_pack.Issue``，见 tests/test_api_contract.py。
+ */
+function h3IssueList(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((it) => (typeof it === "string"
+    ? { text: it, code: "", fatal: false }
+    : { text: String((it && it.text) || ""),
+        code: String((it && it.code) || ""),
+        fatal: !!(it && it.fatal === true) }));
+}
 
 /** 找画布上的 H3PromptPackParser 节点（工作流里就是 720）。 */
 function h3FindParser() {
@@ -6638,7 +7490,7 @@ function h3PackTextSource() {
     seen.add(key);
     const hit = _h3TextBoxOf(node);
     if (hit) return hit;
-    const ins = (node.inputs || []).filter((i) => i && i.link != null);
+    const ins = (node.inputs || []).filter((i) => i && inputLink(node, i.name));
     ins.sort((a, b) => (String(a.type) === "STRING" ? 0 : 1)
                      - (String(b.type) === "STRING" ? 0 : 1));
     for (const i of ins) {
@@ -6656,6 +7508,14 @@ function h3PackText() {
   if (!hit) return "";
   if (hit.textarea) return hit.textarea.value;
   return String(hit.widget.value || "");
+}
+
+/** 本次真正参与解析的 PACK 文本：后端开了「按 skill 自动转化」时是规范 PACK。
+ *  编辑器的切段与写回必须用它，不能拿 ①-A 源文（段标题/行数都可能不同）。 */
+function h3EffectivePackText(state) {
+  const d = state && state.packData;
+  return String((d && d.effective_text)
+    || (state && state.packText && state.packText()) || "");
 }
 
 /** 画布上 H3PromptPackParser 的**全部解析参数** —— 必须与后端 execute 同口径。
@@ -6677,7 +7537,11 @@ function h3ParseArgs() {
   const afRaw = val("auto_fix");
   const af = afRaw == null ? true
     : (typeof afRaw === "boolean" ? afRaw : String(afRaw).toLowerCase() !== "false");
+  const nzRaw = val("normalize");
+  const nzOn = nzRaw == null ? true
+    : (typeof nzRaw === "boolean" ? nzRaw : String(nzRaw).toLowerCase() !== "false");
   return {
+    normalize: nzOn,
     session_name: String(val("session_name") || ""),
     default_duration: Number.isFinite(dd) && dd > 0 ? dd : 11.0,
     language: String(val("language") || "auto"),
@@ -6692,6 +7556,7 @@ function h3ParseArgsSig(a) {
   const ov = String((a && a.pack_override) || "");
   return [a ? a.session_name : "", a ? a.default_duration : "",
           a ? a.language : "", (a && a.auto_fix) ? 1 : 0,
+          (a && a.normalize) ? 1 : 0,
           ov.length + ":" + ov.slice(0, 48)].join("~");
 }
 
@@ -6932,29 +7797,60 @@ function h3SegTimeLabel(packText, segId, lang) {
  *  ★ 四路同步：只改 DOM textarea 而不改 widget.value 的话，Queue 时节点仍读旧值。 */
 function h3WritePackSource(text) {
   const hit = h3PackTextSource();
-  if (!hit) return;
+  if (!hit || !hit.widget) return;
   const src = hit.node;
-  (src.widgets || []).forEach((w) => {
-    if (!w) return;
-    const ta = (w.element && w.element.querySelector)
-      ? w.element.querySelector("textarea") : null;
-    if (typeof w.value === "string" && w.value !== text) w.value = text;
-    if (ta && ta.value !== text) ta.value = text;
-    if (typeof w.callback === "function") {
-      try { w.callback(text, app && app.canvas, src, [0, 0], null); }
-      catch (e) { /* callback 签名不同，失败不影响 */ }
-    }
-    if (ta) {
-      try { ta.dispatchEvent(new Event("input", { bubbles: true })); }
-      catch (e) { /* 忽略 */ }
-    }
-  });
+  // ★ 只写 h3PackTextSource() 认定的**那一个** widget（2026-12-04 改）。
+  //   以前是 forEach 整份 src.widgets：条件写成 `typeof w.value === "string"`
+  //   只护住了赋值那一行，**w.callback(text, …) 是无条件调用的** —— 于是同节点
+  //   上任何别的 widget（哪怕是 COMBO / 数字）都会收到整份 PACK 当新值。用户看
+  //   到的是"我改了一句，另一个控件凭空变成了几万字"，而存档里已经是那样了。
+  //   读写必须同口径：h3PackText() 只读这一个，写也只写这一个。
+  const w = hit.widget;
+  const ta = hit.textarea || (w.element && w.element.querySelector
+    ? w.element.querySelector("textarea") : null);
+  const isText = typeof w.value === "string" || !!ta;
+  if (!isText) {
+    console.warn("[H3 Director] PACK 源节点 %s 上认定的控件 %s 不是文本控件，"
+      + "没有写入（值类型：%s）", (src && src.type) || "?", w.name, typeof w.value);
+    return;
+  }
+  if (w.value !== text) w.value = text;
+  if (ta && ta.value !== text) ta.value = text;
+  if (typeof w.callback === "function") {
+    try { w.callback(text, app && app.canvas, src, [0, 0], null); }
+    catch (e) { /* callback 签名不同，失败不影响 */ }
+  }
+  if (ta) {
+    try { ta.dispatchEvent(new Event("input", { bubbles: true })); }
+    catch (e) { /* 忽略 */ }
+  }
   try { src.setDirtyCanvas(true, true); } catch (e) { /* 老版本没有 */ }
 }
 
 /** 把整份 PACK 写进 H3PromptPackParser 的 pack_override（覆盖通道）：
  *  execute 里 pack_override 非空时优先用它，不污染外侧 PACK 文本框。
  *  值必须是"看起来像 PACK"的文本，否则后端守卫会忽略（见 pack_nodes.py）。 */
+/** 把一个字符串控件写成新值（widget.value / textarea / callback 三处同步）。 */
+function h3SetWidgetText(node, name, value) {
+  if (!node) return false;
+  const w = (node.widgets || []).find((x) => x && x.name === name);
+  if (!w) return false;
+  const val = String(value || "");
+  if (String(w.value || "") === val) return false;
+  w.value = val;
+  const ta = (w.element && w.element.querySelector)
+    ? w.element.querySelector("textarea") : null;
+  if (ta && ta.value !== val) ta.value = val;
+  if (typeof w.callback === "function") {
+    try { w.callback(val, app && app.canvas, node, [0, 0], null); } catch (e) {}
+  }
+  if (ta) {
+    try { ta.dispatchEvent(new Event("input", { bubbles: true })); } catch (e) {}
+  }
+  try { node.setDirtyCanvas(true, true); } catch (e) {}
+  return true;
+}
+
 function h3WritePackOverride(text) {
   const parser = h3FindParser();
   if (!parser) return;
@@ -6976,21 +7872,29 @@ function h3WritePackOverride(text) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 版块：功能规划 —— 左栏分镜提示词 + 右栏对应分镜预览（挂在时间线 bd 内）。 */
+/* 分镜提示词与预览：共用选中态，分别挂到「剧本」和「渲染」页。       */
 /* ------------------------------------------------------------------ */
-/* 点击时间线缩略图 / 渲染中自动切换会更新本版块：左栏 prompt（来自
- * pack_preview 的 detailed_description），右栏预览（已渲=<video>，未渲=首帧）。
- * 选中态由 state.planSelectedIndex 持有，时间线 .is-plan-selected 呼应。 */
 function buildPlanPanel(node, state) {
-  // ★ 不再自建 .h3d-sec / 序号徽标 /「功能规划」标题：整块内容由 mountPanels
-  //   挂进「8 分镜时间线」的 .h3d-bd，折叠时间线时一起收起（用户要求）。
-  //   只保留一行小标题 + 「重选」按钮，说明这块是时间线的附属视图。
-  const body = h("div", "h3d-plan-inline");
-  const barTop = h("div", "h3d-plan-bar");
-  // parser 上这里展示的是「剧本 → 分镜」转换后的完整提示词，标题随之改口径
   const parserMode = isParserNode(node);
+
+  function makeSection(titleText) {
+    const sec = h("div", "h3d-sec");
+    const head = sectionHead(0, titleText);
+    const bd = h("div", "h3d-bd");
+    sec.appendChild(head.hd);
+    sec.appendChild(bd);
+    collapsible(node, bd, head.title, head.badge);
+    return { sec, bd, badge: head.badge, tag: head.tag };
+  }
+
+  const editorWrap = makeSection(parserMode ? "分镜提示词编辑器" : "分镜提示词");
+  const previewWrap = parserMode ? null : makeSection("分镜预览");
+  const body = h("div", "h3d-plan-inline is-standalone");
+  editorWrap.bd.appendChild(body);
+
+  const barTop = h("div", "h3d-plan-bar");
   barTop.appendChild(h("span", "h3d-plan-bar-lb",
-    parserMode ? "剧本转换分镜 · 完整分镜提示词" : "分镜提示词 / 预览"));
+    parserMode ? "剧本转换分镜 · 完整分镜提示词" : "编辑选中分镜的六段式提示词"));
 
   /* ★ 2026-09-19：语言 / 写回模式工具栏的**落点**（DOM 在下面才建）。
      插在标题之后、重选之前，于是「标题 · 语言组 · 模式组 · 重选」同处一行。
@@ -7000,34 +7904,51 @@ function buildPlanPanel(node, state) {
   const toolSlot = h("span", "h3d-plan-tools");
   barTop.appendChild(toolSlot);
 
-  // parser 上没有时间线缩略图，给一排段按钮切换查看哪一段（Director 用缩略图切）。
-  const segBtns = parserMode ? h("span", "h3d-seg-btns") : null;
-  if (segBtns) {
-    segBtns.style.cssText = "display:inline-flex;gap:4px;flex-wrap:wrap;margin-left:auto;";
-    barTop.appendChild(segBtns);
-  }
+  // 剧本页没有时间线，用紧凑段按钮完成选段；渲染页仍以时间线为主。
+  const segBtns = h("span", "h3d-seg-btns");
+  segBtns.style.cssText = "display:inline-flex;gap:4px;flex-wrap:wrap;margin-left:auto;";
+  barTop.appendChild(segBtns);
   const btnReset = h("button", "h3d-btn", "重选");
-  if (!parserMode) barTop.appendChild(btnReset);   // parser 上没有「未选」态，重选无意义
+  if (!parserMode) barTop.appendChild(btnReset);
 
-  /* 导演包导入 / 导出（end 处 h3ExportPack / h3ImportPack 实现）。
-   * 借鉴 ComfyUI_MiniMaxH3_Director 的 pack 能力：那边的导演台把「剧本 + 素材」
-   * 打进 zip 换机复现；本包的参考图是工作流里的 LoadImage 节点，所以导出由
-   * 面板收集（PACK 原文 + LoadImage 文件名）交服务端打包，导入后由面板把
-   * input/h3_director_packs/ 下的图写回对应槽位的 LoadImage。 */
-  const btnExport = h("button", "h3d-btn", "导出导演包");
-  btnExport.title = "把 PACK 原文 + 分镜 JSON + 参考图打成一个 .hpack.zip"
-    + "（换机 / 分享剧本时用）";
-  btnExport.onclick = () => h3ExportPack(node);
-  barTop.appendChild(btnExport);
-  const btnImport = h("button", "h3d-btn", "导入导演包");
-  btnImport.title = "导入 .hpack.zip：分镜写回会话目录（读档节点可读），"
-    + "参考图自动回填 LoadImage 节点";
-  btnImport.onclick = () => h3ImportPack(node);
-  barTop.appendChild(btnImport);
+  const btnGoRender = parserMode ? null : h("button", "h3d-btn is-primary", "前往渲染");
+  if (btnGoRender) {
+    btnGoRender.type = "button";
+    btnGoRender.title = "提示词写回 PACK 后，到渲染页检查时间线并执行渲染";
+    btnGoRender.onclick = () => state.navigate && state.navigate("render");
+    barTop.appendChild(btnGoRender);
+  }
+
+  // 导演包含义只在总览保留一份；parser 没有总览，因此仍放在编辑器工具栏。
+  if (parserMode) {
+    const btnExport = h("button", "h3d-btn", "导出导演包");
+    btnExport.type = "button";
+    btnExport.title = "把 PACK 原文 + 分镜 JSON + 参考图打成一个 .hpack.zip";
+    btnExport.onclick = () => h3ExportPack(node);
+    barTop.appendChild(btnExport);
+    const btnImport = h("button", "h3d-btn", "导入导演包");
+    btnImport.type = "button";
+    btnImport.title = "导入 .hpack.zip，并回填参考图与 PACK";
+    btnImport.onclick = () => h3ImportPack(node);
+    barTop.appendChild(btnImport);
+  }
 
   body.appendChild(barTop);
 
-  // 两栏布局
+  const previewBar = previewWrap ? h("div", "h3d-plan-bar") : null;
+  let previewBody = null;
+  if (previewWrap && previewBar) {
+    previewBar.appendChild(h("span", "h3d-plan-bar-lb", "查看选中分镜的成片或首帧参考图"));
+    const btnBackScript = h("button", "h3d-btn", "返回剧本");
+    btnBackScript.type = "button";
+    btnBackScript.onclick = () => state.navigate && state.navigate("script");
+    previewBar.appendChild(btnBackScript);
+    previewBody = h("div", "h3d-plan-inline is-standalone");
+    previewBody.appendChild(previewBar);
+    previewWrap.bd.appendChild(previewBody);
+  }
+
+  // 左栏只负责提示词编辑；预览独立到渲染页，避免两个页签复刻同一块复合面板。
   const grid = h("div", "h3d-plan-grid");
 
   // ===== 左栏：分镜提示词（整段六段式实时编辑） =====
@@ -7104,11 +8025,20 @@ function buildPlanPanel(node, state) {
   const modeBar = h("div", "h3d-lang-tabs");
   const modePack = h("button", "h3d-lang-tab is-active", "写回PACK");
   const modeOv = h("button", "h3d-lang-tab", "覆盖Parser");
+  const modeClear = h("button", "h3d-lang-tab", "清覆盖");
   modePack.title = "编辑后重拼整份 PACK，写回外侧 PACK 文本框（所见即所得，默认）";
   modeOv.title = "编辑后写入 H3PromptPackParser 的 pack_override —— 不改原文，"
     + "execute 优先读它；适合只想临时试提示词、不想动源文本框的场合";
+  modeClear.title = "把「PACK覆盖(内部)」清空，让面板与节点都回到 ①-A 的源 PACK。"
+    + "编辑器只剩最后一段配乐、正文显示 0 词时，先点这个。";
+  modeClear.onclick = () => {
+    h3WritePackOverride("");
+    modeClear.textContent = "已清覆盖";
+    setTimeout(() => { try { modeClear.textContent = "清覆盖"; } catch (e) {} }, 1200);
+  };
   modeBar.appendChild(modePack);
   modeBar.appendChild(modeOv);
+  modeBar.appendChild(modeClear);
   const applyMode = () => {
     modePack.classList.toggle("is-active", state.writeMode !== "override");
     modeOv.classList.toggle("is-active", state.writeMode === "override");
@@ -7188,7 +8118,7 @@ function buildPlanPanel(node, state) {
     if (editorLoaded.seg !== idx || editorLoaded.lang !== edLang) return;
     if (editorLoaded.fromFallback) return;
     const body = editorEls[edLang].value;
-    const packText = state.packText();
+    const packText = h3EffectivePackText(state);
     if (!packText) return;
     // 内容没真变就不写（用户只是聚焦/失焦、或改回原样），避免误标「已改」。
     const current = h3ExtractSegBlock(packText, seg.id, edLang, h3SegPackRange(seg));
@@ -7211,10 +8141,7 @@ function buildPlanPanel(node, state) {
     }
   }
 
-  // ===== 右栏：分镜预览 =====
-  // ===== 右栏：分镜预览（仅 H3Director） =====
-  // parser 节点不渲染，没有视频 / 首帧可预览，所以右栏整块不建 —— 让「剧本转换
-  // 分镜后的完整提示词」独占整行，展示空间更宽。
+  // ===== 分镜预览（仅 H3Director，独立到渲染页） =====
   const showPreview = !parserMode;
   let cardPrev = null, hdPrev = null, whoPrev = null, bdPrev = null;
   if (showPreview) {
@@ -7229,12 +8156,14 @@ function buildPlanPanel(node, state) {
     bdPrev = h("div", "h3d-plan-bd is-empty");
     bdPrev.textContent = "选中分镜后这里会显示对应视频 / 首帧。";
     cardPrev.appendChild(bdPrev);
-    grid.appendChild(cardPrev);
   }
 
   body.appendChild(grid);
-  // 折叠交给「8 分镜时间线」的 collapsible —— 这里不能再挂一次，
-  // 否则点时间线标题只会收起轨道、这块还留着。
+  if (previewBody && cardPrev) {
+    const previewGrid = h("div", "h3d-plan-grid");
+    previewGrid.appendChild(cardPrev);
+    previewBody.appendChild(previewGrid);
+  }
 
   // 占位图查找：本段引用的槽位 → 该 slot 上挂的参考图
   // ★ 第 19 轮：与时间线那处 refThumbFor **口径完全一致**（两处不在同一闭包，
@@ -7352,7 +8281,8 @@ function buildPlanPanel(node, state) {
     ["en", "zh"].forEach((lang) => {
       const ta = editorEls[lang];
       if (!ta) return;
-      let block = h3ExtractSegBlock(state.packText(), seg.id, lang, h3SegPackRange(seg));
+      let block = h3ExtractSegBlock(h3EffectivePackText(state), seg.id, lang,
+                                    h3SegPackRange(seg));
       let fromFallback = false;
       if (!block) {
         // 兜底：PACK 里切不到该语言版块时，用后端解析出的字段拼；
@@ -7395,14 +8325,17 @@ function buildPlanPanel(node, state) {
        现在转红并说明原因；详情看「剧本 PACK」版块那条红字诊断。 */
     const stEl = hdPrompt.querySelector(".stat");
     if (words === 0) {
-      stEl.textContent = "⚠ " + words + " 词 · " + pics + " 图 · 正文为空";
+      const noSrc = !String((state.packText && state.packText()) || "").trim();
+      const hasOv = !!String(h3ParseArgs().pack_override || "").trim();
+      stEl.textContent = "⚠ " + words + " 词 · " + pics + " 图 · 正文为空"
+        + (noSrc ? "（①-A 剧本框为空）" : "")
+        + (hasOv ? "（来自「PACK覆盖」）" : "");
       stEl.className = "stat is-bad";
-      stEl.title = "本段在 PACK 里没解析到正文，渲染出来会是一段默认运镜。\n"
-        + "常见原因：\n"
-        + "1) 工作流 JSON 里 PACK 存了两份（widgets_values /\n"
-        + "   widgets_values_named），加载到了被清空的那一侧；\n"
-        + "2) 这份 PACK 根本没有该语言版块（如只有中文版）。\n"
-        + "对照上方「剧本 PACK」版块的红字诊断。";
+      stEl.title = "本段没解析到正文。先看两种最常见状态：\n"
+        + "① ①-A 剧本框为空 → 把 PACK 粘回去；\n"
+        + "② 正在读「PACK覆盖(内部)」的旧稿 → 点上面的「清覆盖」。\n"
+        + "上述都排除后，再看工作流 JSON 里 widgets_values 与\n"
+        + "widgets_values_named 是否一致（加载到了被清空的一侧）。";
     } else {
       stEl.textContent = words + " 词 · " + pics + " 图";
       stEl.className = "stat";
@@ -7451,13 +8384,13 @@ function buildPlanPanel(node, state) {
         bPlay.onclick = (e) => { e.stopPropagation(); window.open(url, "_blank"); };
         const bRe = h("button", "pact", "↻ 重渲");
         bRe.title = "只重渲第 " + idx + " 段（首尾锚定，前段复用缓存）";
-        bRe.onclick = (e) => { e.stopPropagation(); repairSegment(idx); };
+        bRe.onclick = (e) => { e.stopPropagation(); if (state.repairSegment) state.repairSegment(idx); };
         acts.appendChild(bPlay);
         acts.appendChild(bRe);
       } else {
         const bRe = h("button", "pact is-play", "↻ 渲染本段");
         bRe.title = "只渲染第 " + idx + " 段（首尾锚定，前段复用缓存）";
-        bRe.onclick = (e) => { e.stopPropagation(); repairSegment(idx); };
+        bRe.onclick = (e) => { e.stopPropagation(); if (state.repairSegment) state.repairSegment(idx); };
         acts.appendChild(bRe);
       }
       veil.appendChild(top);
@@ -7515,7 +8448,7 @@ function buildPlanPanel(node, state) {
       const phSrc = refThumbFor(seg);
       if (phSrc) phImg.src = phSrc;
       const ic = h("div", "lb", "▶");
-      ic.style.cssText = "font-size:18px;color:#4fff8f;opacity:.6;";
+      ic.style.cssText = "font-size:18px;color:#30d158;opacity:.6;";
       const lb = h("div", "lb", "未渲染 · 显示首帧参考图");
       row.appendChild(ic);
       row.appendChild(lb);
@@ -7559,11 +8492,16 @@ function buildPlanPanel(node, state) {
   function render() {
     // 语言标签可用性先对齐（PACK 换过之后 has_en / has_zh 可能变）
     syncLangTabs();
+    const segs = state.segments() || [];
     let idx = state.planSelectedIndex || 0;
+    if (idx > segs.length) {
+      idx = segs.length;
+      state.planSelectedIndex = idx;
+    }
     // idx = 0 表示"未选"，>0 是真正选中的段号。
     // parser 上没有时间线跟随，PACK 一解析出来就默认展示第 1 段，
     // 免得「完整分镜提示词」区一直空着等用户点（Director 保持未选语义不变）。
-    if (idx === 0 && parserMode && (state.segments() || []).length > 0) {
+    if (idx === 0 && parserMode && segs.length > 0) {
       idx = 1;
       state.planSelectedIndex = 1;
     }
@@ -7571,10 +8509,18 @@ function buildPlanPanel(node, state) {
     setPrompt(idx);
     setPreview(idx);
     applySelection();
-    // ★ 内容一变就得重贴节点高度，否则 legacy 下 DOM widget 容器会停在
-    //   上一次量出来的旧高度上 —— 实测差 16 CSS px（屏幕上 ~14px），
-    //   面板底部会露出一截没被节点背景包住。
-    //   跟 buildPackPanel 解析完调 refit(node) 是同一个道理。
+    const dirty = state.dirtySegs ? state.dirtySegs.size : 0;
+    editorWrap.tag.textContent = segs.length
+      ? (dirty ? "已改 " + dirty + " 段" : segs.length + " 段")
+      : "未解析";
+    editorWrap.tag.className = "h3d-tag "
+      + (segs.length ? (dirty ? "is-warn" : "is-ok") : "");
+    if (btnGoRender) btnGoRender.disabled = !segs.length;
+    if (previewWrap) {
+      previewWrap.tag.textContent = idx > 0 && segs[idx - 1]
+        ? String(segs[idx - 1].id || ("S" + idx)) : "未选";
+      previewWrap.tag.className = "h3d-tag " + (idx > 0 ? "is-ok" : "");
+    }
     refit(node);
   }
 
@@ -7610,12 +8556,18 @@ function buildPlanPanel(node, state) {
   // 初次渲染
   render();
 
-  // 只返回内容块；由 mountPanels 挂进时间线的 bd。
-  return { body, render, select,
-           cleanup: () => {
-             try { api.removeEventListener("h3.director.progress", planProgressHandler); }
-             catch (e) { /* 不支持移除就算了 */ }
-           } };
+  // 剧本页与渲染页共享同一份选中态，但各自只挂载自己的视图。
+  return {
+    editorSec: editorWrap.sec,
+    previewSec: previewWrap ? previewWrap.sec : null,
+    editorBadge: editorWrap.badge,
+    previewBadge: previewWrap ? previewWrap.badge : null,
+    render, select,
+    cleanup: () => {
+      try { api.removeEventListener("h3.director.progress", planProgressHandler); }
+      catch (e) { /* 不支持移除就算了 */ }
+    },
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -7691,7 +8643,7 @@ const DIAG_ENABLED = (() => {
 })();
 
 const diag = { appOk: !!(app && app.registerExtension), graphOk: false,
-               found: 0, mounted: 0, lastErr: "", el: null };
+               found: 0, mounted: 0, drift: 0, lastErr: "", el: null };
 
 function diagRender() {
   const el = diag.el;
@@ -7702,6 +8654,8 @@ function diagRender() {
     "图上 H3Director: " + diag.found + " 个",
     "已挂上面板: " + diag.mounted + " 个",
   ];
+  // v19：面板代理字段与节点 schema 的漂移计数（见 buildWidgetSection）。
+  if (diag.drift > 0) lines.push("schema 漂移字段: " + diag.drift + " 个（console 有名单）");
   if (diag.lastErr) lines.push("最近错误: " + diag.lastErr);
   el.textContent = "";
   // 挂上了就别一直杵在屏幕上：6 秒后自己消失。
@@ -7764,16 +8718,532 @@ function sweep() {
   return diag.found;
 }
 
+/* ------------------------------------------------------------------ */
+/* v20 · Apple 导航壳 + 渲染前体检                                       */
+/* ------------------------------------------------------------------ */
+/** 取体检报告。走 ComfyUI 的 api.fetchApi（同源、带正确 base），没有就用 fetch。 */
+function h3dFetchPreflight(force) {
+  const url = "/h3/preflight" + (force ? "?refresh=1" : "");
+  if (api && typeof api.fetchApi === "function") {
+    return api.fetchApi(url).then((r) => r.json());
+  }
+  return fetch(url).then((r) => r.json());
+}
+
+const H3D_PF_LABEL = { ok: "正常", warn: "注意", error: "错误", unknown: "未知" };
+
+/** 「诊断」版块：与 H3Preflight 节点共用 /h3/preflight 和同一份判定逻辑。 */
+function buildPreflightPanel(node, state) {
+  const sec = h("div", "h3d-sec");
+  const head = sectionHead("•", "渲染前体检");
+  const bd = h("div", "h3d-bd");
+  const actions = h("div", "h3d-pf-actions");
+  const btn = h("button", "h3d-pf-btn", "重新检查");
+  btn.type = "button";
+  actions.appendChild(btn);
+  const note = h("span", "h3d-pf-count", "只读 · 不回传路径 / 会话名");
+  actions.appendChild(note);
+  const rows = h("div", "h3d-pf");
+  bd.appendChild(actions);
+  bd.appendChild(rows);
+  sec.appendChild(head.hd);
+  sec.appendChild(bd);
+  collapsible(node, bd, head.hd);
+
+  let report = null;
+  let busy = false;
+
+  function paint(data) {
+    report = data || report;
+    state.preflightReport = report;
+    rows.textContent = "";
+    if (!report || !Array.isArray(report.checks)) {
+      rows.appendChild(h("div", "h3d-pf-detail", "还没有体检结果，点「重新检查」。"));
+      return;
+    }
+    report.checks.forEach((c) => {
+      const row = h("div", "h3d-pf-row is-" + (c.status || "unknown"));
+      row.appendChild(h("span", "h3d-pf-dot"));
+      const mid = h("div");
+      mid.appendChild(h("div", "h3d-pf-name", c.label || c.id || "检查项"));
+      mid.appendChild(h("div", "h3d-pf-detail",
+        (H3D_PF_LABEL[c.status] || c.status || "") + " · " + (c.detail || "")));
+      if (c.fix) mid.appendChild(h("div", "h3d-pf-fix", "建议：" + c.fix));
+      row.appendChild(mid);
+      row.appendChild(h("span", "h3d-pf-count",
+        H3D_PF_LABEL[c.status] || c.status || ""));
+      rows.appendChild(row);
+    });
+    const env = report.environment || {};
+    rows.appendChild(h("div", "h3d-pf-detail",
+      "环境：Python " + (env.python || "未知") + " · ComfyUI " + (env.comfy || "未知")
+      + " · " + (env.plugin || "")));
+    if (state && state.onPreflight) state.onPreflight(report);
+  }
+
+  async function refresh(force) {
+    if (busy) return;
+    busy = true;
+    btn.disabled = true;
+    btn.textContent = "检查中…";
+    try {
+      const data = await h3dFetchPreflight(!!force);
+      // ★ 点了「重新检查」却拿回缓存，说明 ?refresh=1 没真的生效（服务端 TTL
+      //   或参数名改了）。这种情况下旧结果会顶着"刚检查过"的脸显示 —— 这正是
+      //   /h3/preflight 下发 ``cached`` 的意义，别把它当装饰删掉。
+      if (force && data && data.cached === true) {
+        note.textContent = "· 这次返回的仍是缓存，并未重新检查";
+      } else {
+        note.textContent = "只读 · 不回传路径 / 会话名";
+      }
+      paint(data && data.ok === false && data.report ? data.report
+            : (data && data.report) || null);
+    } catch (err) {
+      paint({ status: "error", environment: {}, checks: [{
+        id: "transport", label: "体检服务", status: "error",
+        detail: (err && err.message) || String(err),
+        fix: "确认 ComfyUI 已重启，且 /h3/preflight 路由注册成功。",
+      }] });
+    } finally {
+      busy = false;
+      btn.disabled = false;
+      btn.textContent = "重新检查";
+    }
+  }
+
+  btn.addEventListener("click", () => refresh(true));
+  refresh(false);                       // 打开面板时自动体检一次（30s 服务端缓存）
+  return {
+    sec, badge: head.badge,
+    render: () => paint(report),
+    refresh: () => refresh(true),
+  };
+}
+
+function buildScriptQcPanel(node, state, pack) {
+  const sec = h("div", "h3d-sec");
+  const head = sectionHead("•", "剧本质检");
+  const bd = h("div", "h3d-bd");
+  const actions = h("div", "h3d-pf-actions");
+  const btn = h("button", "h3d-pf-btn", "重新解析");
+  btn.type = "button";
+  actions.appendChild(btn);
+  actions.appendChild(h("span", "h3d-pf-count", "PACK 问题与自动修复记录"));
+  const rows = h("div", "h3d-pf");
+  bd.appendChild(actions);
+  bd.appendChild(rows);
+  sec.appendChild(head.hd);
+  sec.appendChild(bd);
+  collapsible(node, bd, head.hd);
+
+  function addRow(kind, title, detail) {
+    const row = h("div", "h3d-pf-row is-" + kind);
+    row.appendChild(h("span", "h3d-pf-dot"));
+    const mid = h("div");
+    mid.appendChild(h("div", "h3d-pf-name", title));
+    mid.appendChild(h("div", "h3d-pf-detail", detail));
+    row.appendChild(mid);
+    row.appendChild(h("span", "h3d-pf-count", H3D_PF_LABEL[kind] || kind));
+    rows.appendChild(row);
+  }
+
+  function render() {
+    rows.textContent = "";
+    const data = state.packData;
+    if (!data) {
+      head.tag.textContent = state.packError ? "解析失败" : "未解析";
+      head.tag.className = "h3d-tag " + (state.packError ? "is-bad" : "");
+      addRow(state.packError ? "error" : "unknown", "等待有效 PACK",
+        state.packError || "解析成功后，这里会集中显示剧本问题与自动修复记录。");
+      return;
+    }
+    const issues = h3IssueList(data.issues);
+    const fixes = Array.isArray(data.fixes) ? data.fixes : [];
+    // ★ 头部徽标按后端的 ``fatal`` **分档**，不是"有条目就红、且一律叫注意"：
+    //   实测一份缺 detailed_description 的稿子（1 条阻断 + 4 条提醒）顶着的却是
+    //   "5 项注意"绿色以下——阻断被这个词压平；反过来只有提醒的稿子（源文提示）
+    //   红得像要失败。行已经分红黄了，头部必须说同一件事。
+    const nFatal = issues.filter((it) => it.fatal).length;
+    const nWarn = issues.length - nFatal;
+    head.tag.textContent = state.packError ? "解析失败"
+      : (nFatal ? nFatal + " 项阻断"
+                  + (nWarn ? " · " + nWarn + " 项注意" : "")
+                : (nWarn ? nWarn + " 项注意" : "通过"));
+    head.tag.className = "h3d-tag "
+      + (state.packError || nFatal ? "is-bad" : (nWarn ? "is-warn" : "is-ok"));
+    if (state.packError) addRow("error", "本次解析失败", state.packError);
+    if (!issues.length && !state.packError) {
+      addRow("ok", "未发现阻断问题", "PACK 结构、时长与提示词字段通过当前规则检查。");
+    }
+    // ★ 红/黄由后端的 ``fatal`` 决定（旧写法拿中文子串 test，后端一改措辞就
+    //   全线变黄）。行名带上 ``code``：截图来排查时能直接看出是哪条规则。
+    issues.forEach((item) => {
+      addRow(item.fatal ? "error" : "warn",
+        item.code ? "剧本问题 · " + item.code : "剧本问题", item.text);
+    });
+    fixes.forEach((item) => addRow("ok", "已自动修复", String(item)));
+  }
+
+  btn.addEventListener("click", () => {
+    if (pack && typeof pack.parse === "function") pack.parse();
+  });
+  render();
+  return { sec, badge: head.badge, render };
+}
+
+function buildOverviewPanel(node, state, timeline) {
+  const sec = h("section", "h3d-sec h3d-overview");
+  sec.setAttribute("aria-label", "项目总览");
+  const hero = h("div", "h3d-hero");
+  const eyebrow = h("div", "h3d-eyebrow", "LOCAL MINIMAX H3");
+  const title = h("div", "h3d-hero-title", "未命名项目");
+  const sub = h("div", "h3d-hero-sub", "先连接 PACK 与参考图，再开始连续长镜头渲染。");
+  const badges = h("div", "h3d-badges");
+  hero.appendChild(eyebrow);
+  hero.appendChild(title);
+  hero.appendChild(sub);
+  hero.appendChild(badges);
+  sec.appendChild(hero);
+
+  const metrics = h("div", "h3d-metrics");
+  const metricDefs = [
+    ["shots", "分镜", "—", ""],
+    ["duration", "成片时长", "—", ""],
+    ["canvas", "输出画幅", "—", ""],
+    ["refs", "参考图", "—", ""],
+  ];
+  const metricEls = {};
+  metricDefs.forEach(([key, label, value, note]) => {
+    const card = h("div", "h3d-metric");
+    card.appendChild(h("div", "h3d-metric-k", label));
+    const v = h("div", "h3d-metric-v", value);
+    const n = h("div", "h3d-metric-sub", note);
+    metricEls[key] = { v, n };
+    card.appendChild(v);
+    card.appendChild(n);
+    metrics.appendChild(card);
+  });
+  sec.appendChild(metrics);
+
+  const runCard = h("div", "h3d-card");
+  const runHead = h("div", "h3d-card-hd");
+  runHead.appendChild(h("div", "h3d-card-title", "渲染状态"));
+  const runState = h("span", "h3d-badge is-neutral", "空闲");
+  runHead.appendChild(runState);
+  runCard.appendChild(runHead);
+  const runText = h("div", "h3d-run-text", "等待开始");
+  runCard.appendChild(runText);
+  const progress = h("div", "h3d-progress");
+  progress.setAttribute("role", "progressbar");
+  progress.setAttribute("aria-label", "分镜渲染进度");
+  const progressFill = h("div", "h3d-progress-fill");
+  progress.appendChild(progressFill);
+  runCard.appendChild(progress);
+  const actions = h("div", "h3d-actions");
+  const primary = h("button", "h3d-btn h3d-btn-hero is-primary", "继续渲染");
+  primary.type = "button";
+  const secondary = h("button", "h3d-btn h3d-btn-hero", "编辑分镜");
+  secondary.type = "button";
+  const health = h("button", "h3d-btn h3d-btn-hero", "渲染前检查");
+  health.type = "button";
+  actions.appendChild(primary);
+  actions.appendChild(secondary);
+  actions.appendChild(health);
+  runCard.appendChild(actions);
+  sec.appendChild(runCard);
+
+  const detailGrid = h("div", "h3d-detail-grid");
+  const nextCard = h("div", "h3d-card");
+  nextCard.appendChild(h("div", "h3d-card-title", "下一步"));
+  const nextList = h("div", "h3d-next");
+  nextCard.appendChild(nextList);
+  detailGrid.appendChild(nextCard);
+  const outputCard = h("div", "h3d-card");
+  outputCard.appendChild(h("div", "h3d-card-title", "输出与恢复"));
+  const outputList = h("div", "h3d-output-list");
+  outputCard.appendChild(outputList);
+  const packActions = h("div", "h3d-actions is-compact");
+  const exportBtn = h("button", "h3d-btn", "导出导演包");
+  exportBtn.type = "button";
+  const importBtn = h("button", "h3d-btn", "导入导演包");
+  importBtn.type = "button";
+  packActions.appendChild(exportBtn);
+  packActions.appendChild(importBtn);
+  outputCard.appendChild(packActions);
+  detailGrid.appendChild(outputCard);
+  sec.appendChild(detailGrid);
+
+  function badge(text, kind) {
+    const el = h("span", "h3d-badge is-" + (kind || "neutral"), text);
+    badges.appendChild(el);
+    return el;
+  }
+
+  function navigate(id) {
+    if (state.navigate) state.navigate(id);
+  }
+
+  function addNext(label, detail, view, action) {
+    const row = h("button", "h3d-next-row");
+    row.type = "button";
+    const dot = h("span", "h3d-next-dot");
+    const copy = h("span", "h3d-next-copy");
+    copy.appendChild(h("span", "h3d-next-label", label));
+    copy.appendChild(h("span", "h3d-next-detail", detail));
+    row.appendChild(dot);
+    row.appendChild(copy);
+    row.appendChild(h("span", "h3d-next-arrow", "›"));
+    row.addEventListener("click", () => action ? action() : navigate(view));
+    nextList.appendChild(row);
+  }
+
+  function render() {
+    const pack = state.packData;
+    const header = (pack && pack.header) || {};
+    const segments = state.segments() || [];
+    // ★ project / mode 只住在 pack.header 里（routes._pack_preview 的顶层键是
+    //   header / segments / session_name / issues…，没有平铺的 project、mode）。
+    //   以前写的 `(pack && pack.project)` 恒为 undefined，看着像"两种后端形态都
+    //   兼容"，实际是把兜底顺序排了个 never 在中间。
+    const project = header.project || "未命名项目";
+    title.textContent = project;
+    badges.textContent = "";
+    badge("本地推理", "is-blue");
+    badge(header.mode || "MiniMax H3", "is-neutral");
+    if (state.packError) badge("PACK 待修复", "is-error");
+    else if (segments.length) badge("剧本已就绪", "is-ok");
+
+    let refs = [];
+    try { refs = refSlotImages(node).filter((s) => s.file); } catch (e) { refs = []; }
+    const used = new Set();
+    segments.forEach((s) => (s.pictures || []).forEach((n) => used.add(Number(n))));
+    const missing = [...used].filter((n) => !refs.some((s) => s.slot === n)).sort((a, b) => a - b);
+    const outputLabel = state.outputInfo && state.outputInfo.label;
+    const totalNew = segments.reduce((sum, s) => sum + Number(s.new_seconds || 0), 0);
+    const durationSeconds = Math.max(0, Math.round(totalNew));
+    const duration = totalNew > 0
+      ? String(Math.floor(durationSeconds / 60)).padStart(2, "0") + ":"
+        + String(durationSeconds % 60).padStart(2, "0")
+      : (header.total_duration || "—");
+    metricEls.shots.v.textContent = segments.length ? String(segments.length) : "—";
+    metricEls.shots.n.textContent = segments.length ? "连续分段" : "等待 PACK";
+    metricEls.duration.v.textContent = duration;
+    metricEls.duration.n.textContent = totalNew > 0 ? "不含段间回放" : "新增内容时长";
+    metricEls.canvas.v.textContent = outputLabel || header.aspect || "—";
+    metricEls.canvas.n.textContent = outputLabel ? "实际输出尺寸" : (header.aspect || "跟随上游");
+    metricEls.refs.v.textContent = refs.length + " / " + (used.size || "?");
+    metricEls.refs.n.textContent = missing.length ? "缺 " + missing.join("/") : "已连接槽位";
+    sub.textContent = segments.length
+      ? (header.aspect ? header.aspect + " · " : "") + segments.length + " 个分镜 · 本地 ComfyUI 渲染"
+      : "先连接 PACK 与参考图，再开始连续长镜头渲染。";
+
+    const st = timeline && timeline.getStatus ? timeline.getStatus()
+      : { running: false, done: 0, total: segments.length, text: "空闲" };
+    const total = st.total || segments.length;
+    const done = Math.min(st.done || 0, total || 0);
+    const pct = total > 0 ? Math.round(done * 100 / total) : 0;
+    progressFill.style.width = pct + "%";
+    progress.setAttribute("aria-valuemin", "0");
+    progress.setAttribute("aria-valuemax", String(total || 100));
+    progress.setAttribute("aria-valuenow", String(total ? done : 0));
+    progress.setAttribute("aria-valuetext", total ? done + " / " + total + " 段" : "尚无分镜");
+    runText.textContent = st.text || "等待开始";
+    runState.textContent = st.running ? "渲染中" : (total > 0 && done >= total ? "已完成" : "空闲");
+    runState.className = "h3d-badge " + (st.running ? "is-blue" : (total > 0 && done >= total ? "is-ok" : "is-neutral"));
+    primary.textContent = st.running ? "查看渲染进度"
+      : (!segments.length ? "先编辑 PACK" : (total > 0 && done >= total ? "重新渲染" : "继续渲染"));
+
+    nextList.textContent = "";
+    const pf = state.preflightReport;
+    const counts = (pf && pf.counts) || {};
+    primary.disabled = !!counts.error;
+    primary.title = counts.error
+      ? "请先到「诊断」解决 " + counts.error + " 项渲染前错误"
+      : "按当前断点状态继续渲染";
+    if (state.packError) addNext("修复 PACK 解析", state.packError, "script");
+    else if (!segments.length) addNext("连接并解析 PACK", "剧本是分镜、参考图与时间线的唯一数据源。", "script");
+    if (counts.error) addNext("解决渲染前错误", counts.error + " 项错误会阻止可靠渲染。", "health");
+    else if (counts.warn) addNext("查看渲染前注意", counts.warn + " 项注意需要确认。", "health");
+    if (missing.length) addNext("补齐参考图", "剧本引用了图片 " + missing.join("/") + "。", "setup");
+    if (state.dirtySegs && state.dirtySegs.size) {
+      addNext("重渲已改分镜", state.dirtySegs.size + " 段提示词已修改。", "render",
+        () => timeline && timeline.rerunDirty());
+    }
+    if (!nextList.children.length) addNext("开始连续渲染", "所有必需输入已就绪。", "render",
+      () => timeline && timeline.resume());
+
+    outputList.textContent = "";
+    const rows = [
+      ["引擎", "本地 MiniMax H3"],
+      ["费用", "无云端 API 费用"],
+      ["恢复", "自动保留 manifest 与尾锚"],
+      ["会话", sessionNameForOverview() || "渲染时自动解析"],
+    ];
+    rows.forEach(([k, v]) => {
+      const row = h("div", "h3d-output-row");
+      row.appendChild(h("span", "h3d-output-k", k));
+      row.appendChild(h("span", "h3d-output-v", v));
+      outputList.appendChild(row);
+    });
+  }
+
+  function sessionNameForOverview() {
+    try {
+      const w = findWidget(node, "session_name");
+      if (w && w.value) return String(w.value);
+      const parser = findNodeByClass("H3PromptPackParser");
+      const value = readStr(parser, "session_name", "");
+      if (value) return value;
+      return state.packData && state.packData.session_name || "";
+    } catch (e) { return ""; }
+  }
+
+  primary.addEventListener("click", async () => {
+    const st = timeline && timeline.getStatus ? timeline.getStatus() : null;
+    if (st && st.running) { navigate("render"); return; }
+    if (!state.segments().length) { navigate("script"); return; }
+    if (st && st.total > 0 && st.done >= st.total) await timeline.full();
+    else await timeline.resume();
+  });
+  secondary.addEventListener("click", () => navigate("script"));
+  health.addEventListener("click", () => navigate("health"));
+  exportBtn.addEventListener("click", () => h3ExportPack(node));
+  importBtn.addEventListener("click", () => h3ImportPack(node));
+  render();
+  return { sec, render };
+}
+
+/** 五个任务视图；总览是紧凑项目仪表盘，不再展开所有编辑控件。 */
+const H3D_VIEWS = [
+  { id: "all", label: "总览" },
+  { id: "setup", label: "准备" },
+  { id: "script", label: "剧本" },
+  { id: "render", label: "渲染" },
+  { id: "health", label: "诊断" },
+];
+
+/** 把导航壳插到 root 最前面，返回 { setView, pill }。 */
+function mountAppShell(node, root, sections, groups, state) {
+  const bar = h("div", "h3d-appbar");
+  const titles = h("div", "h3d-appbar-titles");
+  titles.appendChild(h("div", "h3d-appbar-title", "Marquee Director"));
+  titles.appendChild(h("div", "h3d-appbar-sub", "连续长镜头 · 分镜导演台 · v0.1"));
+  const pill = h("button", "h3d-pill is-unknown");
+  pill.type = "button";
+  pill.title = "查看渲染前体检结果";
+  pill.appendChild(h("span", "dot"));
+  pill.appendChild(h("span", "text", "体检 · 未检查"));
+  bar.appendChild(titles);
+  bar.appendChild(pill);
+
+  const seg = h("div", "h3d-seg");
+  seg.setAttribute("role", "tablist");
+  seg.setAttribute("aria-label", "导演台视图");
+  const buttons = {};
+  let panelSeq = 0;
+  sections.forEach((s) => {
+    if (s && !s.id) s.id = "h3d-panel-" + (++panelSeq);
+  });
+  H3D_VIEWS.forEach((v) => {
+    const b = h("button", "", v.label);
+    b.type = "button";
+    b.id = "h3d-tab-" + v.id;
+    b.dataset.view = v.id;
+    b.setAttribute("role", "tab");
+    b.setAttribute("aria-selected", v.id === "all" ? "true" : "false");
+    b.setAttribute("aria-controls", [...(groups[v.id] || [])].map((s) => s.id).join(" "));
+    b.tabIndex = v.id === "all" ? 0 : -1;
+    if (!groups[v.id] || groups[v.id].size === 0) b.hidden = true;
+    seg.appendChild(b);
+    buttons[v.id] = b;
+  });
+
+  function setView(id, focus) {
+    if (!groups[id]) return;
+    state.view = id;
+    Object.keys(buttons).forEach((k) => {
+      const on = k === id;
+      buttons[k].setAttribute("aria-selected", on ? "true" : "false");
+      buttons[k].tabIndex = on ? 0 : -1;
+    });
+    const show = groups[id];
+    sections.forEach((s) => {
+      if (!s) return;
+      const visible = show.has(s);
+      s.hidden = !visible;
+      if (visible) {
+        s.setAttribute("role", "tabpanel");
+        s.setAttribute("aria-labelledby", buttons[id].id);
+      } else {
+        s.removeAttribute("role");
+        s.removeAttribute("aria-labelledby");
+      }
+    });
+    if (focus && buttons[id]) buttons[id].focus();
+    try { if (node.__h3dRelayout) node.__h3dRelayout(); else refit(node); }
+    catch (e) { /* 布局层还没挂上，下次会补 */ }
+  }
+
+  H3D_VIEWS.forEach((v, i) => {
+    buttons[v.id].addEventListener("click", () => setView(v.id));
+    buttons[v.id].addEventListener("keydown", (ev) => {
+      // Apple 的 tablist 操作逻辑：←/→ 切换，Home/End 跳两端。
+      const order = H3D_VIEWS.filter((x) => groups[x.id] && groups[x.id].size > 0);
+      const cur = order.findIndex((x) => x.id === v.id);
+      if (cur < 0) return;
+      let next = -1;
+      if (ev.key === "ArrowRight") next = (cur + 1) % order.length;
+      else if (ev.key === "ArrowLeft") next = (cur - 1 + order.length) % order.length;
+      else if (ev.key === "Home") next = 0;
+      else if (ev.key === "End") next = order.length - 1;
+      if (next >= 0) {
+        ev.preventDefault();
+        const id = order[next].id;
+        setView(id, true);
+      }
+    });
+  });
+  pill.addEventListener("click", () => {
+    if (groups.health && groups.health.size) setView("health");
+  });
+  state.navigate = (id) => setView(id);
+  state.onPreflight = (report) => {
+    const counts = report.counts || {};
+    const st = report.status || "unknown";
+    pill.className = "h3d-pill is-" + st;
+    const text = pill.querySelector(".text");
+    if (text) {
+      text.textContent = st === "ok"
+        ? "体检 · 全部正常"
+        : "体检 · " + (counts.error || 0) + " 错误 / " + (counts.warn || 0) + " 注意";
+    }
+    if (state.onPreflightApplied) state.onPreflightApplied(report);
+  };
+
+  root.insertBefore(seg, root.firstChild);
+  root.insertBefore(bar, root.firstChild);
+  if (!groups.health || groups.health.size === 0) {
+    // parser 节点没有体检版块，藏掉这个页签而不是留一个空页。
+    buttons.health.hidden = true;
+  }
+  return { setView, pill };
+}
+
 /** 把面板装到一个 H3Director 节点上。幂等：装过就不重复装。 */
 function mountPanels(node) {
     if (!node || node.__h3dMounted) return;
     try {
     injectCss();
 
+    let overview = null;
+    let scriptQc = null;
     const state = {
       packData: null,
       classifyRows: [],
       rendered: new Map(),
+      // 段号 → 这段「质检不干净」的标记数组（/h3/session 的 qc 字段）。与
+      // rendered 同生命周期，只在 absorbSession 里整体重建，别在别处往里写。
+      segQc: new Map(),
       // 磁盘上「从 1 开始连续渲完」的段数，来自 /h3/session 的 done 字段。
       // 断点渲染前先问一次，好把"从第几段继续"写在提示里。
       done: 0,
@@ -7843,6 +9313,37 @@ function mountPanels(node) {
       onPack: (d) => {
         state.packData = d;
         state.packError = "";
+        /* ★ 会话名统一：脚本剧本名 + v 序列号（<剧本名>_vN），由后端一处推导。
+           PACK 一解析完就把这个名字同步给「H3 链路设置」和「PACK 解析器」两处
+           session_name 控件 —— 以前链路设置停在 PROJECT_NAME_FIX3、解析器用 v5，
+           Director 每次开工都报"会话名不一致"。目录仍剥回 vN，已渲段照旧命中。 */
+        try {
+          const unified = String((d && d.session_name) || "").trim();
+          if (unified) {
+            ["H3ChainSettings", "H3PromptPackParser"].forEach((cls) => {
+              const n = findNodeByClass(cls);
+              if (n) h3SetWidgetText(n, "session_name", unified);
+            });
+          }
+        } catch (e) { console.warn("[H3 Director] 会话名同步失败", e); }
+        /* ★ 「清覆盖」自动做：pack_override 里留着一份正文被清空的旧稿时，
+           面板和节点都会读它，编辑器只剩最后一段配乐、正文 0 词。
+           后端给了 stale_pack_override 这个机器码；只要 ①-A 源文还在，
+           就自动清空 override 并立刻重解析，不用用户自己找按钮。 */
+        try {
+          const codes = ((d && d.issues) || []).map((i) => i && i.code);
+          const ov = String(h3ParseArgs().pack_override || "");
+          const src = String((state.packText && state.packText()) || "").trim();
+          if (ov && codes.indexOf("stale_pack_override") >= 0) {
+            h3WritePackOverride("");
+            console.warn("[H3 Director] pack_override 里是正文为空的旧稿，已自动清空并重新解析"
+              + (src ? "" : "；①-A 剧本框也是空的，请把 PACK 粘回去"));
+            setTimeout(() => {
+              try { if (pack && pack.parse) pack.parse(); } catch (e) {}
+            }, 60);
+            return;
+          }
+        } catch (e) { /* 自动清理失败不打断面板渲染 */ }
         // 子面板可能构建失败（那时它是个空壳）、parser 上部分面板压根不挂（null），
         // 所以每个都要判空，别让回调把整条链打断。
         // ★ 但**必须打日志**：以前这里的 catch 是空的（`catch (e) {}`），
@@ -7860,7 +9361,10 @@ function mountPanels(node) {
         // 功能规划版块的「分镜提示词」编辑区要从最新解析结果刷新内容
         // （尤其 PACK 被外部/写回接口改过之后），否则显示会陈旧。
         try { plan.render && plan.render(); }
-        catch (e) { console.error("[H3 Director] 功能规划刷新失败：", e); }
+        catch (e) { console.error("[H3 Director] 分镜提示词刷新失败：", e); }
+        try { scriptQc && scriptQc.render && scriptQc.render(); }
+        catch (e) { console.error("[H3 Director] 剧本质检刷新失败：", e); }
+        if (overview) overview.render();
         // PACK 解析完才知道会话名（session_name 控件空着时用它），所以
         // 「已渲染到第几段」必须等这一下再拉 —— 首屏那次 refreshRendered
         // 是在 pack 解析之前跑的，名字还是空串（后端退到 h3_pack），拉回来是空的。
@@ -7885,7 +9389,10 @@ function mountPanels(node) {
         try { refs && refs.render && refs.render(); }
         catch (e) { console.error("[H3 Director] 参考图刷新失败：", e); }
         try { plan.render && plan.render(); }
-        catch (e) { console.error("[H3 Director] 功能规划刷新失败：", e); }
+        catch (e) { console.error("[H3 Director] 分镜提示词刷新失败：", e); }
+        try { scriptQc && scriptQc.render && scriptQc.render(); }
+        catch (e) { console.error("[H3 Director] 剧本质检刷新失败：", e); }
+        if (overview) overview.render();
       },
       onClassify: (rows) => {
         state.classifyRows = rows;
@@ -7960,36 +9467,59 @@ function mountPanels(node) {
     const timeline = parserOnly ? null
       : safePanel("分镜时间线", () => buildTimelinePanel(node, state));
     // 修脸质检：只在 Director 上挂（parser 没有修脸口）。
-    // 位置紧跟时间线 —— 人的操作顺序是「看进度 → 调画质」。
     const faceQc = parserOnly ? null
       : safePanel("修脸质检", () => buildFaceQcPanel(node, state));
-    const plan = safePanel("功能规划", () => buildPlanPanel(node, state));
+    const plan = safePanel("分镜提示词", () => buildPlanPanel(node, state));
+    const editorPanel = plan && plan.editorSec
+      ? { sec: plan.editorSec, badge: plan.editorBadge, render: plan.render }
+      : plan;
+    const previewPanel = plan && plan.previewSec
+      ? { sec: plan.previewSec, badge: plan.previewBadge, render: plan.render }
+      : null;
     // 子面板注册的全局监听器在节点删除时统一清理。
     if (timeline && timeline.cleanup) addCleanup(timeline.cleanup);
     if (plan && plan.cleanup) addCleanup(plan.cleanup);
-    // ★ Director：「功能规划」挂进「分镜时间线」的 bd，受时间线标题折叠控制，
-    //   所以不进 built（不占序号、不另起 .h3d-sec）。
-    // ★ parser：没有时间线版块，给编辑器自己起一个独立 sec 并进 built 拿编号。
-    if (timeline && timeline.bd && plan && plan.body) {
-      timeline.bd.appendChild(plan.body);
-    } else if (plan && plan.body) {
-      const sec = h("div", "h3d-sec");
-      const hd = h("div", "h3d-hd");
-      hd.appendChild(h("span", "h3d-title", "分镜提示词编辑器"));
-      sec.appendChild(hd);
-      const bd = h("div", "h3d-bd");
-      bd.appendChild(plan.body);
-      sec.appendChild(bd);
-      plan.sec = sec;          // 让下面的编号逻辑认到这个版块
-      built.push(plan);
-    }
     // 序号统一在这里发：某个版块因为"这个节点上没这几个参数"被跳过时，
     // 后面的编号会自动顶上来，不会出现 1 / 3 / 4 这种断号。
-    // parser 上不把 pack 加进 built（不显示、不占编号），只当解析触发器用
-    if (!parserOnly) built.push(pack);
-    built.push(output, refs, timeline);
-    // 修脸质检排在时间线之后、编号在 pack/output/refs/timeline 之后。
+    if (!parserOnly) built.push(pack, editorPanel, output, refs, timeline, previewPanel);
+    else built.push(editorPanel);
     if (faceQc) built.push(faceQc);
+
+    /* v21：总览只展示项目仪表盘，编辑控件按任务进入准备/剧本/渲染/诊断。 */
+    const preflight = parserOnly ? null
+      : safePanel("渲染前体检", () => buildPreflightPanel(node, state));
+    scriptQc = parserOnly ? null
+      : safePanel("剧本质检", () => buildScriptQcPanel(node, state, pack));
+    overview = parserOnly ? null
+      : safePanel("项目总览", () => buildOverviewPanel(node, state, timeline));
+    state.onPreflightApplied = () => { if (overview) overview.render(); };
+    const allSections = built.map((p) => p && p.sec).filter(Boolean);
+    if (overview && overview.sec) allSections.push(overview.sec);
+    if (preflight && preflight.sec) allSections.push(preflight.sec);
+    if (scriptQc && scriptQc.sec) allSections.push(scriptQc.sec);
+    const paramSet = new Set((parserOnly ? []
+      : built.slice(0, PARAM_SECTIONS.length)).filter((p) => p && p.sec)
+      .map((p) => p.sec));
+    const setOf = (...items) => new Set(items.filter(Boolean).map((x) => x.sec || x));
+    const groups = {
+      all: setOf(overview),
+      setup: setOf(...paramSet, refs, output),
+      script: setOf(pack, editorPanel),
+      render: setOf(timeline, previewPanel, faceQc),
+      health: setOf(preflight, scriptQc),
+    };
+    if (parserOnly) {
+      groups.script = setOf(editorPanel);
+      groups.setup = new Set();
+      groups.render = new Set();
+      groups.health = new Set();
+    }
+    state.reparse = () => { if (pack && pack.parse) pack.parse(); };
+    state.repairSegment = (idx) => {
+      if (timeline && timeline.repairSegment) timeline.repairSegment(idx);
+    };
+    state.onTimeline = () => { if (overview) overview.render(); };
+
     // 「功能规划」选中态要在时间线缩略图上同步高亮——
     // 时间线 click 也得回头通知 plan，两边都用 state.planSelectedIndex 当真相源。
     // 切段时不要 timeline.render() 整段重建（会重置所有 hover 弹层和 video），
@@ -8006,6 +9536,8 @@ function mountPanels(node) {
       if (!idx || idx <= 0) return;
       state.dirtySegs.add(idx);
       if (timeline && timeline.refreshDirty) timeline.refreshDirty();
+      try { plan.render && plan.render(); } catch (e) {}
+      if (overview) overview.render();
     };
 
     /* ---- 参考图变化「统一监听」：换图 / 断线 / 新接 → 所有用图的地方一起刷 ----
@@ -8044,6 +9576,8 @@ function mountPanels(node) {
       try { refreshTokenViews(); } catch (e) {}                    // 提示词胶囊
       try { if (refs && refs.render) refs.render(); } catch (e) {}  // 参考图卡片
       try { if (timeline && timeline.render) timeline.render(); } catch (e) {}  // 时间线缩略图
+      try { plan.render && plan.render(); } catch (e) {}          // 预览首帧参考图
+      if (overview) overview.render();
     }
     function stopRefWatch() {
       if (_refWatch) { clearInterval(_refWatch); _refWatch = null; }
@@ -8082,14 +9616,24 @@ function mountPanels(node) {
       if (idx && idx > 0) state.dirtySegs.delete(idx);
       else state.dirtySegs.clear();
       if (timeline && timeline.refreshDirty) timeline.refreshDirty();
+      try { plan.render && plan.render(); } catch (e) {}
+      if (overview) overview.render();
     };
     let no = 0;
     built.forEach((p) => {
       if (!p || !p.sec) return;
       no += 1;
       try { if (p.badge) p.badge.textContent = String(no); } catch (e) { /* 降级壳没徽标 */ }
-      root.appendChild(p.sec);
     });
+    // v21：导航壳 + 紧凑总览；其它编辑版块按任务进入。
+    const shell = mountAppShell(node, root, allSections, groups, state);
+    if (overview && overview.sec) root.appendChild(overview.sec);
+    built.forEach((p) => {
+      if (p && p.sec) root.appendChild(p.sec);
+    });
+    if (preflight && preflight.sec) root.appendChild(preflight.sec);
+    if (scriptQc && scriptQc.sec) root.appendChild(scriptQc.sec);
+    shell.setView(parserOnly ? "script" : "all");
     // 参数面板 = built 里前 PARAM_SECTIONS.length 个（可能有个别为 null）。
     // parser 上压根没挂参数版块，直接空数组，别把 pack/plan 误当参数面板重复 render。
     const paramPanels = parserOnly ? []
@@ -8431,12 +9975,14 @@ if (typeof document !== "undefined") {
 }
 
 /* ★ 版本水印 —— 在 DevTools Console 第一行就能看到。
- *   看到 "v2026-09-14-B plan-merge-active" = 新版已生效。
+ *   看到 "v0.1.0 h3-director" = 新版已生效。
  *   看不到 = 浏览器用了缓存，Ctrl+Shift+R 强刷一下。
+ *   ★ 字符串必须与 marquee_director/version.py 的 FRONTEND_WATERMARK 逐字相同
+ *     （tests/test_version_contract.py 会校验，改一处必须改另一处）。
  *   （这行加在 IIFE 外，模块顶层，重复 import 也只会跑一次。） */
 if (typeof console !== "undefined") {
-  console.log("%c[h3-director] v2026-09-14-B plan-merge-active",
-    "color:#4fff8f;font-weight:bold;");
+  console.log("%c[h3-director] v0.1.0 h3-director",
+    "color:#30d158;font-weight:bold;");
 }
 
 /* ------------------------------------------------------------------ */
@@ -8469,10 +10015,23 @@ function h3DirectorNode() {
   return findNodeByClass("H3Director");
 }
 
-/** LoadImage 在节点上的 widget（不同版本可能叫 image / 第一个 widget）。 */
+/** LoadImage 类节点上「装图片文件名」的那个 widget —— 只认 H3_FILE_WIDGET_NAMES。
+ *
+ *  ★ 为什么不再 `|| ws[0]`（2026-12-04）：这条路径是**写**，不是读。老写法在标准
+ *    LoadImage 上碰巧对（它的第一个 widget 就是 image），但只要上游换成别的类，
+ *    `ws[0]` 可能是 frame_rate、seed、甚至一段 prompt —— 导入参考图于是把一个
+ *    文件名**写进完全不相干的控件**。这不在界面上显现，只体现在存档里，等发现时
+ *    工作流已经存盘了。
+ *  ★ 认不出来返回 null：调用方本来就跳过无 widget 的节点。少写一张参考图 =
+ *    面板报"这一槽没填"，可恢复；写坏一个控件 = 工作流坏档，不可恢复。
+ */
 function h3LoadImageWidget(node) {
   const ws = (node && node.widgets) || [];
-  return ws.find((x) => x && x.name === "image") || ws[0] || null;
+  for (const name of H3_FILE_WIDGET_NAMES) {
+    const w = ws.find((x) => x && x.name === name);
+    if (w) return w;
+  }
+  return null;
 }
 
 /** Director 的 ``ref_image_N`` 口 → 上游 LoadImage 的文件名。
@@ -8480,16 +10039,10 @@ function h3LoadImageWidget(node) {
 function h3PackRefSlots(director) {
   const out = {};
   if (!director || !director.inputs || !app || !app.graph) return out;
-  const links = app.graph.links || {};
-  const originId = (link) =>
-    (link.origin_id != null ? link.origin_id : link.origin_slot_node);
   for (const inp of director.inputs) {
     const m = /^ref_images\.ref_image_(\d+)$/.exec(inp.name || "");
-    if (!m || inp.link == null) continue;
-    const link = links[inp.link];
-    if (!link) continue;
-    const src = (typeof app.graph.getNodeById === "function")
-      ? app.graph.getNodeById(originId(link)) : null;
+    if (!m) continue;
+    const src = upstream(director, inp.name);
     if (!src) continue;
     const w = h3LoadImageWidget(src);
     const fn = w && w.value != null ? String(w.value) : "";
@@ -8503,24 +10056,26 @@ function h3PackRefSlots(director) {
 function h3WritePackRefs(slots) {
   const director = h3DirectorNode();
   if (!director || !app || !app.graph) return { written: 0, total: (slots || []).length };
-  const links = app.graph.links || {};
-  const originId = (link) =>
-    (link.origin_id != null ? link.origin_id : link.origin_slot_node);
   const bySlot = {};
   for (const s of slots || []) bySlot[Number(s && s.slot)] = String((s && s.path) || "");
   let written = 0;
   for (const inp of director.inputs || []) {
     const m = /^ref_images\.ref_image_(\d+)$/.exec(inp.name || "");
-    if (!m || inp.link == null) continue;
+    if (!m) continue;
     const path = bySlot[parseInt(m[1], 10) + 1];
     if (!path) continue;
-    const link = links[inp.link];
-    if (!link) continue;
-    const src = (typeof app.graph.getNodeById === "function")
-      ? app.graph.getNodeById(originId(link)) : null;
+    const src = upstream(director, inp.name);
     if (!src) continue;
     const w = h3LoadImageWidget(src);
-    if (!w) continue;
+    if (!w) {
+      // 宁可不写也不瞎写（见 h3LoadImageWidget）。这条必须说出来，否则用户只
+      // 看到"导入完成"，实际那一槽还是旧图 —— 静默失败正是这套面板的老毛病。
+      console.warn("[H3 Director] 槽 %s 的上游节点 %s 上没有 %s 控件（现有：%s），"
+        + "这一张没写入", m[1], (src && src.type) || "?",
+        H3_FILE_WIDGET_NAMES.join("/"),
+        (src.widgets || []).map((x) => x && x.name).join(","));
+      continue;
+    }
     if (String(w.value) !== path) {
       w.value = path;
       if (typeof w.callback === "function") {
@@ -8554,7 +10109,11 @@ async function h3ExportPack(node) {
     const data = await res.json();
     if (!data.ok) throw new Error(data.error || "导出失败");
     const a = document.createElement("a");
-    a.href = "/h3/pack_download?name=" + encodeURIComponent(data.name);
+    // ★ 必须过 api.apiURL：本文件其余请求都走 api.fetchApi（它自己会补
+    //   apiBase），只有这种"给 <a> 当 href"的写法绕过去了。ComfyUI 挂在子路径
+    //   （反代 /comfyui/）下时，根绝对路径会打到站点根，导出按钮点了没反应。
+    const dlPath = "/h3/pack_download?name=" + encodeURIComponent(data.name);
+    a.href = api.apiURL ? api.apiURL(dlPath) : dlPath;
     a.download = data.name;
     document.body.appendChild(a);
     a.click();

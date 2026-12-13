@@ -35,6 +35,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -56,9 +57,21 @@ def check(cond, msg):
         FAIL.append(msg)
 
 
+def touch_seg(path, blob=b"\x00\x00\x00\x18ftypiso6"):
+    """段文件夹具：必须**非空**。
+
+    0 字节的 ``seg_NN.mp4`` 从第 6 轮起按"崩在编码中途留下的壳子"处理 ——
+    ``_session_state`` 不把它算进 ``done``，面板的 doneSet 也跳过它（判据与
+    ``tests/test_api_contract.py`` 的 broken_probe 同一条）。本文件的夹具想表达的
+    是"这一段渲好了"，所以写几个字节进去；空文件在那儿说的是另一件事。
+    """
+    with open(path, "wb") as fh:
+        fh.write(blob)
+
+
 # ---------------------------------------------------------------------------
-# 加载 prompt_pack + routes（routes 要 aiohttp 与 common→torch，离线跑不起，
-# 所以把这两个重依赖换成最小桩，其余代码原样执行）。
+# 加载 prompt_pack + routes（routes 顶层要 aiohttp，离线跑不起，所以把它换成
+# 最小桩，其余代码原样执行；core.log/core.naming 是纯标准库层，不需要桩）。
 # ---------------------------------------------------------------------------
 class _FakeWeb:
     def json_response(self, *a, **k):
@@ -73,20 +86,6 @@ class _FakeAiohttp:
 
     def __init__(self, *a, **k):
         pass
-
-
-class _FakeCommon:
-    @staticmethod
-    def log(msg, *args):
-        pass
-
-    @staticmethod
-    def safe_session_name(*cands):
-        for raw in cands:
-            text = str(raw or "").strip()
-            if text:
-                return text[:60]
-        return "h3_pack"
 
 
 sys.modules.setdefault("aiohttp", _FakeAiohttp())
@@ -106,10 +105,18 @@ routes.__package__ = "marquee_director"
 _pkg = type(sys)("marquee_director")
 _pkg.__path__ = [PKG]
 _pkg.prompt_pack = pp
-_pkg.common = _FakeCommon()
 sys.modules["marquee_director"] = _pkg
 sys.modules["marquee_director.prompt_pack"] = pp
-sys.modules["marquee_director.common"] = _FakeCommon()
+# routes 顶层只要 log 与 safe_session_name。**别再打整个门面的桩**：门面已经把
+# 名字分好类了，桩就该打在真正住人的那一层。log 静默掉（它不是被测对象），
+# naming 用**真模块** —— 只依赖标准库，而"会话名算成哪个目录"恰恰是路由要测的事。
+_core = type(sys)("marquee_director.core")
+_core.__path__ = [os.path.join(PKG, "core")]
+sys.modules["marquee_director.core"] = _core
+_log = type(sys)("marquee_director.core.log")
+_log.log = _log.warn = lambda *a, **k: None
+sys.modules["marquee_director.core.log"] = _log
+_core.log = _log
 rd_loader.exec_module(routes)
 
 
@@ -194,10 +201,30 @@ check(len(base["segments"]) == 2, "基线应解出 2 段，实得 %d" % len(base
 # 标尺/段块的宽度口径。★ 权威值是 gen_seconds，**不是** new+handoff：
 #   段头漏写 "+1.6" 时解析层会给接续段补一个 1.625s 的段首回放窗，它进
 #   gen_seconds 却不进 handoff_seconds。恒等式是 gen == new + replay_in。
-for s in base["segments"]:
-    check(abs(s["gen_seconds"] - (s["new_seconds"] + s["replay_in"])) < 1e-6,
-          "%s: gen_seconds(%.3f) 必须等于 new+replay_in(%.3f)"
-          % (s["id"], s["gen_seconds"], s["new_seconds"] + s["replay_in"]))
+#   ★ replay_in 从 2026-12-04 起**不再下发**（面板读的是 gen_seconds，没人读它），
+#     所以这里从解析层取它 —— 恒等式照旧成立，而且钉的是"面板拿到的 gen 与
+#     解析层算的窗一致"这一层，比读 payload 里那份副本更硬。
+def replay_windows(text, **kw):
+    segs, _, _ = routes.pp.parse_pack(text, **kw)
+    return [float(x.get("replay_in") or 0.0) for x in segs]
+
+
+def check_gen_identity(res, text, tag="", **kw):
+    rep = replay_windows(text, language=kw.get("language") or "en",
+                         default_duration=kw.get("default_duration") or 11.0,
+                         auto_fix=bool(kw.get("auto_fix", True)))
+    check(len(rep) == len(res["segments"]),
+          "%s: 解析层 %d 段 vs payload %d 段 —— 两侧不同源，恒等式无从谈起"
+          % (tag, len(rep), len(res["segments"])))
+    for i, s in enumerate(res["segments"]):
+        r = rep[i] if i < len(rep) else 0.0
+        check(abs(s["gen_seconds"] - (s["new_seconds"] + r)) < 1e-6,
+              "%s %s: gen_seconds(%.3f) 必须等于 new+replay_in(%.3f)"
+              % (tag, s["id"], s["gen_seconds"], s["new_seconds"] + r))
+    return rep
+
+
+check_gen_identity(base, PACK)
 
 # 段头写了时长 → default_duration 不该改变结果（它是"缺省"值）
 same = routes._pack_preview(PACK, "sess", default_duration=5.0)
@@ -205,25 +232,26 @@ check(durs(same) == durs(base),
       "段头写了时长时 default_duration 不该改变段长（%s vs %s）"
       % (durs(same), durs(base)))
 
-# 段头没写时长 → default_duration 必须是唯一来源，改它就得改段长
-d11 = routes._pack_preview(PACK_NO_DUR, "sess", default_duration=11.0)
-d5 = routes._pack_preview(PACK_NO_DUR, "sess", default_duration=5.0)
+# 段头没写时长 → default_duration 必须是唯一来源，改它就得改段长。
+# ★ 这三条钉的是「预览照控件原样解析」：normalize=False（关掉自动转化）。
+#   开着 normalize 时节点会先把段头补成 `11s+1.6=12.6`，"漏写 +1.6" 的前提
+#   本身就不成立了 —— 那是另一条链路，不该混在这里测。
+d11 = routes._pack_preview(PACK_NO_DUR, "sess", default_duration=11.0, normalize=False)
+d5 = routes._pack_preview(PACK_NO_DUR, "sess", default_duration=5.0, normalize=False)
 check(durs(d11) != durs(d5),
       "段头没写时长时 default_duration 必须生效（dd=11 %s vs dd=5 %s）"
       % (durs(d11), durs(d5)))
 # 具体秒数由双网格吸附决定（chain_seconds：17k+5 帧 ∩ 3 的倍数），不是 dd 原值
 # —— 11.0 会被抬到 12.25。这里只钉死标尺真正依赖的那两条不变量。
-for tag, res in (("dd=11", d11), ("dd=5", d5)):
-    for s in res["segments"]:
-        check(abs(s["gen_seconds"] - (s["new_seconds"] + s["replay_in"])) < 1e-6,
-              "%s %s: gen_seconds 必须等于 new+replay_in（标尺宽度口径）" % (tag, s["id"]))
+for tag, res, dd in (("dd=11", d11, 11.0), ("dd=5", d5, 5.0)):
+    rep = check_gen_identity(res, PACK_NO_DUR, tag, default_duration=dd)
     # ★ 回归钉：段头没写 "+1.6" 时，new+handoff 会比真实段长少一个回放窗
     #   （实测 dd=11 的 S02：new+handoff=12.750 而 gen=14.375，差 1.625s）。
     #   前端标尺必须用 gen_seconds，否则每一格都比它下方的缩略图短 1.625s。
     s2 = res["segments"][1]
-    check(s2["replay_in"] > 0 and abs(s2["handoff_seconds"]) < 1e-6,
+    check(rep[1] > 0 and abs(s2["handoff_seconds"]) < 1e-6,
           "%s S02: 段头漏写 +1.6 → replay_in 补齐(%.3f)而 handoff 仍是 0"
-          % (tag, s2["replay_in"]))
+          % (tag, rep[1]))
     check(s2["gen_seconds"] > s2["new_seconds"] + s2["handoff_seconds"] + 1e-6,
           "%s S02: new+handoff 确实少算了一个回放窗（gen=%.3f > new+ho=%.3f）"
           % (tag, s2["gen_seconds"], s2["new_seconds"] + s2["handoff_seconds"]))
@@ -236,9 +264,9 @@ check(routes._preview_primary_lang("auto") == "en", "language=auto → 主侧 en
 check(routes._preview_primary_lang("英文版") == "en", "language=英文版 → 主侧 en")
 check(routes._preview_primary_lang("中文版") == "zh", "language=中文版 → 主侧 zh")
 check(routes._preview_primary_lang("zh") == "zh", "language=zh → 主侧 zh")
-check(routes._pack_preview(PACK, "sess", language="中文版")["primary_lang"] == "zh",
+check(routes._pack_preview(PACK, "sess", language="中文版")["debug"]["primary_lang"] == "zh",
       "预览响应里要报出 primary_lang=zh")
-check(routes._pack_preview(PACK, "sess")["primary_lang"] == "en",
+check(routes._pack_preview(PACK, "sess")["debug"]["primary_lang"] == "en",
       "不传 language 时默认主侧 en（与旧行为一致）")
 
 # pack_override：非空且像 PACK → 代替 pack_text（与节点 execute 同口径）
@@ -247,8 +275,8 @@ check(routes._pack_preview(PACK, "sess")["primary_lang"] == "en",
 ov = PACK.replace("########## S01 / 8.000s / EN ##########",
                   "########## S01 / 12.250s / EN ##########")
 r_ov = routes._pack_preview(PACK, "sess", pack_override=ov)
-check(r_ov.get("pack_source") == "pack_override",
-      "override 生效时 pack_source 应为 pack_override，实得 %r" % r_ov.get("pack_source"))
+check(r_ov.get("debug", {}).get("pack_source") == "pack_override",
+      "override 生效时 pack_source 应为 pack_override，实得 %r" % r_ov.get("debug", {}).get("pack_source"))
 check(abs(r_ov["segments"][0]["gen_seconds"] - 12.25) < 1e-6,
       "override 的段长应被采用（12.25s），实得 %.3f —— 说明面板画的还是源文"
       % r_ov["segments"][0]["gen_seconds"])
@@ -259,7 +287,7 @@ check(abs(base["segments"][0]["gen_seconds"] - 8.0) < 1e-6,
 # widgets_values 位置错位会把 on_issue 的 "warn" 塞进 pack_override ——
 # 守卫必须拦下，否则整块面板报「没有解析到任何分镜」。
 r_bad = routes._pack_preview(PACK, "sess", pack_override="warn")
-check(r_bad.get("pack_source") == "pack_text",
+check(r_bad.get("debug", {}).get("pack_source") == "pack_text",
       'pack_override="warn" 应被守卫拦下、退回 pack_text')
 check(len(r_bad["segments"]) == 2,
       'pack_override="warn" 时仍应解出 2 段，实得 %d' % len(r_bad["segments"]))
@@ -290,7 +318,7 @@ check(durs(routes._cached_preview(PACK_NO_DUR, "sess", default_duration=5.0)) ==
 routes._preview_cache.clear()
 o1 = routes._cached_preview(PACK, "sess")
 o2 = routes._cached_preview(PACK, "sess", pack_override=ov)
-check(o1.get("pack_source") != o2.get("pack_source"),
+check(o1.get("debug", {}).get("pack_source") != o2.get("debug", {}).get("pack_source"),
       "pack_override 必须参与缓存键（否则带 override 的调用会命中无 override 的结果）")
 
 # 返回值仍是副本：调用方就地改不能污染缓存
@@ -305,7 +333,7 @@ check(after["segments"][0]["gen_seconds"] != -1, "缓存返回值必须是副本
 tmp = tempfile.mkdtemp()
 try:
     os.makedirs(os.path.join(tmp, "剧本A", "EP02v3"))
-    open(os.path.join(tmp, "剧本A", "EP02v3", "seg_01.mp4"), "w").close()
+    touch_seg(os.path.join(tmp, "剧本A", "EP02v3", "seg_01.mp4"))
     os.makedirs(os.path.join(tmp, "剧本B", "r1"))
     # 刚开始渲、一段都还没落盘的新会话：目录是空的，也必须认得出来是会话目录
     os.makedirs(os.path.join(tmp, "剧本C", "r1"))
@@ -352,7 +380,7 @@ finally:
 # 找不到目录时 _session_state 必须如实报错，而不是拿别的会话顶上
 st = routes._session_state("绝无此会话_zzz")
 check(st.get("ok") is False, "会话找不到时 _session_state 应 ok=False")
-check("looked_in" in st, "会话找不到时要报出找过哪些根目录")
+check(st.get("debug", {}).get("looked_in"), "会话找不到时要报出找过哪些根目录")
 
 # ===========================================================================
 # 4) 段数漂移判据：渲到一半停下 ≠ PACK 改过
@@ -367,7 +395,7 @@ try:
             os.remove(os.path.join(sess, f))
         recs = []
         for i in range(1, n + 1):
-            open(os.path.join(sess, "seg_%02d.mp4" % i), "w").close()
+            touch_seg(os.path.join(sess, "seg_%02d.mp4" % i))
             recs.append({"index": i - 1, "seconds": 12.25, "key": "k%d" % i})
         if manifest_seconds:
             with open(os.path.join(sess, "manifest.json"), "w",
@@ -395,8 +423,8 @@ try:
     # 磁盘段号缺号（有 seg_01、seg_03，没有 seg_02）：done < disk_count —— 真漂移
     for f in os.listdir(sess):
         os.remove(os.path.join(sess, f))
-    open(os.path.join(sess, "seg_01.mp4"), "w").close()
-    open(os.path.join(sess, "seg_03.mp4"), "w").close()
+    touch_seg(os.path.join(sess, "seg_01.mp4"))
+    touch_seg(os.path.join(sess, "seg_03.mp4"))
     st3 = routes._session_state("r1", 9)
     check(st3.get("done") == 1 and st3.get("disk_count") == 2,
           "缺号会话应读到 done=1 / disk=2，实得 %s/%s"
@@ -434,6 +462,36 @@ finally:
     except NameError:
         pass
     shutil.rmtree(tmp2, ignore_errors=True)
+
+# ★ 2026-12-09：预览与节点同源 —— normalize 开时面板必须解析规范化文本，
+#   并把那份文本下发给编辑器（切段/写回都靠它），关时保持原始行为。
+_n_on = routes._pack_preview(PACK_NO_DUR, "sess", normalize=True)
+_n_off = routes._pack_preview(PACK_NO_DUR, "sess", normalize=False)
+check(_n_off["effective_text"] == PACK_NO_DUR,
+      "normalize=False 时预览必须原样解析 ①-A 源文")
+check(_n_on["effective_text"] != PACK_NO_DUR
+      and "########## S01" in _n_on["effective_text"],
+      "normalize=True 时预览应解析补好段标题的规范 PACK，并下发 effective_text")
+check(len(_n_on["segments"]) == len(_n_off["segments"]),
+      "同源规范化不应改变段数（只改形态/格式）")
+
+# ★ 2026-12-09：会话名统一为「剧本名 + v 序列号」。
+#   目录仍剥回 vN —— 换名字不能让已渲段换目录、全量重渲。
+_sess_mod = importlib.import_module("marquee_director.session")
+_script = "口径回归剧本"
+_u = _sess_mod.derive_session_name(_script, "v5")
+check(_u == _script + "_v5", "v5 应统一成 剧本名_v5，实际 %r" % _u)
+_auto = _sess_mod.derive_session_name(_script, "PROJECT_NAME_FIX3")
+check(bool(re.match(r"^%s_v\d+$" % re.escape(_script), _auto)),
+      "占位名应自动取 剧本名_vN，实际 %r" % _auto)
+check(_sess_mod.derive_session_name(_script, "我的版本") == "我的版本",
+      "真·自定义名必须原样尊重")
+_d, _se, _sv = _sess_mod.resolve_session_dir(_u, script=_script)
+check(_sv == "v5" and _se == _script,
+      "统一名必须剥回原目录 <剧本>/v5，实际 %r / %r" % (_se, _sv))
+_pv_sess = routes._pack_preview(PACK, "v5")["session_name"]
+check(_pv_sess == _sess_mod.derive_session_name("口径回归", "v5"),
+      "预览会话名必须与节点同一套推导，实际 %r" % _pv_sess)
 
 # ===========================================================================
 print("=" * 62)

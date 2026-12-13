@@ -27,16 +27,461 @@ from comfy_api.util import VideoCodec, VideoComponents, VideoContainer
 
 from . import audio_master
 from . import frames_cache
-from .common import FPS, log, warn
+from .core.grid import FPS
+from .core.env import (
+    env_float,
+    env_int,
+)
+from .core.log import (
+    log,
+    warn,
+)
 
 SEGMENT_CRF = 10.0
 
 # ---------------------------------------------------------------------------
+# H.264 编码：短 GOP + 无 B 帧，堵住拼接处的 16×16 小方块花屏
+# ---------------------------------------------------------------------------
+#: ComfyUI 自带的 ``VideoFromComponents.save_to`` 用 libx264 的**默认值**：
+#: keyint=250、bframes=3。8 秒段（192 帧）往往只有段首一个 IDR，拼接处的
+#: 快速运动 / 硬切只能靠 P/B 帧预测；参考帧一旦对不上，解码出来的就是
+#: 16×16 的宏块花屏 —— 正是"渲染输出视频里的小方块"。
+#:
+#: 这里在本包内自己编码：每 ``fps`` 帧一个 IDR、默认关掉 B 帧、显式打上
+#: BT.709 / MPEG（limited）颜色标记。**不碰 comfy_api 源码** —— Desktop 更新
+#: 会把 core 文件还原（见 __init__.py 里 TE 预取 shim 的同款理由）。
+#: 编码参数可用环境变量覆盖；0 / 负数表示回到上游默认值。
+#:
+#: ★ 一律走 :func:`core.env.env_int` / :func:`core.env.env_float`：这些求值发生在
+#:   **import 期**，`MARQUEE_H264_GOP=abc` 用裸 ``int()`` 会让整个节点包 import
+#:   失败（ComfyUI 只报一句 import failed，所有 H3 节点从菜单里消失），而写这个
+#:   变量的人本意只是调一个编码参数。GOP 另外钳到 ``lo=0``：负数进 x264 的
+#:   ``keyint`` 是非法值，会让首次编码抛异常、静默回落到 comfy_api 的长 GOP 路径
+#:   —— 也就是把这里注释里那条花屏防线整条关掉，还不留日志。
+H264_GOP = env_int("MARQUEE_H264_GOP", 24, lo=0)
+H264_BFRAMES = env_int("MARQUEE_H264_BFRAMES", 0, lo=0, hi=8)
+H264_PRESET = str(os.environ.get("MARQUEE_H264_PRESET") or "medium").strip() or "medium"
+
+#: ---------------------------------------------------------------------------
+#: AV1（SVT-AV1）成片档位 —— 2026-12-06 第 29 轮，实测出来的三个数
+#: ---------------------------------------------------------------------------
+#: 本机 PyAV 19.0.2 / libavcodec 63.1.102 的编码器实测（``av1_probe.py``）：
+#:   ``libsvtav1`` ✅（``av1`` 是它的别名）、``av1_nvenc`` ✅、
+#:   ``libaom-av1`` ❌ 没有、``rav1e`` ❌ 没有。
+#:   → 所以本包只认 SVT-AV1，抄上游"libaom 更高画质"的攻略在这台机器上会直接崩。
+#:   ``yuv420p10le`` 在 MP4 / WebM / MKV 三种容器都能写、都能读回来。
+#:   私有选项里**只有 ``g`` 真的改变关键帧数**（``keyint_min``/``sc_threshold``/
+#:   ``bf`` 单独传不报错也不改变观测结果）；``b=``（码率模式）会让
+#:   ``avcodec_open2`` 直接返回 EINVAL —— 所以 CRF-only，别给码率上限。
+#:   preset 的耗时差是真实的：48 帧 256×144 上 preset 0 = 8.9 s、6 = 0.31 s、
+#:   12 = 0.13 s，而 crf 22 下 12 反而比 8 更大更糊。**0 是给"不在乎时间"的
+#:   母带用的，不是给 8GB 笔记本的**（那条链的墙钟被 70 分钟的 VAE 解码支配，
+#:   但 CPU 慢档还要搬运 38 GB 权重）。
+#: CRF 14：暗场带状的止损点。第 28 轮实测成片 Y 只有 16--46（只用了 13.7% 量程），
+#: 8-bit + CRF14 在这种平坦斜坡上必然出带状；10-bit 把同一斜坡摊到 4 倍码字上。
+#: ★ 10-bit 的 CRF 比 8-bit **更激进**（同样数值下量化误差更大，AOM 的 AV1 比特流
+#:   工具页明确写了这点），所以从 8-bit 的"透明档 15--17"往下取到 14。
+#: 覆盖口径：面板「成片画质」的 crf 优先；否则 ``MARQUEE_AV1_CRF``。
+AV1_CRF = env_float("MARQUEE_AV1_CRF", 14.0, lo=0.0, hi=63.0)
+#: preset 6 = SVT 的"平衡"档，也是 ComfyUI 核心 SaveWEBM 自己选的那个数
+#: （comfy_extras/nodes_video.py:62 ``stream.options["preset"] = "6"``）。
+#: 0--4 在 1080p 级别会慢到不像同一条链，12 明显更糊（见上面的实测）。
+AV1_PRESET = env_int("MARQUEE_AV1_PRESET", 6, lo=0, hi=12)
+
+#: 成片原本是 crf14。降到 10 与段缓存同档，少一代量化；仍可用 Director 的
+#: 「成片画质」控件或 MARQUEE_JOIN_CRF 覆盖。
+FILM_CRF = env_float("MARQUEE_JOIN_CRF", 10.0, lo=0.0, hi=51.0)
+
+#: BT.709 non-constant luminance，与 comfy_api 的 set_video_color_properties 同值。
+_BT709_NCL = 1
+
+#: 段缓存 / 成片的 AAC 码率（kbps）。**0 = 回到 libavcodec 的默认 128 kbps。**
+#:
+#: ★ 2026-12-06（第 22 轮）：整条交付链上音轨一直是最细的那一根 —— 视频是
+#:   CRF 10 / 7--8 Mbps，音轨却是 ``add_stream("aac", ...)`` 不带 ``bit_rate``
+#:   时 libavcodec 自己挑的 **128 kbps @ 32 kHz 立体声**。实测盘上的
+#:   ``seg_01.mp4`` 就是 129012 bps、``seg_02.mp4`` 是 128745 bps。
+#:   32 kHz 下 128 kbps 折合每样本每声道约 2 bit：对白齿音、镲片、低频冲击
+#:   都在这里先糊一层，而这一步的损失在拼接/母带之后**再也补不回来**
+#:   （母带是浮点，编码器是有损终态）。
+#:   192 kbps 折合约 3 bit/样本/声道，是 32 kHz AAC-LC 的常见透明档；文件只
+#:   多约 0.8 MB / 10 秒，相对 7 Mbps 的视频流是 1% 量级。
+#:
+#: ★ 只影响**新编码的段与成片**：已渲好的段文件一个字节都不动，也不需要重渲
+#:   —— 缓存键里没有音频码率这一项（它是编码器参数，不是渲染输入）。
+#:   想要旧行为：``MARQUEE_AAC_KBPS=0``。
+AAC_KBPS = env_int("MARQUEE_AAC_KBPS", 192, lo=0, hi=512)
+
+
+def _encode_video(path, images, audio, fps=FPS, crf=SEGMENT_CRF,
+                  gop=None, bframes=None, preset=None,
+                  codec="libx264", ten_bit=None):
+    """把一段 RGB 帧编成 MP4。``codec`` 决定参数表与像素格式，其余口径两条路共用。
+
+    ``images`` 可以是 4-D float tensor，也可以是 ``_StreamedFrames`` 那种只提供
+    ``.shape`` 和迭代的惰性批次 —— 与 ComfyUI ``save_to`` 的依赖面保持一致，
+    所以拼接仍然可以一段一段地喂，不必把整条片子摊进内存。
+
+    失败时抛异常，由调用方决定是否回落到 ``VideoFromComponents.save_to``：
+    成片比编码参数重要，不能因为一个编码器选项让整条链交付不出来。
+    """
+    import av
+    from av.video.reformatter import ColorPrimaries, ColorRange, ColorTrc
+
+    is_av1 = codec in ("libsvtav1", "av1", "av1_nvenc")
+    if ten_bit is None:
+        # ★ 10-bit 只对 AV1 开：实测本机 PyAV 的 libsvtav1 接受 yuv420p10le 且能塞进
+        #   MP4（av1_probe.py，2026-12-06）。开它的理由不是"参数更好看"，而是第 28 轮
+        #   量到的病灶 —— seg_01 的 Y 平面只有 16--46，中间调 28 级，8-bit 量化在
+        #   暗部直接给出可见带状；10-bit 把同一斜坡摊到 4 倍码字上。
+        ten_bit = bool(is_av1)
+    elif bool(ten_bit) and not is_av1:
+        # ★ 第 31 轮订正：原来这句注释写的是"libx264 的 High 档不支持
+        #   yuv420p10le"——**错**，本 PyAV 构建实测编得出来（glass_encode_ab.py，
+        #   2026-12-06）。仍然回落 8-bit 的真实理由是两条：① 10-bit H.264 要
+        #   High10 解码端，手机/网页播放器的兼容性不是我们能一句话保证的交付面；
+        #   ② 量过了 —— 10-bit **没有**把色度高频买回来（成片保留率 0.713 那档
+        #   损失是 4:2:0 子采样本身，不是位深）。要 10-bit 请走 AV1。
+        ten_bit = False
+
+    # 0 = 显式回到 libx264 的 keyint 默认值 250（面板「关键帧间隔」的 0 档）。
+    # ★ 环境变量进来的值也要过同一条规则，否则 ``MARQUEE_H264_GOP=0`` 表示
+    #   「用默认」而 ``gop=0`` 表示「回到 250」，同一个 0 两种含义，短 GOP 这层
+    #   防线会随调用路径漂移。
+    gop = H264_GOP if gop is None else int(gop)
+    gop = 250 if gop <= 0 else gop
+    rate = Fraction(round(float(fps) * 1000), 1000)
+    n = int(images.shape[0])
+    height, width = int(images.shape[1]), int(images.shape[2])
+    pix_fmt = "yuv420p10le" if ten_bit else "yuv420p"
+
+    if is_av1:
+        preset = AV1_PRESET if preset is None else int(preset)
+        crf = AV1_CRF if crf is None else float(crf)
+        options = {
+            "crf": str(crf),
+            # ★ ``preset`` 只对 AV1 传**数字**：它在 SVT-AV1 里是私有编码选项
+            #   （0--12），而在通用 AVOptions 层它是 muxer 的 ``-preset`` 名字，
+            #   给非 AV1 编码器传数字会串到容器那层去。
+            "preset": str(int(preset)),
+            # 实测 ``g`` 是唯一能改变关键帧数的控件（48 帧 + g=24 → 2 个关键帧），
+            # 但 ffmpeg 7/8 的 AV1 封装**不会**像 x264 那样自动抬高 min-keyint，
+            # 只给 ``g`` 有让关键帧变稀的风险 —— 所以 keyint_min 显式钉成同一个值。
+            "g": str(gop),
+            "keyint_min": str(gop),
+        }
+        # ★ 刻意**不传** ``film_grain`` / ``sc_threshold`` / ``log_complexity``：
+        #   实测这三个在 PyAV 19 + libavcodec 63 上"不报错但也不改变任何观测结果"，
+        #   而 PyAV 遇到未知私有选项只打日志、不抛异常（静默生效失败）。
+        #   写进参数表会让人以为调过它。要开 SVT 的私参请走 ``svtav1-params`` 串。
+    else:
+        bframes = H264_BFRAMES if bframes is None else max(0, int(bframes))
+        preset = H264_PRESET if preset is None else str(preset)
+        options = {
+            "crf": str(float(crf)),
+            "preset": preset,
+            "g": str(gop),
+            "keyint_min": str(max(1, gop // 2)),
+            "bf": str(bframes),
+            "sc_threshold": "40",     # 场景切换强制插 IDR，硬切处不靠 P 帧跨过去
+        }
+
+    with av.open(path, "w", format="mp4",
+                 options={"movflags": "use_metadata_tags+faststart"}) as output:
+        stream = output.add_stream(codec, rate=rate)
+        stream.width, stream.height, stream.pix_fmt = width, height, pix_fmt
+        stream.options = options
+        ctx = stream.codec_context
+        ctx.color_primaries = ColorPrimaries.BT709
+        ctx.color_trc = ColorTrc.BT709
+        ctx.colorspace = _BT709_NCL
+        ctx.color_range = ColorRange.MPEG
+
+        # MP4 音轨与上游 save_to 同口径：AAC、源采样率、按帧数截到画面时长。
+        audio_stream = None
+        waveform = None
+        layout = "stereo"
+        sr = 0
+        if isinstance(audio, dict) and audio.get("waveform") is not None:
+            try:
+                sr = int(audio.get("sample_rate") or 0)
+            except (TypeError, ValueError):
+                sr = 0
+            if sr > 0:
+                waveform = audio["waveform"]
+                if hasattr(waveform, "detach"):
+                    waveform = waveform.detach().cpu()
+                if waveform.ndim == 2:
+                    waveform = waveform[None, ...]
+                if waveform.ndim == 3:
+                    waveform = waveform[0]
+                want = math.ceil(sr / float(rate) * n)
+                waveform = waveform[:, :want]
+                layout = {1: "mono", 2: "stereo", 6: "5.1"}.get(
+                    int(waveform.shape[0]), "stereo")
+                audio_stream = output.add_stream("aac", rate=sr, layout=layout)
+                # ★ 不设 bit_rate 时 libavcodec 自己挑 128 kbps（见 AAC_KBPS 注释）。
+                #   设不上就退回默认 —— 码率是锦上添花，不能让整段编码失败。
+                if AAC_KBPS > 0:
+                    try:
+                        audio_stream.codec_context.bit_rate = int(AAC_KBPS) * 1000
+                    except Exception:                        # pragma: no cover
+                        warn("AAC 码率设不上（%d kbps），用编码器默认值", AAC_KBPS)
+
+        for frame in images:
+            rgb = frame[..., :3]
+            if hasattr(rgb, "detach"):
+                rgb = rgb.detach().cpu()
+            if getattr(rgb, "dtype", None) == torch.uint8:
+                img = rgb.numpy() if hasattr(rgb, "numpy") else np.asarray(rgb)
+            else:
+                # ★ **四舍五入，不是截断**：原本直接 ``* 255).byte()``，而
+                #   ``byte()`` 是向零取整。同一批帧、同一个编码器、只改这一行
+                #   （round_probe.py，2026-12-06）：x264 crf10 PSNR 39.73 → 41.30
+                #   dB，SVT-AV1 crf14 43.68 → 44.34 dB，体积几乎不变（x264 两跑
+                #   都是 3.61 MB）。截断给每个像素强加一层 −1 级偏置，编码器把它
+                #   当真实细节去还原，换来的是纯损失。用 ``+ 0.5).floor()`` 不用
+                #   ``round()``：向上取半，与上面那组测量的口径严格一致。
+                img = (rgb.float() * 255 + 0.5).floor().clamp(
+                    0, 255).byte().numpy()
+            img = np.ascontiguousarray(img, dtype=np.uint8)
+            vf = av.VideoFrame.from_ndarray(img, format="rgb24")
+            try:
+                vf = vf.reformat(format=pix_fmt, dst_colorspace=_BT709_NCL)
+            except (TypeError, ValueError):
+                vf = vf.reformat(format=pix_fmt)
+            vf.color_primaries = ColorPrimaries.BT709
+            vf.color_trc = ColorTrc.BT709
+            vf.colorspace = _BT709_NCL
+            vf.color_range = ColorRange.MPEG
+            for packet in stream.encode(vf):
+                output.mux(packet)
+        for packet in stream.encode(None):
+            output.mux(packet)
+
+        if audio_stream is not None:
+            af = av.AudioFrame.from_ndarray(
+                waveform.float().cpu().contiguous().numpy(),
+                format="fltp", layout=layout)
+            af.sample_rate = sr
+            af.pts = 0
+            for packet in audio_stream.encode(af):
+                output.mux(packet)
+            for packet in audio_stream.encode(None):
+                output.mux(packet)
+    return path
+
+
+def _encode_h264(path, images, audio, fps=FPS, crf=SEGMENT_CRF,
+                 gop=None, bframes=None, preset=None):
+    """H.264 入口（薄封装，签名与老测试/老调用方保持一致）。"""
+    return _encode_video(path, images, audio, fps=fps, crf=crf, gop=gop,
+                         bframes=bframes, preset=preset, codec="libx264")
+
+
+def _encode_av1(path, images, audio, fps=FPS, crf=None, gop=None, preset=None):
+    """AV1（SVT-AV1）入口。CRF 默认取 ``AV1_CRF``（14）、10-bit、无码率上限模式。
+
+    ★ 与 H.264 那条防线同源：每 ``gop`` 帧一个关键帧（实测 ``g`` 有效），
+      拼接处的快运动因此不会只靠一个段首参考帧。AV1 的 B 帧由 SVT 自己按
+      预设决定（``tune=PSNR / random access``），本包不再干预 —— 实测传
+      ``bf`` 不会报错也没有可观测差异，写进参数表只会让人以为它生效了。
+    """
+    return _encode_video(path, images, audio, fps=fps, crf=crf, gop=gop,
+                         preset=preset, codec="libsvtav1")
+
+
+def _save_h264(path, images, audio, fps, crf,
+               gop=None, bframes=None, preset=None):
+    """优先用本包的短-GOP 编码器；任何意外都退回 ComfyUI 官方路径。"""
+    try:
+        return _encode_h264(path, images, audio, fps=fps, crf=crf,
+                            gop=gop, bframes=bframes, preset=preset)
+    except Exception as exc:                             # pragma: no cover - 兜底
+        warn("H.264 短 GOP 编码失败（%s: %s）—— 回落到 ComfyUI 默认编码",
+             type(exc).__name__, exc)
+        components = VideoComponents(images=images, audio=audio,
+                                     frame_rate=Fraction(fps))
+        VideoFromComponents(components).save_to(
+            path, format=VideoContainer.MP4, codec=VideoCodec.H264, crf=crf)
+        return path
+
+
+def _save_av1(path, images, audio, fps, crf, gop=None, preset=None):
+    """AV1 优先，失败回落 **H.264 短 GOP**，最后才是 ComfyUI 默认路径。
+
+    两级回落是刻意的：AV1 只在盘上没有编码器 / 参数被上游改掉时才会崩，而
+    "交付一条 H.264 成片"永远好过"交付一条失败"。回落会打日志 —— 成片编码
+    换了口径必须让人知道，不能静默。
+    """
+    try:
+        return _encode_av1(path, images, audio, fps=fps, crf=crf,
+                           gop=gop, preset=preset)
+    except Exception as exc:                             # pragma: no cover - 兜底
+        warn("AV1(libsvtav1) 编码失败（%s: %s）—— 回落到本包 H.264 短 GOP",
+             type(exc).__name__, exc)
+        return _save_h264(path, images, audio, fps, crf, gop=gop, preset=None)
+
+
+def _save_clip_codec(path, images, audio, fps, crf, codec,
+                     gop=None, bframes=None, preset=None):
+    """按 ``codec``（``h264`` / ``av1``）分派，其它值一律按 h264 处理。"""
+    if str(codec or "").strip().lower() in ("av1", "libsvtav1", "svtav1"):
+        return _save_av1(path, images, audio, fps, crf, gop=gop, preset=preset)
+    return _save_h264(path, images, audio, fps, crf,
+                      gop=gop, bframes=bframes, preset=preset)
+
+
+
+# ---------------------------------------------------------------------------
 # 接缝音频焊接（2026-09-29，吸收 ComfyUI-H3-Multishot v2.7 的 40 ms seam weld）
 # ---------------------------------------------------------------------------
-#: 每侧淡出/淡入宽度（毫秒）。默认 20 + 20 = 40 ms 总过渡，与 H3-Multishot 的
-#: seam weld 同宽；设 0（或 MARQUEE_SEAM_WELD_MS=0）关闭。
-SEAM_WELD_MS = float(os.environ.get("MARQUEE_SEAM_WELD_MS", "20") or 20)
+#: 每侧淡出/淡入宽度（毫秒）。设 0（或 MARQUEE_SEAM_WELD_MS=0）关闭。
+#:
+#: ★ 2026-12-04 由 20.0 改成 2.0 —— 这是本次实测里**最响的那一声**。
+#:
+#: 原注释说 20+20 = 40 ms「与 H3-Multishot 的 seam weld 同宽」。那个 40 ms 在
+#: 原版里是**交叉淡化**：两段音频重叠 40 ms 一起播，电平连续。这里做不到重叠
+#: （接缝按帧精确对齐、不能缩短），于是改成「前段末尾淡出到 0 + 后段开头从 0
+#: 淡入」。**同样 40 ms，但中间是 40 ms 的数字静音** —— 注释说的「过渡」在代码里
+#: 是一个坑。实测成片四道接缝，每一道中间都掉 31.6-38.9 dB：
+#:
+#:     接缝 1→2 @12.250s  坑前 -22.8 dBFS -> 坑底 -56.9 dBFS -> 坑后 -11.6 dBFS
+#:     接缝 2→3 @18.625s  坑前  -8.3 dBFS -> 坑底 -47.1 dBFS -> 坑后 -20.7 dBFS
+#:     接缝 3→4 @31.375s  坑前 -21.7 dBFS -> 坑底 -53.4 dBFS -> 坑后 -16.8 dBFS
+#:     接缝 4→5 @44.125s  坑前 -25.4 dBFS -> 坑底 -59.8 dBFS -> 坑后 -24.1 dBFS
+#:
+#: 第二道是从 -8.3 dBFS 的响亮配乐在 20 ms 内掉到 -47 dBFS 再回来 —— 听感上就是
+#: 一声硬「咔」。
+#:
+#: 真正要处理的只有「两遍采样之间的波形不连续」，那只需要**毫秒级**的拼接淡变：
+#: 2 ms/侧（64 样本 @32 kHz）是硬拼接的常规量级，远低于「听得出一个缺口」的
+#: ~10 ms 门槛。实测「|x| 连续低于 -40 dBFS 的宽度」：旧 20 ms/侧 是
+#: **5.1 / 5.3 / 7.2 / 9.9 ms**，新 2 ms/侧 是 **0.6 / 0.8 / 0.6 / 1.0 ms**。
+#:
+#: ★ 更正（2026-12-04）：上一版注释在这里写过「接缝两侧内容本来是连续的
+#:   （相关系数 0.972-0.992）」。**那是重放对的数，不是接缝对的数。**
+#:   0.9722-0.9922 实测的是「前段最后 39 帧 vs 后段前 39 帧」—— 后段开头那
+#:   39 帧本来就是前段尾巴的重放，相关高是设计保证的。但 ``_join_audio``
+#:   **把重放裁掉了**（``skip=39``），所以接缝两侧是「前段尾巴 vs 后段第 40 帧
+#:   之后的新内容」，实测互相关只有 **-0.16 / -0.28 / -0.07 / +0.01**
+#:   （±5 ms 内最佳 lag 也不超过 0.32）。接缝是**内容边界**，不是同一段波形的
+#:   两个电平 —— 这条更正直接推翻了 ``_ride_seam_levels`` 默认开启的前提，
+#:   见那里的注释。
+SEAM_WELD_MS = env_float("MARQUEE_SEAM_WELD_MS", 2.0, lo=0.0, hi=500.0)
+
+#: 接缝**增益骑行**窗口（毫秒，两侧各一半）。**默认 0 = 关闭**，opt-in。
+#:
+#: ★ 2026-12-04：这个功能写出来之后被实测按住了，默认关掉。原因见下面三行
+#:   实测数 —— 骑行原本的立论（接缝两侧是同一段内容、只差一个增益）是错的。
+#:
+#: 实测成片四道接缝 ±50 ms 的 RMS 台阶是 **+10.90 / -11.29 / +5.79 / +3.09 dB**。
+#: 但两侧的母带目标差（``.lufs``：-13 / -8 / -16 / -16 / -16）只有
+#: **+5 / -8 / 0 / 0 LU**，而且接缝两侧互相关 ≈ 0（见 ``SEAM_WELD_MS`` 的更正）。
+#: 也就是说这四道台阶里 **大部分是内容本身的电平变化，不是我们母带造成的**：
+#: 后两道两侧同为 -16 LUFS，仍然有 +5.79 / +3.09 dB 的台阶。
+#:
+#: 把一个内容边界上的电平变化用 120 ms 的增益斜坡「抹平」，等于在镜头中间人为
+#: 造一段音量起伏；原来那声台阶是模型续写时自带的，抹掉它并不能让接缝更像
+#: 一个连续镜头。收益无法用耳朵验证，风险却是确定的，所以默认不骑。
+#: 想试的话设 ``MARQUEE_SEAM_RIDE_MS=120``，日志会逐道接缝打印它做了什么。
+SEAM_RIDE_MS = env_float("MARQUEE_SEAM_RIDE_MS", 0.0, lo=0.0, hi=1000.0)
+#: 骑行前测量两侧电平的窗口（毫秒）。用**绝对值中位数**而不是 RMS：接缝处若正好
+#: 有一个打击乐瞬态，RMS 会被它带偏，中位数不会。
+#: ★ 实测这个估计器在接缝 4→5 会反向：中位台阶 +0.62 dB、RMS 台阶 +3.09 dB，
+#:   骑完 RMS 台阶反而从 -2.08 变成 -2.80 dB。这是默认关闭的第二个理由。
+SEAM_MEASURE_MS = env_float("MARQUEE_SEAM_MEASURE_MS", 150.0, lo=10.0, hi=1000.0)
+#: 骑行允许的最大修正量（dB）。★ 2026-12-04 实测接缝 2→3 的中位台阶是
+#: -12.46 dB，恰好被 12.0 的上限判成「内容变化」而跳过 —— 也就是说这个上限
+#: 在真实数据上偏紧（偏偏跳过的是最响的那道）。
+#: 现在它是旋钮而不是写死的常量：**默认值不变**（12.0），因为我们并不知道
+#: 「对」的值是多少 —— 唯一能确定的是这个估计器在接缝 4→5 会反向（见上面
+#: ``SEAM_MEASURE_MS`` 的实测），把上限调大只会让它在更多接缝上做错事。
+#: 真要用这个功能，先按「母带目标差 + 余量」重定上限，再逐道接缝看日志。
+SEAM_RIDE_MAX_DB = env_float("MARQUEE_SEAM_RIDE_MAX_DB", 12.0, lo=0.0, hi=60.0)
+#: 低于这个电平（dBFS）就认为接缝落在静音里，测出来的比值是噪声，不骑。
+SEAM_RIDE_FLOOR_DB = -50.0
+#: 台阶小于这个量（dB）就不值得骑 —— 骑行本身也有代价（会改动一小段增益）。
+SEAM_RIDE_MIN_DB = 0.5
+
+
+def _ride_seam_levels(pieces, rate):
+    """把相邻段在接缝处的**电平台阶**摊成一段增益过渡。**默认关闭，opt-in。**
+
+    为什么默认关闭
+    --------------
+    这个函数最初的立论是「接缝两侧是同一段内容、只差一个母带增益」。**实测不成立**：
+    ``_join_audio`` 会把后段开头 39 帧的重放裁掉（``skip=39``），所以接缝两侧是
+    「前段尾巴 vs 后段第 40 帧之后的新内容」，互相关只有 -0.16 / -0.28 / -0.07 /
+    +0.01。0.97-0.99 那个数属于**重放对**（前段尾 39 帧 vs 后段头 39 帧），不是
+    接缝对 —— 见 ``SEAM_WELD_MS`` 的更正注释。
+
+    接缝是内容边界，而实测台阶里大部分是内容本身的电平变化：四道接缝的母带目标
+    差只有 +5 / -8 / 0 / 0 LU，实测 RMS 台阶却是 +10.90 / -11.29 / +5.79 / +3.09 dB
+    —— 后两道两侧同为 -16 LUFS 仍有 5.79 / 3.09 dB 的台阶，这部分跟母带无关。
+
+    在内容边界上铺一段 120 ms 的增益斜坡，是把「模型续写时自带的电平变化」换成
+    「人为的音量起伏」，收益听不到、风险是确定的。叠加上 ``SEAM_MEASURE_MS``
+    注释里记的那个估计器反向案例，默认关掉。
+
+    什么情况下值得开
+    ----------------
+    母带档位差本身占主导时（例如下游把每段都强制压到同一个很窄的响度范围，
+    台阶主要来自 ``.lufs`` 目标差而不是内容）。设 ``MARQUEE_SEAM_RIDE_MS=120``
+    打开，日志逐道接缝打印修正量，便于听审后决定去留。
+
+    做法：把两侧电平差在 dB 域用升余弦摊开，两侧各承担一半：
+
+        前段末尾 w/2 个样本：增益 1        -> 10^(step/40)
+        后段开头 w/2 个样本：增益 10^(-step/40) -> 1
+
+    接缝处两侧电平都等于 ``L_前 × 10^(step/40)``，连续；而每段远离接缝的那一头
+    保持自己原本的交付电平，不动。**总长一个采样都不动**，视频侧不需要任何配合。
+
+    返回骑过的接缝数。
+    """
+    if SEAM_RIDE_MS <= 0 or len(pieces) < 2:
+        return 0
+    w = int(round(rate * SEAM_RIDE_MS / 1000.0))
+    m = int(round(rate * SEAM_MEASURE_MS / 1000.0))
+    if w < 2 or m < 2:
+        return 0
+    half = w // 2
+    rode = 0
+    for i in range(len(pieces) - 1):
+        a, b = pieces[i], pieces[i + 1]
+        if a is None or b is None:
+            continue
+        na, nb = a.shape[-1], b.shape[-1]
+        if na < m or nb < m or na < half or nb < half:
+            continue
+        pre = float(a[..., na - m:].detach().abs().median())
+        post = float(b[..., :m].detach().abs().median())
+        if pre <= 0.0 or post <= 0.0:
+            continue
+        pre_db = 20.0 * math.log10(max(pre, 1e-12))
+        post_db = 20.0 * math.log10(max(post, 1e-12))
+        if pre_db < SEAM_RIDE_FLOOR_DB or post_db < SEAM_RIDE_FLOOR_DB:
+            continue
+        step = post_db - pre_db
+        if abs(step) < SEAM_RIDE_MIN_DB:
+            continue
+        if abs(step) > SEAM_RIDE_MAX_DB:
+            # 内容真的变了，不是单纯的增益差。硬骑会造出一段假的音量起伏。
+            log("join audio: 接缝 %d→%d 电平差 %+.1f dB 超过骑行上限 %.0f dB"
+                " —— 判定为内容变化，不做增益骑行", i + 1, i + 2, step,
+                SEAM_RIDE_MAX_DB)
+            continue
+        t = torch.arange(half, dtype=a.dtype)
+        frac = 0.5 - 0.5 * torch.cos(math.pi * (t + 1) / (half + 1))
+        g_out = torch.pow(10.0, (step * frac) / 40.0)
+        g_in = torch.pow(10.0, (-step * (1.0 - frac)) / 40.0)
+        a[..., na - half:] = a[..., na - half:] * g_out
+        b[..., :half] = b[..., :half] * g_in
+        rode += 1
+        log("join audio: 接缝 %d→%d 电平台阶 %+.1f dB -> %.0f ms 增益骑行"
+            "（两侧各 %+.1f dB）", i + 1, i + 2, step, SEAM_RIDE_MS, step / 2.0)
+    return rode
 
 
 def _weld_seam_fades(pieces, rate):
@@ -150,7 +595,14 @@ def _master_audio(audio):
     if waveform is None or rate <= 0 or not hasattr(waveform, "ndim"):
         return audio, None
     try:
-        target = audio_master.profile_target(waveform, rate)
+        # profile_target 内部是 ``np.asarray``：VAE 解码结果在
+        # ``--gpu-only`` 下留在 CUDA 上，直接传会抛 TypeError，被下面的
+        # except 吞掉 → 每段母带静默不执行、``.lufs`` 也不写，join 的
+        # "两次同一目标"不变量随之失效。兄弟调用点都先 detach 到 CPU，
+        # 这里补齐。
+        target = audio_master.profile_target(
+            waveform.detach().cpu().numpy()
+            if hasattr(waveform, "detach") else waveform, rate)
         mastered = _master_tensor(waveform, rate, audio_master.master_segment,
                                   target_lufs=target)
     except Exception as exc:
@@ -166,8 +618,167 @@ def _master_audio(audio):
     return out, target
 
 
+#: 噪声爆**试听件**导出（默认关）。开的理由不是"多写几个文件"，而是这条质检自己
+#: 承认过的问题：2026-12-05 逐样本量被点名的五个爆窗，有三个的峰值只有邻域 RMS 的
+#: 1.0--1.6 倍（``tools/burst_prominence.py``），也就是"正在说的一段齿音里高频占比高"。
+#: 人照日志里的坐标去听，听到的是一句正常台词，于是**整条音频质检的可信度**就没了。
+#: 把命中窗连上下文切成 WAV 放在成片旁边，读日志的人不必信我的数字，他自己能听。
+#: 判据本身不动（实测突出度 0.95--2.48 连续分布，卡任何门槛都会把真爆一起漏掉），
+#: 这一步只补"可复核"。
+BURST_CLIP = env_int("MARQUEE_BURST_CLIP", 0, lo=0, hi=1)
+BURST_CLIP_PAD_MS = env_float("MARQUEE_BURST_CLIP_PAD_MS", 350.0, lo=50.0, hi=2000.0)
+BURST_CLIP_MAX = env_int("MARQUEE_BURST_CLIP_MAX", 4, lo=1, hi=12)
+
+
+def export_burst_clips(audio, bursts, base, pad_ms=None, limit=None):
+    """把命中的爆窗连 ±`pad_ms` 上下文写成 ``<base>_burstNN.wav``，返回写出的文件名。
+
+    ★ 切的是**母带之后**这份（用户听到的那一份），一个样本都不改、不做任何修复；
+    ``noise_bursts`` 给的 start/end 已经是秒，别再乘一遍采样率（本轮踩过）。
+    ★ 文件名里的秒数是**窗起点**（10ms hop 对齐），实测毛刺放在 1.500s、切出来叫
+    ``..._burst01_1.490s.wav`` —— 它不是"第一个坏样本的时刻"，所以 ±pad 是给足
+    上下文而不是用来对齐波形的。
+    写失败只跳过这一条：试听件是附加品，不能因为它把成片写作卡住。
+    """
+    try:
+        waveform = audio.get("waveform") if isinstance(audio, dict) else None
+        rate = int((audio or {}).get("sample_rate") or 0)
+        if waveform is None or rate <= 0 or not bursts:
+            return []
+        arr = (waveform.detach().cpu().float().numpy()
+               if hasattr(waveform, "detach") else np.asarray(waveform))
+        arr = _channels_first(arr)
+        pad = float(BURST_CLIP_PAD_MS if pad_ms is None else pad_ms) * rate / 1000.0
+        cap = int(BURST_CLIP_MAX if limit is None else limit)
+        names = []
+        for i, hit in enumerate(list(bursts)[:cap]):
+            a = max(0, int(round(float(hit["start"]) * rate - pad)))
+            b = min(arr.shape[-1], int(round(float(hit["end"]) * rate + pad)))
+            if b - a < 16:
+                continue
+            out = "%s_burst%02d_%.3fs.wav" % (base, i + 1, float(hit["start"]))
+            try:
+                _write_wav(out, {"waveform": arr[..., a:b], "sample_rate": rate})
+            except Exception as exc:                 # 单条失败不影响其余
+                warn("噪声爆试听件 %s 写入跳过（%s: %s）", os.path.basename(out),
+                     type(exc).__name__, exc)
+                continue
+            names.append(os.path.basename(out))
+        return names
+    except Exception as exc:
+        warn("噪声爆试听件导出跳过（%s: %s）", type(exc).__name__, exc)
+        return []
+
+
+def _log_burst_clips(path, audio):
+    """成片落盘**之后**导试听件，并把文件名打成一行人能直接点开的日志。
+
+    放在提交之后是有原因的：``save_clip`` 的失败路径会把临时文件清掉、旧成片留着，
+    如果试听件在提交前就写出去，一次崩掉的 take 会在目录里留下坐标属于"上一代像素"
+    的孤儿 WAV —— 人拿它对照成片听，对不上，比不导更糟。
+
+    整段自吞异常：开关默认关（``MARQUEE_BURST_CLIP=0``），开着时它也只是附加品，
+    任何失败都不能让已经写好的成片变成节点报错。
+    """
+    if not BURST_CLIP or not isinstance(audio, dict):
+        return
+    try:
+        waveform = audio.get("waveform")
+        rate = int(audio.get("sample_rate") or 0)
+        if waveform is None or rate <= 0:
+            return
+        arr = (waveform.detach().cpu().float().numpy()
+               if hasattr(waveform, "detach") else np.asarray(waveform))
+        arr = _channels_first(arr)
+        hits = audio_master.noise_bursts(arr, rate)
+        if not hits:
+            return
+        names = export_burst_clips(
+            {"waveform": arr, "sample_rate": rate}, hits,
+            os.path.splitext(path)[0])
+        if not names:
+            return
+        log("★ 噪声爆试听件（%d/%d 处，各带 ±%.0fms 上下文）: %s",
+            len(names), len(hits), BURST_CLIP_PAD_MS, ", ".join(names))
+        log("  ↑ 重渲前先听这几秒：判据只看「峰值 + 高频占比 + 符号翻转率」，"
+            "齿音也可能命中（实测被点名窗的峰值/邻域 RMS 最低 0.95），"
+            "耳朵说没问题就别烧显卡重渲那一段")
+    except Exception as exc:
+        warn("噪声爆试听件跳过（%s: %s）", type(exc).__name__, exc)
+
+
+def _burst_note_after_master(audio):
+    """母带**之后**的噪声爆复查 —— 用户听到的是这一份，不是 VAE 刚吐出来的那一份。
+
+    ★ 2026-12-04：engine.py 里那道 ``⚠ 音频质检`` 测的是 ``vae_decode_audio`` 的原稿
+    （母带前）。同一轮 seg_01 两个口径不重合——母带前报 2 处（5.260~5.280s 峰值 0.87
+    / 7.790~7.820s 峰值 0.62），落到盘上的 WAV（-13 LUFS 归一 + 40 Hz 高通 + shaping）
+    只剩 1 处（7.800~7.820s 峰值 0.55 高频占 65%）。所以"母带前有几处"并不等于
+    "成片里有几处"。只留前一行的话，人会照着 5.26s 去重渲一段其实已经干净的位置。
+    两处都留，各自标清口径，谁也别冒充谁。
+
+    ★ 2026-12-05 复查修正**为什么会少一处**（原先写的"归一把整段按比例压低，那条
+    毛刺跟着掉到判据之下"是错的 —— 比例增益改不了频谱占比，物理上不成立）。逐窗复算
+    那条 5.260s：母带前峰值 0.87、>8 kHz 占 72%；母带后峰值 0.548、占比掉到 57%，
+    而翻转率仍是 44%（判据 peak≥0.02 / hf>60% / flip>40%）—— 掉下去的是**高频占比**
+    这一项，来源是 shaping 里 −3.5 dB @2 kHz 的高架衰减；三段 ``audio master`` 日志
+    全是 ``lim 0.0 dB``，限幅器根本没介入，所以与"整体压低"无关。也就是说这条毛刺
+    **没有被修小**，只是被 EQ 抠掉高频后不再符合判据，人耳听到的还是同一处脏声 ——
+    要重渲就照母带前那一行，本行只说明"盘上这份现在长这样"。
+
+    只读、只报不修，且任何意外都吞掉返回 ``None`` —— 母带已经算完了，不该因为
+    一行诊断把成片写坏。
+    """
+    try:
+        if not isinstance(audio, dict):
+            return None
+        waveform = audio.get("waveform")
+        rate = int(audio.get("sample_rate") or 0)
+        if waveform is None or rate <= 0:
+            return None
+        arr = (waveform.detach().cpu().float().numpy()
+               if hasattr(waveform, "detach") else np.asarray(waveform))
+        shape = tuple(getattr(arr, "shape", ()) or ())
+        if not shape or arr.shape[-1] < 16:
+            return None
+        channels = shape[1] if len(shape) >= 3 else shape[0] if len(shape) == 2 else 1
+        hits = audio_master.noise_bursts(arr, rate)
+        if not hits:
+            # ★ 2026-12-05（第 7 轮）：空命中分两种 —— 真扫过且干净，或判据压根没跑。
+            #   后者必须出声：这一行测的是**写进盘的那一份**，它没跑就等于成片口径的
+            #   爆音复查是空的，而日志上看着像"成片里没有爆音"。
+            if not audio_master.noise_bursts_can_measure(arr, rate):
+                warn("成片口径的噪声爆复查**没跑成**（形状/采样率/长度不满足判据）—— "
+                     "没有告警行不等于没有爆音")
+            return None
+        return audio_master.noise_burst_note(
+            hits, rate, duration_s=float(arr.shape[-1]) / rate, channels=int(channels))
+    except Exception as exc:
+        warn("成片口径的噪声爆复查跳过（%s: %s）", type(exc).__name__, exc)
+        return None
+
+
+def _cleanup_temp(path):
+    """Best-effort removal of an uncommitted temporary file."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def _remove_sidecar(path):
+    """Remove a disabled sidecar before committing its replacement mp4."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
 def save_clip(path, images, audio, fps=FPS, crf=SEGMENT_CRF, exact_audio=False,
-              master_audio=True, lossless_frames=False):
+              master_audio=True, lossless_frames=False,
+              gop=None, bframes=None, preset=None, codec="h264"):
     """Write a clip.
 
     ``exact_audio`` adds a sidecar WAV -- see ``_wav_path``.
@@ -185,38 +796,102 @@ def save_clip(path, images, audio, fps=FPS, crf=SEGMENT_CRF, exact_audio=False,
     without deleting the old sidecar would leave ``load_clip`` serving last
     take's pixels for this take's mp4 -- a silently wrong render, not a
     degraded one.
+
+    All replacement files are staged first. Enabled sidecars are committed
+    before the mp4; disabled sidecars are removed before that final replace.
+    A commit marker makes readers ignore sidecars until the mp4 is in place.
     """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     lufs_target = None
     if audio is not None and master_audio:
         audio, lufs_target = _master_audio(audio)
-    components = VideoComponents(images=images, audio=audio, frame_rate=Fraction(fps))
+        _burst_note = _burst_note_after_master(audio)
+        if _burst_note:
+            log("⚠ 音频质检（成片口径）: %s", _burst_note)
     tmp = path + ".tmp.mp4"
-    VideoFromComponents(components).save_to(
-        tmp, format=VideoContainer.MP4, codec=VideoCodec.H264, crf=crf)
-    os.replace(tmp, path)
-    # 把这段的母带响度目标写进 .lufs 伴生文件：拼接时原样读回，save 与 join
-    # 永远用同一个目标，避免对已母带化的音频二次分档、重复处理。
-    # 本次没母带化（无音频/开关关/跳过）时必须**清掉**上一 take 的残留 ——
-    # 与帧边车同一条原则：旧伴生会把上一 take 的目标钉在这一 take 的音频上。
-    if lufs_target is not None:
-        _write_lufs_target(path, lufs_target)
-    else:
-        _drop_lufs_target(path)
-    if exact_audio and audio is not None:
-        save_wav(_wav_path(path), audio)
-    if lossless_frames:
-        try:
-            frames_cache.write(path, images, fps=fps)
-        except Exception as exc:
-            # The mp4 is on disk and correct, so the segment is fine -- losing
-            # the sidecar costs the join one generation of loss, nothing more.
-            warn("lossless frame cache skipped for %s "
-                            "(%s: %s)", os.path.basename(path),
-                            type(exc).__name__, exc)
-            frames_cache.remove(path)
-    else:
-        frames_cache.remove(path)
+    pending = []                 # (temporary sidecar, committed sidecar)
+    stale = []                   # sidecars disabled for this take
+    temps = [tmp]
+    marker = frames_cache.commit_marker_path(path)
+    commit_started = False
+    try:
+        _save_clip_codec(tmp, images, audio, fps, crf, codec,
+                         gop=gop, bframes=bframes, preset=preset)
+
+        # 把这段的母带响度目标写进 .lufs 伴生文件：拼接时原样读回，save 与 join
+        # 永远用同一个目标，避免对已母带化的音频二次分档、重复处理。
+        lufs_path = _lufs_path(path)
+        if lufs_target is not None:
+            lufs_tmp = lufs_path + ".tmp"
+            temps.append(lufs_tmp)
+            try:
+                _write_lufs_temp(lufs_tmp, lufs_target)
+            except OSError as exc:
+                _cleanup_temp(lufs_tmp)
+                stale.append(lufs_path)
+                warn("could not write lufs target for %s (%s)",
+                     os.path.basename(path), exc)
+            else:
+                pending.append((lufs_tmp, lufs_path))
+        else:
+            stale.append(lufs_path)
+
+        wav_path = _wav_path(path)
+        if exact_audio and audio is not None:
+            wav_tmp = wav_path + ".tmp.wav"
+            temps.append(wav_tmp)
+            _write_wav(wav_tmp, audio)
+            pending.append((wav_tmp, wav_path))
+        else:
+            stale.append(wav_path)
+
+        frames_path = frames_cache.frames_path(path)
+        if lossless_frames:
+            frames_tmp = frames_path + ".tmp.mkv"
+            temps.append(frames_tmp)
+            try:
+                frames_cache._write_temp(path, images, fps=fps)
+            except Exception as exc:
+                # The mp4 is still staged, so a cache failure can safely degrade
+                # to mp4-only rather than publishing a new clip with stale pixels.
+                _cleanup_temp(frames_tmp)
+                stale.append(frames_path)
+                warn("lossless frame cache skipped for %s "
+                     "(%s: %s)", os.path.basename(path),
+                     type(exc).__name__, exc)
+            else:
+                pending.append((frames_tmp, frames_path))
+        else:
+            stale.append(frames_path)
+
+        # The marker makes the commit crash-safe without forcing file mtimes into
+        # the future. Readers ignore every sidecar while it exists; it is removed
+        # only after the replacement mp4 is in place.
+        with open(marker, "w", encoding="ascii") as handle:
+            handle.write("pending\n")
+        commit_started = True
+        for sidecar_path in dict.fromkeys(stale):
+            _remove_sidecar(sidecar_path)
+        for sidecar_tmp, sidecar_path in pending:
+            os.replace(sidecar_tmp, sidecar_path)
+        os.replace(tmp, path)
+        _cleanup_temp(marker)
+        commit_started = False
+    except BaseException:
+        for temp_path in temps:
+            _cleanup_temp(temp_path)
+        if commit_started:
+            # Sidecars may already have changed. Keep the marker so readers fall
+            # back to the old mp4 instead of combining two generations.
+            try:
+                with open(marker, "w", encoding="ascii") as handle:
+                    handle.write("pending\n")
+            except OSError:
+                pass
+        else:
+            _cleanup_temp(marker)
+        raise
+    _log_burst_clips(path, audio)
     return path
 
 
@@ -242,23 +917,44 @@ def _lufs_path(path):
     return os.path.splitext(path)[0] + ".lufs"
 
 
+def _write_lufs_temp(path, target_lufs):
+    """Write a loudness target to an uncommitted temporary file."""
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("%.3f" % float(target_lufs))
+
+
 def _write_lufs_target(path, target_lufs):
-    """Persist the per-segment loudness target next to the clip."""
+    """Atomically persist the per-segment loudness target next to the clip."""
+    target = _lufs_path(path)
+    tmp = target + ".tmp"
     try:
-        with open(_lufs_path(path), "w", encoding="utf-8") as fh:
-            fh.write("%.3f" % float(target_lufs))
+        _write_lufs_temp(tmp, target_lufs)
+        os.replace(tmp, target)
     except OSError as exc:
+        _cleanup_temp(tmp)
         warn("could not write lufs target for %s (%s)",
-                        os.path.basename(path), exc)
+             os.path.basename(path), exc)
+
+
+def _sidecar_is_current(path, sidecar_path):
+    """Whether a WAV/lufs sidecar belongs to the mp4's committed take."""
+    if not os.path.exists(sidecar_path):
+        return False
+    if frames_cache.matches_commit(path, sidecar_path):
+        return True
+    warn("边车 %s 尚未完成提交或与当前 mp4 不配套 —— 回退到 mp4",
+         os.path.basename(sidecar_path))
+    return False
 
 
 def _read_lufs_target(path):
-    """Read the per-segment loudness target, or None when absent/garbled."""
+    """Read the per-segment loudness target, or None when absent/garbled/stale."""
     p = _lufs_path(path)
-    if not os.path.exists(p):
+    if not _sidecar_is_current(path, p):
         return None
     try:
-        return float(open(p, "r", encoding="utf-8").read().strip())
+        with open(p, "r", encoding="utf-8") as fh:
+            return float(fh.read().strip())
     except (OSError, ValueError):
         return None
 
@@ -296,7 +992,8 @@ def _channels_first(waveform):
     return np.ascontiguousarray(arr, dtype=np.float32)
 
 
-def save_wav(path, audio):
+def _write_wav(path, audio):
+    """Write WAV bytes to an explicit temporary or final path."""
     waveform = audio["waveform"]
     if hasattr(waveform, "detach"):        # torch tensor
         waveform = waveform.detach().cpu().float().numpy()
@@ -315,6 +1012,40 @@ def save_wav(path, audio):
             container.mux(packet)
         for packet in stream.encode(None):
             container.mux(packet)
+
+
+def _adopt_clip_timestamp(sidecar_path, clip_path):
+    """让边车穿上与它所属 clip 相同的 mtime。
+
+    ★ 2026-12-01：这个函数**从来没被定义过**，而 ``save_wav`` 一直在调它 ——
+      于是 ``save_wav`` 每次都以 ``NameError`` 结束，两个维护工具
+      （``tools/rebuild_film_audio.py`` 重建成片音轨、``tools/remaster_segments.py``
+      批量重灌段响度）**一条 WAV 都写不出来**。而它们正是「成片音轨坏了」时
+      唯一的修复通道。``save_clip`` 走的是 ``_write_wav``，不经过这里，所以
+      渲染主链路一直正常，缺陷只在需要救火的时候才现形。
+
+    语义：边车和它描述的 clip 是**同一次提交**，mtime 一致，任何按时间戳判断
+    「这两个文件是不是一对」的路径（清理巡检的 idle 判定、人工排查）都不会
+    把它们看成一新一旧。取不到 clip 的 stat 就什么都不做 —— 边车本身有效，
+    时间戳只是元数据。
+    """
+    try:
+        st = os.stat(clip_path)
+        os.utime(sidecar_path, (st.st_atime, st.st_mtime))
+    except OSError:
+        pass
+
+
+def save_wav(path, audio):
+    """Atomically write a float-PCM WAV sidecar."""
+    tmp = path + ".tmp.wav"
+    try:
+        _write_wav(tmp, audio)
+        _adopt_clip_timestamp(tmp, os.path.splitext(path)[0] + ".mp4")
+        os.replace(tmp, path)
+    except BaseException:
+        _cleanup_temp(tmp)
+        raise
     return path
 
 
@@ -332,14 +1063,14 @@ def load_clip(path, prefer_wav=False):
     if os.path.exists(frames_cache.frames_path(path)):
         frames = frames_cache.read_if_present(path, expect_frames=frame_count(path))
     if frames is not None:
-        if prefer_wav and os.path.exists(_wav_path(path)):
+        if prefer_wav and _sidecar_is_current(path, _wav_path(path)):
             return frames, read_audio(_wav_path(path))
         return frames, read_audio(path)
     components = VideoFromFile(path).get_components()
     audio = components.audio
     if audio is not None and not isinstance(audio, dict):
         audio = dict(audio)
-    if prefer_wav and os.path.exists(_wav_path(path)):
+    if prefer_wav and _sidecar_is_current(path, _wav_path(path)):
         audio = read_audio(_wav_path(path)) or audio
     return components.images, audio
 
@@ -467,12 +1198,44 @@ class _StreamedFrames:
         return torch.cat([f.unsqueeze(0) for f in self], dim=0)
 
 
+def sidecar_paths(clip_path):
+    """这条 clip 的**全部**伴生文件（不含 mp4 本身）。
+
+    硬切（``nodes._clear_tail``）要把一段尾巴彻底断干净，就不能只删 mp4：
+    ``.wav`` / ``.lufs`` / ``.frames.mkv`` 都在 ``cleanup`` 的白名单里，会
+    永久留在会话目录，而 ``load_clip`` / ``_join_audio`` 的口径是「文件在就信
+    它」—— 任何一处按路径直读 tail 的调用都会拿到被硬切掉的那段旧尾巴的音频。
+    路径的推导只写在这里，调用方不要自己拼后缀。
+    """
+    return (latent_path(clip_path),
+            _wav_path(clip_path),
+            _lufs_path(clip_path),
+            frames_cache.frames_path(clip_path),
+            frames_cache.commit_marker_path(clip_path))
+
+
 def frame_count(path):
     with av.open(path) as container:
         stream = next(s for s in container.streams if s.type == "video")
         if stream.frames:
             return int(stream.frames)
         return sum(1 for _ in container.decode(stream))
+
+
+def video_size(path):
+    """``(width, height)`` from the container header — no decoding.
+
+    ``join`` needs the canvas once, and it used to get it by ``load_clip()``-ing
+    the whole first segment: a full decode (and possibly an FFV1 sidecar read) of
+    ~200 frames just to read two integers the header already has. The same call
+    is what lets the join refuse a mixed-resolution chain with a sentence that
+    names the problem, instead of a PyAV ``from_ndarray`` size error from inside
+    the encoder several minutes in.
+    """
+    with av.open(path) as container:
+        stream = next(s for s in container.streams if s.type == "video")
+        ctx = stream.codec_context
+        return int(ctx.width or 0), int(ctx.height or 0)
 
 
 # 裁切必须严格等于回放帧数：回放是上一段尾部的**重复**，多留一帧画面就往回
@@ -558,11 +1321,48 @@ def resolve_join_points(parts, fps=FPS):
                          "注意段内硬切天然更大，判定请看 tools/check_joins.py）",
                          idx + 1, seam_diff, inner_base or 0.0)
             notes.append(note)
+
+        # ★ 连续性探针（marquee_director/continuity.py）：回答"这是不是事故"。
+        #   像素差回答不了 —— 刻意的硬切跳变大是对的，不受控的跳跃跳变大是
+        #   事故，两者像素表现一模一样。探针靠**逐帧 NCC 对齐**找出复现窗口
+        #   （我们的接缝在复现窗口末尾，不在下一段第一帧），再结合规划里的
+        #   回放帧数（skip）判定：规划说有回放而画面里找不到 → 锚定没生效。
+        #   失败只记不报，绝不影响出片。
+        try:
+            from . import continuity as _continuity
+
+            verdict = _continuity.probe_files(prev_path, path,
+                                              expected_replay=int(skip))
+            # ★ 2026-12-05（第 7 轮）：判决**一律写进 note**，包括 "unknown"。以前
+            #   unknown 被这个 if 挡在门外，于是"探针跑不了"的接缝在报告里连一行都没有，
+            #   与"探针跑过且没问题"（那会写 ok）在报表上倒是不同——但不同在于前者彻底
+            #   消失，读报告的人以为每道接缝都测过。
+            _v = verdict.get("verdict")
+            if _v:
+                note = next((n for n in notes
+                             if n.get("segment") == idx + 1), None)
+                if note is None:
+                    note = {"segment": idx + 1, "skip_frames": skip}
+                    notes.append(note)
+                note["expected_replay"] = int(skip)
+                note["verdict"] = _v
+                note["replay_frames"] = verdict.get("replay_frames")
+                note["reason"] = verdict.get("reason")
+                if _v == "unknown":
+                    warn("段%d 接缝连续性**没测成**：%s", idx + 1,
+                         verdict.get("reason") or "探针没有画面可比")
+                log("段%d 接缝连续性 %s（复现 %s 帧 / 预期 %d 帧）：%s",
+                    idx + 1, _v,
+                    verdict.get("replay_frames"), int(skip),
+                    verdict.get("reason"))
+        except Exception as exc:                                  # pragma: no cover
+            warn("接缝连续性探针跳过段 %d (%s)", idx + 1, exc)
         aligned.append((path, skip))
     return aligned, notes
 
 
-def join(parts, out_path, fps=FPS, crf=14.0, stabilize=0.0):
+def join(parts, out_path, fps=FPS, crf=None, stabilize=0.0,
+         gop=None, bframes=None, preset=None, report=None, codec="h264"):
     """Concatenate segments, dropping each one's replayed opening.
 
     ``parts`` is ``[(path, skip_frames), ...]``. Segment N opens on an exact replay
@@ -572,38 +1372,90 @@ def join(parts, out_path, fps=FPS, crf=14.0, stabilize=0.0):
 
     ``stabilize`` additionally flattens the chain's slow drift away from its own
     opening; see ``drift_profile``. It costs one extra decoding pass and no GPU.
+
+    ``report`` is an optional dict filled in place with what the join learned, so
+    the caller can put it in the run report instead of leaving it in the log:
+
+    ``{"seams": [{"segment", "skip_frames", "seam_diff", "inner_median"}, ...],
+       "frames": int}``
+
+    Every entry is the difference between the previous segment's last frame and
+    the frame the next one was cut at, next to the median frame-to-frame
+    difference just inside that next segment. A seam that measures *far* above
+    its own inner baseline is a real splice -- usually a replay window whose
+    length in the script does not match the frame grid -- and that is exactly the
+    thing that is invisible in the log and obvious in the finished film.
     """
     if not parts:
         raise ValueError("nothing to join")
+    if crf is None and str(codec or "").strip().lower() not in (
+            "av1", "libsvtav1", "svtav1"):
+        # ★ AV1 走 None，让 ``_encode_video`` 取 AV1_CRF —— FILM_CRF=10 是 H.264
+        #   的刻度，原样搬到 SVT-AV1 上会得到一个又大又没必要的那一档。
+        crf = FILM_CRF
 
     # 裁切点按实测校准（回放的运动相位会漂几帧）；音频同样用校准后的值，
     # 否则画面接上了、声音还差半句。
     parts, _join_notes = resolve_join_points(parts, fps=fps)
 
-    probe, _ = load_clip(parts[0][0])
-    height, width = int(probe.shape[1]), int(probe.shape[2])
-    del probe
+    # ★ 画布从容器头读，不解码整段（见 video_size）。顺带把「各段分辨率不一致」
+    #   在这里拦下：混合分辨率的链在 pixel 交接模式下是**合法**的（那个模式可以
+    #   重编码缩放），但拼接必须在同一画布上编码，PyAV 只会在编码到第 N 段时
+    #   报一个 from_ndarray 的形状错误，离根因很远。
+    sizes = {}
+    for path, _skip in parts:
+        try:
+            sizes[path] = video_size(path)
+        except Exception as exc:                                  # pragma: no cover
+            warn("join: 读不出 %s 的尺寸（%s: %s）",
+                 os.path.basename(path), type(exc).__name__, exc)
+    distinct = sorted({s for s in sizes.values() if s[0] and s[1]})
+    if len(distinct) > 1:
+        raise ValueError(
+            "拼接失败：各段分辨率不一致（%s）。H3 一条链的成片只能有一种画布 —— "
+            "中途改过输出宽高，或某段是在 pixel 交接模式下重编码成别的尺寸。"
+            "把「H3 链路设置」/「H3 导演」的宽高统一，并用「选择渲染段」把"
+            "尺寸不对的段重渲一遍。"
+            % "、".join("%dx%d" % wh for wh in distinct))
+    if distinct:
+        width, height = distinct[0]
+    else:                                       # 头里读不到尺寸的极端情况
+        probe, _ = load_clip(parts[0][0])
+        height, width = int(probe.shape[1]), int(probe.shape[2])
+        del probe
 
     audio = _join_audio(parts, fps)
     frames = _StreamedFrames(parts, height, width,
                              gains=drift_profile(parts, stabilize, fps=fps))
-    components = VideoComponents(images=frames, audio=audio, frame_rate=Fraction(fps))
 
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     tmp = out_path + ".tmp.mp4"
+    # _save_h264 既支持惰性 _StreamedFrames，也支持真 tensor，所以不再需要
+    # 先 components 再 save_to 那一层；失败时它自己回落到 ComfyUI 官方路径。
+    # ★ 2026-12-03：编码/发布都要么完整成功、要么不留痕迹。
+    #   以前 ``_save_h264`` 抛错会把 ``.tmp.mp4`` 永久留在会话目录；而旧成片的
+    #   边车是**先删后发布**，``os.replace`` 一旦被播放器占用而失败，就只剩
+    #   一个没有音轨/帧缓存的 mp4。这里把边车删除挪到发布成功之后，失败时
+    #   清掉临时文件并原样保留旧成片与其边车。
     try:
-        VideoFromComponents(components).save_to(
-            tmp, format=VideoContainer.MP4, codec=VideoCodec.H264, crf=crf)
-    except (AttributeError, TypeError) as exc:
-        # Streaming leans on save_to only touching .shape and iteration. If a future
-        # ComfyUI indexes or moves the batch instead, fall back to the honest way.
-        warn("streamed join failed (%s); "
-                        "joining in memory instead", exc)
-        components = VideoComponents(images=frames.materialize(), audio=audio,
-                                     frame_rate=Fraction(fps))
-        VideoFromComponents(components).save_to(
-            tmp, format=VideoContainer.MP4, codec=VideoCodec.H264, crf=crf)
-    os.replace(tmp, out_path)
+        _save_clip_codec(tmp, frames, audio, fps, crf, codec,
+                         gop=gop, bframes=bframes, preset=preset)
+        os.replace(tmp, out_path)
+    except BaseException:
+        _cleanup_temp(tmp)
+        raise
+    # A joined film has no sidecars of its own. Remove the previous take's
+    # caches only after the replacement is published, so a failed publish
+    # cannot strip the old film of its own companions.
+    for sidecar_path in (_wav_path(out_path), _lufs_path(out_path),
+                         frames_cache.frames_path(out_path),
+                         frames_cache.commit_marker_path(out_path)):
+        _remove_sidecar(sidecar_path)
+    if report is not None:
+        report["seams"] = list(_join_notes or [])
+        report["frames"] = int(frames.total)
+        report["width"] = int(width)
+        report["height"] = int(height)
     return out_path, frames.total
 
 
@@ -699,7 +1551,8 @@ def _join_audio(parts, fps):
         # Prefer the float-PCM sidecar: reading the mp4 means a second AAC
         # generation on the way to the finished film.
         sidecar = _wav_path(path)
-        clip_audio = read_audio(sidecar) if os.path.exists(sidecar) else None
+        clip_audio = (read_audio(sidecar)
+                      if _sidecar_is_current(path, sidecar) else None)
         if clip_audio is not None:
             from_sidecar += 1
         else:
@@ -707,6 +1560,11 @@ def _join_audio(parts, fps):
         kept = max(0, frame_count(path) - skip)
         want_seconds = kept / float(fps)
         if clip_audio is None:
+            # ★ 2026-12-05（第 7 轮）：这里以前一声不吭 —— 一段"读不出音轨"的段在
+            #   成片里就是一段纯静音，而报告与日志都写着成功。用户听到 3 秒没声音，
+            #   回头查什么也查不到（下面按长度补零那条同理）。
+            warn("join audio: %s 读不出音轨 —— 这段在成片里是 %.2fs **纯静音**",
+                 os.path.basename(path), want_seconds)
             pieces.append((path, None, want_seconds))
             continue
         if rate is None:
@@ -719,12 +1577,21 @@ def _join_audio(parts, fps):
         want = int(round(want_seconds * rate))
         cut = waveform[..., start:start + want]
         if cut.shape[-1] < want:
+            # 音频流比画面短（截断的段文件、或尾锚被裁掉的那几帧）：补静音到画面长度。
+            warn("join audio: %s 的音轨比画面短 %.1f ms —— 段尾补静音，"
+                 "画面对齐不受影响，但那几帧没有声音",
+                 os.path.basename(path),
+                 (want - cut.shape[-1]) * 1000.0 / rate)
             cut = torch.cat(
                 [cut, torch.zeros(cut.shape[:-1] + (want - cut.shape[-1],), dtype=cut.dtype)],
                 dim=-1)
         pieces.append((path, cut, want_seconds))
 
     if rate is None:
+        # 没有任何一段读得出音轨（上面循环已逐段 warn 过）。以前这里直接 return None，
+        # 于是成片是一条**没有音轨**的 mp4，日志里除了几段"读不出音轨"之外没有任何一句
+        # 说到成片没声音 —— 拼接本身还是绿的。
+        warn("join audio: ⚠ %d 段全都读不出音轨 —— 成片**没有声音**" % len(parts))
         return None
 
     log("join audio: %d/%d segment(s) from WAV sidecar "
@@ -747,7 +1614,7 @@ def _join_audio(parts, fps):
         was_mastered = target is not None
         if target is None and audio_master.ENABLED:
             # 无伴生（旧版本产物，或成片后清理扫掉了伴生再重建音轨）：
-            # **先吸附**到最近的规范档位 —— 已母带化的音频离 -8/-13/-16
+            # **先吸附**到最近的规范档位 —— 已母带化的音频离 -11/-13/-16
             # 很近，吸附命中就按「已母带」对待，守卫放行或仅做电平校正；
             # 吸不上（离所有档都远）才是原始段，按音频自身分类走完整处理。
             # ★ 顺序是实测出来的（v17 重建，2026-10-18）：直接对已母带化
@@ -787,12 +1654,28 @@ def _join_audio(parts, fps):
                                            target_lufs=target,
                                            hp_hz=None if was_mastered
                                            else audio_master.HIGHPASS_HZ,
-                                           shape_tone=not was_mastered)
+                                           shape_tone=not was_mastered,
+                                           # ★ 上面整段注释说的"只做**电平**校正"，
+                                           #   必须由这个开关兑现：``pre_limit`` 在
+                                           #   ``master()`` 里默认 **True**，也就是先挂
+                                           #   一道 -9.1 dBFS 预限幅。实测同一份漂移段
+                                           #   （.lufs -8.0 / 解码 -9.45）过一遍预限幅后
+                                           #   峰值因子 7.05 → 3.01 dB、真峰 -1.00 →
+                                           #   -4.99 dBTP —— 动态被压掉 4 dB、还白扔
+                                           #   4 dB 头量，正是 v17 注释要避免的二次伤害。
+                                           #   ``master_segment`` 以前根本不转发这个参数。
+                                           pre_limit=not was_mastered)
             except Exception as exc:
                 warn("segment mastering skipped (%s: %s)",
                                 type(exc).__name__, exc)
         filled.append(piece)
-    # 接缝焊接：相邻段交界处的原位微淡入淡出（长度不变，只杀拼接咔哒声）。
+    # 接缝处理分两层，顺序不能反：
+    #   1) ``_ride_seam_levels`` 把接缝处的电平台阶摊成增益过渡 —— **默认关闭**
+    #      （``SEAM_RIDE_MS=0``，直接 return 0），实测立论不成立，见函数 docstring；
+    #   2) ``_weld_seam_fades`` 用 2 ms/侧 的微淡变杀掉两遍采样之间的波形不连续
+    #      —— 实测把「|x| 低于 -40 dBFS 的连续宽度」从 5.1-9.9 ms 压到 0.6-1.0 ms。
+    # 顺序反了的话，淡变会把还没骑平的电平一起淡掉，坑更深。
+    _ride_seam_levels(filled, rate)
     filled = _weld_seam_fades(filled, rate)
     waveform = torch.cat(filled, dim=-1)
 

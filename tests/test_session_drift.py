@@ -28,6 +28,8 @@
   ⑤ 磁盘 0 段（首渲未出片）+ 面板 20 → drift=False（无可错位对象）；
   ⑥ 磁盘 5 段 + 面板 0（PACK 未解析）→ drift=False（无比对对象）；
   ⑦ 脏 segs / 会话不存在 → 原形状不炸。
+  ⑧ 每段带 ``qc`` 标记（2026-12-05 第 7 轮 F-A）：manifest 里不干净的质检判决
+     要按**正确的段号**下发到面板；clean 与字段缺失都不出标记。
 
 跑法: python tests/test_session_drift.py
 """
@@ -55,7 +57,7 @@ def check(cond, msg):
         FAIL.append(msg)
 
 
-# routes.py import aiohttp + common(要 torch)：用最小桩替换，被测逻辑原样跑。
+# routes.py 顶层要 aiohttp（离线没装/不想装）：换成最小桩，被测逻辑原样跑。
 class _FakeWeb:
     def json_response(self, *a, **k):
         return None
@@ -71,20 +73,6 @@ class _FakeAiohttp:
         pass
 
 
-class _FakeCommon:
-    @staticmethod
-    def log(msg, *args):
-        pass
-
-    @staticmethod
-    def safe_session_name(*cands):
-        for raw in cands:
-            text = str(raw or "").strip()
-            if text:
-                return text[:60]
-        return "h3_pack"
-
-
 sys.modules.setdefault("aiohttp", _FakeAiohttp())
 
 rd_loader = importlib.machinery.SourceFileLoader(
@@ -95,7 +83,15 @@ routes.__package__ = "marquee_director"
 _pkg = type(sys)("marquee_director")
 _pkg.__path__ = [PKG]
 sys.modules["marquee_director"] = _pkg
-sys.modules["marquee_director.common"] = _FakeCommon()
+# 桩打在 core.log（静默）+ core.naming（用真模块：只依赖标准库，而会话名→目录名
+# 恰恰是这条路由要测的事）。以前桩打在 common 门面上，等于让门面替测试决定语义。
+_core = type(sys)("marquee_director.core")
+_core.__path__ = [os.path.join(PKG, "core")]
+sys.modules["marquee_director.core"] = _core
+_log = type(sys)("marquee_director.core.log")
+_log.log = _log.warn = lambda *a, **k: None
+sys.modules["marquee_director.core.log"] = _log
+_core.log = _log
 rd_loader.exec_module(routes)
 
 # --- fixture：一个带 5 个 seg mp4 的会话目录 + 一个空目录（首渲未出片）--------
@@ -126,20 +122,20 @@ r = routes._session_state("drift_sess")
 check(r.get("ok") is True, "① 会话应找得到")
 check(r.get("disk_count") == 5, "① disk_count 应为 5，实际 %s" % r.get("disk_count"))
 check(r.get("drift") is False, "① 不带 segs 时 drift 必须为 False（老调用方无感）")
-check(r.get("planned_segs") is None, "① planned_segs 应为 None")
+check(r.get("debug", {}).get("planned_segs") is None, "① planned_segs 应为 None")
 check(r.get("done") == 5, "① done 按连续段数 = 5，实际 %s" % r.get("done"))
 check(len(r.get("segments") or []) == 5, "① 仍应返回 5 条段记录")
 
 # ② 一致
 r = routes._session_state("drift_sess", 5)
 check(r.get("drift") is False, "② segs==disk 时 drift=False")
-check(r.get("planned_segs") == 5, "② planned_segs 回显")
+check(r.get("debug", {}).get("planned_segs") == 5, "② planned_segs 回显")
 
 # ③ 磁盘段数**超过**面板计划 = 真漂移（用户实况：磁盘 21 vs 面板 20）
 r = routes._session_state("drift_sess", 3)
 check(r.get("drift") is True, "③ 磁盘 5 段 > 面板 3 段时要报 drift")
-check(r.get("disk_count") == 5 and r.get("planned_segs") == 3,
-      "③ disk_count/planned_segs 应如实返回两边数字")
+check(r.get("disk_count") == 5 and r.get("debug", {}).get("planned_segs") == 3,
+      "③ disk_count/debug.planned_segs 应如实返回两边数字")
 check(r.get("done") == 5, "③ done 仍是磁盘连续口径（不能被探测带偏）")
 
 # ③' 磁盘是 1..N 连续前缀、N < 面板计划 = **渲到一半停了**，不是漂移。
@@ -153,7 +149,7 @@ r = routes._session_state("drift_sess", 20)
 check(r.get("drift") is False,
       "③' 磁盘 1..5 连续、面板 20 段 = 没渲完/被中断，不许报漂移（实得 %s）"
       % r.get("drift"))
-check(r.get("disk_count") == 5 and r.get("planned_segs") == 20,
+check(r.get("disk_count") == 5 and r.get("debug", {}).get("planned_segs") == 20,
       "③' 两边数字仍要如实返回（横幅不亮，但 console 与排查要用）")
 check(r.get("done") == 5, "③' done 仍是 5，断点续渲从第 6 段接着跑")
 
@@ -172,7 +168,7 @@ finally:
 # ④ 脏输入不炸
 r = routes._session_state("drift_sess", "abc")
 check(r.get("drift") is False, "④ 非数字 segs 退化为不探测")
-check(r.get("planned_segs") is None, "④ 非数字 segs → planned_segs=None")
+check(r.get("debug", {}).get("planned_segs") is None, "④ 非数字 segs → planned_segs=None")
 
 # ⑤ 空目录 + 面板 20 段：首渲未出片，磁盘 0 段 vs 面板 20 → 不判漂移
 #    （2026-10-18 用户实况：刷新落在第一段落盘前，横幅误喊「PACK 改过」）
@@ -188,11 +184,42 @@ check(r.get("done") == 0, "⑤ done=0")
 r = routes._session_state("drift_sess", 0)
 check(r.get("drift") is False,
       "⑥ 面板 0 段时 drift=False（PACK 未解析，段数无比对意义）")
-check(r.get("planned_segs") == 0, "⑥ planned_segs 回显 0")
+check(r.get("debug", {}).get("planned_segs") == 0, "⑥ planned_segs 回显 0")
 
 # ⑦ 会话不存在时仍带新字段的默认形状
 r = routes._session_state("nope")
 check(r.get("ok") is False and r.get("segments") == [], "⑦ 不存在会话保持原形状")
+
+# ⑧ 每段带 qc 标记（2026-12-05 第 7 轮 F-A）：质检判决以前只进控制台日志，而日志
+#    按大小轮转 —— 「重渲三次仍烧字」的段在面板上看着和干净的段没两样。现在三态
+#    里不干净的几项要从 /h3/session 出来。守三件事：
+#      · **对齐**：manifest 的 index 是 0 起的循环序，seg_NN 是 1 起 —— 标错一段
+#        比不标更糟（用户会去复核一条没问题的链）；
+#      · **不吵**：clean 与「字段缺失」（门控默认关）都不出标记；
+#      · **顺序稳定**：字幕在前、语音在后，前端拼文案不靠运气。
+with open(os.path.join(SESS, "manifest.json"), "w", encoding="utf-8") as fh:
+    json.dump({"segments": [
+        {"index": 0, "subtitle_qc": "clean"},
+        {"index": 1, "subtitle_qc": "exhausted"},
+        {"index": 2, "dialogue_qc": "mismatch", "dialogue_qc_reason": "听到 7 句"},
+        {"index": 3, "subtitle_qc": "skipped", "dialogue_qc": "skipped"},
+        {"index": 4},
+    ]}, fh)
+rows = {s["index"]: s for s in routes._session_state("drift_sess")["segments"]}
+check([rows[i]["qc"] for i in (1, 2, 3, 4, 5)] == [
+    [], ["subtitle_exhausted"], ["dialogue_mismatch"],
+    ["subtitle_skipped", "dialogue_skipped"], []],
+    "⑧ qc 标记要对上段号、只报不干净的项、字幕先于语音，实得 %s"
+    % {i: rows[i]["qc"] for i in sorted(rows)})
+check(all(isinstance(s["qc"], list) for s in rows.values()),
+      "⑧ qc 恒为列表：段条目结构不能随质检状态变形（面板不用防『这个键今天有没有』）")
+check(all(s["qc"] == [] for s in
+          routes._session_state("drift_empty")["segments"]),
+      "⑧ 没有 manifest 时 qc 必须是空表，不能凭空喊质检不过")
+os.remove(os.path.join(SESS, "manifest.json"))
+
+for s in routes._session_state("drift_sess")["segments"]:
+    check(s["qc"] == [], "⑧ manifest 被清掉后 qc 应回到空表（实得 %s）" % s["qc"])
 
 shutil.rmtree(TMP, ignore_errors=True)
 
@@ -202,4 +229,5 @@ if FAIL:
         print("  -", m)
     sys.exit(1)
 print("全部通过：段数漂移探测就位（①老调用无感 ②一致不报 ③双向漂移都报 "
-      "④脏输入容错 ⑤磁盘 0 段不误报 ⑥面板 0 段不误报 ⑦done 口径不变）。")
+      "④脏输入容错 ⑤磁盘 0 段不误报 ⑥面板 0 段不误报 ⑦done 口径不变 "
+      "⑧质检标记对齐段号）。")

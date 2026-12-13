@@ -109,9 +109,15 @@ check(st3.real_count == 2 and st3.reuse_count == 16,
 check(TC.guards_for(20) == (2, -2), "20 步应沿用上游 (2,-2)")
 check(TC.guards_for(8) == (1, -1), "8 步（turbo 链）应收紧到 (1,-1)")
 check(TC.guards_for(4) is None, "4 步不该启用")
-check(TC._steps_of(torch.linspace(1, 0, 8)) == 8, "tensor sigmas 步数推导错了")
-check(TC._steps_of([1.0, 0.5]) == 2, "序列 sigmas 步数推导错了")
+# ★ v0.1 修正口径：ComfyUI 的真实 forward 次数是 len(sigmas)-1，不是 len(sigmas)。
+#   旧断言把 8 当成步数，会让末步守卫后移一步（末 2 步只护住 1 步）。
+check(TC._steps_of(torch.linspace(1, 0, 8)) == 7,
+      "tensor sigmas 步数推导错了（应为 len-1）")
+check(TC._steps_of([1.0, 0.5]) == 1,
+      "序列 sigmas 步数推导错了（应为 len-1）")
 check(TC._steps_of(None) == 0, "sigmas=None 应判 0（= 不启用）")
+check(TC._steps_of("not-a-schedule") == 0,
+      "字符串不是 sigma 调度表，必须判 0（否则误启用）")
 
 
 class _FakeModel:

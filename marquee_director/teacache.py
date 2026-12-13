@@ -56,6 +56,11 @@ import torch
 TEACACHE_MAX_THRESH = 0.5
 TEACACHE_START_STEP = 2
 TEACACHE_END_STEP = -2
+#: 事前警告的阈值下限。**不是**"低于它就不跳步"，而是"低于它我们没有实测支撑去吓人的"。
+#: 2026-12-06 现场：0.15 → 真跑 5/10 与 4/10；0.10 → 真跑 9/20、4/13 —— 这两个档
+#: 都实打实跳掉了调度步数的一半以上。``accumulated < thresh`` 才复用，所以阈值越小
+#: 复用越少、越接近关；0.05 以下本机没量过，那条 ⚠ 就不该以"实测"的名义出现。
+TEACACHE_NOTE_THRESH = 0.05
 
 
 @dataclasses.dataclass
@@ -160,19 +165,53 @@ def make_wrapper(
 
 
 def _steps_of(sigmas) -> int:
-    """sigma 调度表 → 采样步数。认 tensor（第 0 维）与序列；判不出来给 0。"""
+    """sigma 调度表 → **真实 forward 次数**。认 tensor（第 0 维）与序列。
+
+    ★★★ 这里的 off-by-one 会让"末 N 步必须真跑"的守卫整体失效。
+
+    ComfyUI 的采样循环（``comfy/samplers.py`` / ``comfy/k_diffusion/sampling.py``）
+    是::
+
+        total_steps = len(sigmas) - 1
+        for i in range(len(sigmas) - 1):   # 真实 forward 次数
+
+    sigmas 有 len 个元素，但相邻两项之间才是一次去噪步 —— 所以真实步数是
+    ``len(sigmas) - 1``。旧实现直接返回 ``len(sigmas)``，后果有两层：
+
+    1. ``should_reuse`` 的 ``effective_end = total_steps + end_step`` 整体后移
+       一步。``(2, -2)`` 本该护住末 2 步，实际只护住末 1 步 —— 倒数第二步
+       被 TeaCache 复用，那一步恰好是最该真跑的收敛段。
+    2. ``guards_for`` 的分档边界错位：真 5 步（sigmas 长 6）被判成 6 步而
+       错误启用，真 11 步被判成 12 步而用了更激进的 ``(2,-2)``。
+
+    实测（``tests/_repro_teacache_steps.py``，修复前）::
+
+        sigmas 长度 21 -> 真实 20 步，本包判 21
+          应真跑的末 2 步 [18,19]，实际真跑 [0,1,19] -> 步 18 被错误复用
+        真 5 步 -> 本包判 (1,-1) / 应为 None（不该启用）
+        真 11 步 -> 本包判 (2,-2) / 应为 (1,-1)
+
+    判不出来给 0（= 不启用）。
+    """
     if sigmas is None:
         return 0
     shape = getattr(sigmas, "shape", None)
+    n = 0
     if shape is not None and len(shape) >= 1:
         try:
-            return int(shape[0])
+            n = int(shape[0])
         except Exception:
             return 0
-    try:
-        return len(sigmas)
-    except TypeError:
-        return 0
+    else:
+        # ★ 字符串也有 __len__，但不能当 sigma 调度表 ——
+        #   len("not-a-schedule") == 13 会让短链守卫误判成 12 步并启用 TeaCache。
+        if isinstance(sigmas, (str, bytes, bytearray)):
+            return 0
+        try:
+            n = len(sigmas)
+        except TypeError:
+            return 0
+    return max(0, n - 1)
 
 
 def guards_for(steps: int):
@@ -186,6 +225,56 @@ def guards_for(steps: int):
     if steps >= 6:
         return (1, -1)
     return None
+
+
+def reuse_bound(steps, thresh):
+    """事前（还没跑）能知道的极限：``(最少真跑, 最多复用)``，不启用给 None。
+
+    TeaCache 只在 ``[start_step, effective_end)`` 这段窗口里跳步，所以窗口长度
+    就是复用的**上界**。到底跳几步要看相邻步的 rel-L1，跑完由
+    :func:`counts_note` 给准确值 —— 这里是给采样链看门用的上界，别当实测读。
+
+    为什么需要它：2026-12-06 现场「输出像蒙着一层玻璃」，日志里那行只有
+    「res_multistep + 10 步 · TeaCache 0.15」—— 10 步看起来够用，而这台机器
+    当天实际是**真实 5 步 + 复用 5 步**（log 421）。步数控件说的是调度表长度，
+    不是去噪预算，这两件事在日志里从来没并排出现过。
+    """
+    try:
+        thresh = float(thresh or 0.0)
+        steps = int(steps or 0)
+    except (TypeError, ValueError):
+        return None
+    if thresh <= 0.0 or thresh > TEACACHE_MAX_THRESH:
+        return None
+    guards = guards_for(steps)
+    if guards is None:
+        return None
+    start_step, end_step = guards
+    effective_end = end_step if end_step >= 0 else steps + end_step
+    window = max(0, effective_end - start_step)
+    return (max(0, steps - window), window)
+
+
+def reuse_warning(state):
+    """跑完之后，用**实测**计数判断这趟的去噪预算是否已经被吃掉一半以上。
+
+    判据是 ``real_count``（真跑的 forward）而不是配置的步数：现场 13 步 @0.10
+    实测真实 4 步（复用 9），20 步 @0.10 实测真实 9 步 —— 阈值同名不同命，
+    只有计数能分辨。给不出结论（没挂 wrapper / 一步没跑）时返回空串。
+    """
+    if state is None:
+        return ""
+    total = int(getattr(state, "step_idx", 0) or 0)
+    real = int(getattr(state, "real_count", 0) or 0)
+    if total < 6 or real <= 0:
+        return ""
+    if real * 2 > total:
+        return ""
+    return ("本趟调度 %d 步，实际只真跑了 %d 步（复用 %d）—— 高频细节是后半段"
+            "步数收敛出来的，跳掉就补不回来。这就是「像蒙着一层玻璃、不够清透」"
+            "最直接的那条原因；把 teacache_thresh 压到 %.2f 以下（本机 0.10/0.15 "
+            "已实测跳掉一半以上）或置 0，用同一颗种子再看。"
+            % (total, real, total - real, TEACACHE_NOTE_THRESH))
 
 
 def wrap(model, settings):

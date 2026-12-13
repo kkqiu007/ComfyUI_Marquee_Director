@@ -90,26 +90,30 @@ FFMPEG_TOLERANCE_LU = 0.15
 def _ensure_stub_package():
     """Register a synthetic parent package for standalone audio_master loads.
 
-    ``audio_master.py`` does ``from .common import log, warn`` at module level,
-    so a bare ``spec_from_file_location`` load dies on the relative import.
-    The real ``common.py`` imports torch (and through the package init,
-    ``comfy.utils``), so we stub it: a print-based ``log``/``warn`` keeps this
-    checker usable offline, which is the whole point. Idempotent -- test 7
-    reloads the module once per env value and every load shares the stub.
+    ``audio_master.py`` does ``from .core.log import log`` at module level, so a
+    bare ``spec_from_file_location`` load dies on the relative import. Left to the
+    real package it would work (``core/`` is stdlib-only), but the root logger
+    swallows INFO -- so we stub ``core.log`` with a print-based one and keep this
+    checker's output visible offline, which is the whole point. Idempotent --
+    test 7 reloads the module once per env value and every load shares the stub.
     """
     pkg_name = "audio_master_check_pkg"
-    if pkg_name + ".common" not in sys.modules:
+    if pkg_name + ".core.log" not in sys.modules:
         pkg = types.ModuleType(pkg_name)
         pkg.__path__ = [os.path.dirname(os.path.abspath(MODULE))]
         sys.modules[pkg_name] = pkg
-        common = types.ModuleType(pkg_name + ".common")
+        core = types.ModuleType(pkg_name + ".core")
+        core.__path__ = [os.path.join(pkg.__path__[0], "core")]
+        common = types.ModuleType(pkg_name + ".core.log")
 
         def _log(msg, *args):
             print(msg % args if args else msg, file=sys.stderr)
 
         common.log = _log
         common.warn = _log
-        sys.modules[pkg_name + ".common"] = common
+        core.log = common
+        sys.modules[pkg_name + ".core"] = core
+        sys.modules[pkg_name + ".core.log"] = common
     return pkg_name
 
 
@@ -119,7 +123,7 @@ def load_audio_master():
     ``marquee_director/__init__.py`` pulls in ``nodes.py``, which imports
     ``comfy.utils`` -- only importable inside a running ComfyUI. Loading the
     single file keeps this check usable offline; ``audio_master`` itself needs
-    nothing but numpy and scipy (see ``_ensure_stub_package`` for the ``.common``
+    nothing but numpy and scipy (see ``_ensure_stub_package`` for the ``.core.log``
     relative import).
     """
     path = os.path.abspath(MODULE)

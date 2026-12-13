@@ -13,6 +13,7 @@ import importlib.util
 import os
 import re
 import sys
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.join(os.path.dirname(HERE), "marquee_director")
@@ -45,13 +46,20 @@ _io.Clip = _io.String = _io.Boolean = _io.Combo = _io.Int = _io.Float = _IO()
 sys.modules["comfy_api.latest.io"] = _io
 
 # 包上下文（translate_nodes 用相对导入 `from . import prompt_pack`）
-_pkg = __import__("types").ModuleType("marquee_director")
+_pkg = types.ModuleType("marquee_director")
 _pkg.__path__ = [os.path.dirname(PKG)]
 sys.modules["marquee_director"] = _pkg
-_c = __import__("types").ModuleType("marquee_director.common")
+# translate_nodes 顶层只要 log —— 桩打在 core.log 这一层，
+# 不打在 common 门面上：门面会把它转发的所有名字一起拖进来，桩就白打了。
+_core = types.ModuleType("marquee_director.core")
+_core.__path__ = []
+sys.modules["marquee_director.core"] = _core
+_c = types.ModuleType("marquee_director.core.log")
 _c.log = lambda *a, **k: None
-sys.modules["marquee_director.common"] = _c
-_pkg.common = _c
+_c.warn = lambda *a, **k: None
+_c.LOG_PREFIX = "[H3 Director]"
+sys.modules["marquee_director.core.log"] = _c
+_core.log = _c
 
 
 def _load(path, name):
@@ -209,6 +217,80 @@ nd = tn._norm_dialogue("「你到底想怎样？」")
 check(nd == "<d>[Chinese] 你到底想怎样？</d>", "T7b 引号对白规范化 + 补 [Chinese]")
 nd2 = tn._norm_dialogue("<d>[EN] line</d>")
 check(nd2 == "<d>[EN] line</d>", "T7c 已有语言标签原样保留")
+
+print()
+print("=" * 72)
+print("T8 调用全程失败时的兜底：台词不能丢，[[Dn]] 不能漏进提示词（第 6 轮 T1）")
+print("=" * 72)
+# 兜底那条路（translate_nodes 的 `_translate_single` except 分支）以前只
+# `restore_structure` 就交给 `strip_residual_cjk` —— 而后者按 `<d>…</d>` 就地识别、
+# 不认识 `[[Dn]]`（它的 store 参数只是签名兼容）。结果是台词整段留在 store 里
+# **丢了**，字面量 `[[D1]]` 反倒原样进 H3 提示词，节点还报 SUCCESS。
+_out = []
+_io.NodeOutput = lambda *a: (_out.append(a), None)[1]
+_orig_api = tn._api_generate
+_orig_progress = getattr(tn, "_check_interrupt", None)
+tn._api_generate = lambda *a, **k: (_ for _ in ()).throw(
+    ConnectionError("夹具：网络断了"))
+try:
+    tn.H3ScriptTranslate.execute(
+        clip=None, text=ZH_PACK, enabled=True, model_source="openai_api",
+        thinking=False, chunk_chars=900, max_length=3072, temperature=0.3,
+        seed=0, api_base_url="https://invalid.invalid/v1", api_model="m",
+        api_key="k", api_key_env="", api_timeout=30.0, api_interval=0,
+        api_batch_chars=3000, extra_rules="")
+finally:
+    tn._api_generate = _orig_api
+check(len(_out) == 1, "execute 应产出一次结果，实得 %d" % len(_out))
+if _out:
+    result, rep = _out[0][0], _out[0][1]
+    check("[[D" not in result,
+          "兜底输出里漏进了台词占位符字面量 —— 台词没归位就被送进提示词")
+    check("[[S" not in result, "兜底输出里漏进了结构行占位符字面量")
+    check("信呢？" in result and "烧了。" in result,
+          "台词内容在兜底那条路上丢了（应逐字保留 <d> 里的原文）")
+    check("调用失败" in rep, "报告没写这块是**调用失败**后剥离透传的 —— 节点报成功而"
+                            "用户看不出没翻")
+    leaked = len(re.findall(r"[一-鿿]", re.sub(r"<d>.*?</d>", "",
+                       re.sub(r"^[A-Za-z_ ]+ / .*$", "", result, flags=re.M))))
+    check(leaked == 0, "兜底之后台词块外还残留 %d 个汉字（§4.4 G 类）" % leaked)
+
+print()
+print("=" * 72)
+print("T9 「追加规则」在二翻与逐行救捞里不能消失（第 6 轮 T5）")
+print("=" * 72)
+# 追加规则原来只拼进首翻/批量那两条提示词（``system``），二翻走 ``RETRY_PROMPT``、
+# 逐行救捞走 ``LINE_SALVAGE_PROMPT`` 都是**裸模板**。用户写的是「人名保留拼音」这类
+# 铁律之外的自定义约束，机械自查（占位符/事实项/残留中文）根本不知道它存在 ——
+# 于是最需要规则的兜底轮恰恰把规则丢了，且报告里一个字不提。
+_prompts = []
+tn._api_generate = lambda base, model, key, prompt, *a, **k: (
+    _prompts.append(prompt), "这一段还是中文。")[1]
+try:
+    tn.H3ScriptTranslate.execute(
+        clip=None, text=ZH_PACK, enabled=True, model_source="openai_api",
+        thinking=False, chunk_chars=900, max_length=3072, temperature=0.3,
+        seed=0, api_base_url="https://api.invalid.invalid/v1", api_model="m",
+        api_key="k", api_key_env="", api_timeout=30.0, api_interval=0,
+        api_batch_chars=0, extra_rules="RULE-ZZZ：人名一律保留拼音")
+finally:
+    tn._api_generate = _orig_api
+check(len(_prompts) >= 3,
+      "夹具应把首翻→二翻→逐行救捞三级都走一遍，实发 %d 次调用" % len(_prompts))
+_missing = [i for i, p in enumerate(_prompts) if "RULE-ZZZ" not in p]
+check(not _missing,
+      "%d 次调用里有 %d 次没带上「追加规则」（第 %s 次）—— 兜底轮丢了用户的规则"
+      % (len(_prompts), len(_missing), _missing))
+check(any("追加规则" in p for p in _prompts), "规则段落标题没进任何一次调用")
+# 走过哪几张模板要说得出来 —— 否则夹具哪天只跑首翻，上面那条会假绿。
+_first = str(tn.TRANSLATE_PROMPT).splitlines()[0].split("{")[0][:24]
+_retry = str(tn.RETRY_PROMPT).splitlines()[0].split("{")[0][:24]
+_salv = str(tn.LINE_SALVAGE_PROMPT).splitlines()[0].split("{")[0][:24]
+for _tag, _mk in (("首翻", _first), ("二翻", _retry), ("逐行救捞", _salv)):
+    hit = [p for p in _prompts if _mk in p]
+    check(hit and all("RULE-ZZZ" in p for p in hit),
+          "%s模板实发 %d 次，其中带规则的 %d 次" % (_tag, len(hit),
+                              sum(1 for p in hit if "RULE-ZZZ" in p)))
 
 print()
 print("FAILS:", FAILS if FAILS else "无 —— 全部通过")

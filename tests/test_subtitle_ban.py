@@ -95,6 +95,8 @@ if count_rule(shot_text) != n_d:
 #     ① 实验证伪 —— v25sub 块内已无标签,seg_02 照样烧字;
 #     ② 官方 §4.4 原文要求语言标签**在块内**,挪出去才是偏离规范;
 #     ③ 会打断 QC 台词正则 `\(S(\d)\)\s*<d>` —— 实测闸门退化成"未解析到台词"。
+#        (2026-12-10 补:该正则属于未安装的外部包,此条已不作为约束;回滚
+#         仍成立,靠的是 ① 实验证伪 + ② 官方 §4.4 要求标签在块内。)
 #   这里保留一条**反向**断言,防止有人再改回去:
 # ===========================================================================
 TAGGED = ("[Shot 3] At 00:03.200 she speaks. (S2) <d>[Chinese] 汝与曹贼何异？</d> "
@@ -106,9 +108,15 @@ _shot2 = pp.to_shots_json([_seg2], "t")["shots_info"][0]["shot"]
 # ① 交付产物必须保留块内语言标签(官方 §4.4)
 if not re.search(r"<d>\s*\[Chinese\]", _shot2):
     FAIL.append("交付产物丢了块内语言标签(官方 §4.4 要求块内保留)")
-# ② (Sx) 与 <d> 必须紧邻 —— QC 台词正则 \(S(\d)\)\s*<d> 依赖它
-if not re.search(r"\(S2\)\s*<d>", _shot2):
-    FAIL.append("(Sx) 与 <d> 不再紧邻 —— 会打断 QC 台词解析")
+# ② (Sx) 与 <d> 之间只允许隔一个言语动词锚点(§4.4 官方形态)
+#   原断言是紧邻 `\(S2\)\s*<d>`,依赖外部 comfyui-h3-video-qc 的台词正则
+#   `\(S(\d)\)\s*<d>`。2026-12-10 该包本机未安装,且包内 dialogue_qc 的
+#   _DIALOG_RE 只以 `<d…>` 取块、speaker 靠 _SPEAKER_RE 独立扫行,不需要紧邻。
+#   现在锚点是规范要求的,断言改成"锚点两侧不掺别的散文"。
+#   ⚠ 若日后重装 comfyui-h3-video-qc,其正则需放宽成
+#     \(S(\d)\)(?:\s+says:)?\s*<d>,否则闸门会退化成"未解析到台词"。
+if not re.search(r"\(S2\)\s+%s\s*<d>" % pp.DIALOGUE_SPEECH_VERB_EN, _shot2):
+    FAIL.append("(Sx) 与 <d> 之间缺言语动词锚点,或掺进了别的散文")
 # ③ 防字幕禁令仍要紧贴 </d>
 _m = re.search(r"<d>.*?</d>", _shot2, re.S)
 if not _m or not re.match(r"^\s*AUDIO-ONLY", _shot2[_m.end():_m.end() + 16]):

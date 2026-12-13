@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
 """Director 层时间逻辑离线回归（D 层深挖，2026-09-30 四层排查产物）。
 
-覆盖 `_off_dialogue`（切点避台词，09-20 夹取 + 09-27 夹取再验两次修复的
-载体）与 `segment_windows`（首/中/末/硬切的回放窗与尾窗矩阵）。这些判据
-与具体剧本无关 —— 换任何脚本都必须成立。
+覆盖 `segment_windows`（首/中/末/硬切的回放窗与尾窗矩阵）与
+`to_shots_json` / `_shot_plan` 的口径一致性。这些判据与具体剧本无关 ——
+换任何脚本都必须成立。
+
+★ 2026-12-12：原先的 D1–D4 验的是 `_off_dialogue`（"切点避开台词"的挪刀器）。
+  节点不再改分镜，切点由作者写死，这个函数连同它的四条测试一起退役 ——
+  留桩等于让回归去验一个不存在的决定。段界守恒改由 `test_v61_no_autosplit.py` 钉。
 
 跑法：  python tests/test_director_time.py   （全绿退出码 0）
 """
@@ -31,44 +35,6 @@ def check(cond, msg):
 
 HW = pp.grid_seconds(pp.HANDOFF_SECONDS)   # 1.625
 
-print("=" * 72)
-print("D1 _off_dialogue：切在台词进行中")
-print("=" * 72)
-spans = [(10.0, 14.0)]                    # 一句 4 秒台词
-c = pp._off_dialogue(12.0, spans, 8.0, 18.0)
-check(c == round(14.0 + HW, 3),
-      "D1a 切在句中 → 推到句尾+尾窗 %.3f（实得 %s）" % (14.0 + HW, c))
-# 句尾+尾窗(15.625)越界 → 夹取到界内最近的合法点 = 句尾 14.0（09-20 夹取修复）
-c2 = pp._off_dialogue(12.0, spans, 8.0, 14.5)
-check(c2 == 14.0, "D1b 右界 14.5：句尾+尾窗越界 → 夹取到句尾 14.0（实得 %s）" % c2)
-
-print()
-print("=" * 72)
-print("D2 _off_dialogue：切点离台词结束不足尾窗")
-print("=" * 72)
-c3 = pp._off_dialogue(14.8, spans, 8.0, 18.0)   # 台词 14.0 结束，切点 14.8 < 14.0+1.625
-check(c3 == round(14.0 + HW, 3),
-      "D2a 尾窗内切点 → 推到句尾+尾窗（实得 %s，避免回放重复语音）" % c3)
-
-print()
-print("=" * 72)
-print("D3 _off_dialogue：夹取后仍压台词 → 放弃（09-27 再验修复）")
-print("=" * 72)
-long_span = [(23.5, 31.0)]                # 7.5 秒长台词
-c4 = pp._off_dialogue(27.6, long_span, 26.0, 27.6)
-check(c4 is None,
-      "D3 合法区间整体落在台词内部 → 返回 None 不硬切（实得 %s）" % c4)
-
-print()
-print("=" * 72)
-print("D4 _off_dialogue：干净切点原样返回")
-print("=" * 72)
-c5 = pp._off_dialogue(8.0, spans, 5.0, 9.5)     # 台词 10-14，切点 8.0 离台词远
-check(c5 == 8.0, "D4 与台词无关的切点不动（实得 %s）" % c5)
-c6 = pp._off_dialogue(17.0, spans, 15.9, 18.0)  # 台词结束 14.0+1.625=15.625 < 17.0
-check(c6 == 17.0, "D4b 台词结束+尾窗之后的切点不动（实得 %s）" % c6)
-
-print()
 print("=" * 72)
 print("D5 segment_windows：首/中/末/硬切窗口矩阵")
 print("=" * 72)

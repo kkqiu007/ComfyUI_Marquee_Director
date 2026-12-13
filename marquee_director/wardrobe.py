@@ -583,7 +583,7 @@ def _load_neutralize_json():
         #   完成态锁）。文件写坏时静默返回空规则 = 服装兜底整体失效，而成片里
         #   的表现只是"某一段的衣服不对" —— 排查时根本想不到是这里。
         #   2026-09-19 的「首段自造服装」事故就是靠这套规则修的。
-        from .common import log
+        from .core.log import log
         log("wardrobe: 读不了 %s（%s）—— 本次不做服装兜底，成片可能自造服装",
             os.path.basename(_NEUTRALIZE_JSON), exc)
     _neutralize_cache = out

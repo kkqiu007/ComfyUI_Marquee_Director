@@ -23,7 +23,7 @@
      出现过的 124/311/209/277 帧逐个对上，且全域只向上、幂等、合法；
   ⑥ 越过训练上限仍然闭合：15s(360) → 396，而不是 None；
   ⑦ 解析层与渲染层同源：``prompt_pack.chain_seconds`` 与
-     ``common.chain_length`` 对同一秒数给出同一帧数。
+     ``core.grid.chain_length`` 对同一秒数给出同一帧数。
 
 跑法（必须用 ComfyUI 的 venv，common 依赖 comfy_extras）：
     <ComfyUI>/.venv/Scripts/python.exe tests/test_h3_limits.py
@@ -37,7 +37,8 @@ sys.path.insert(0, COMFY_ROOT)
 sys.path.insert(0, os.path.dirname(PKG))
 sys.path.insert(0, PKG)
 
-from marquee_director import common as C                             # noqa: E402
+# 这些全是帧网格数学，住在 core.grid（纯标准库层，不需要 comfy）。
+from marquee_director.core import grid as C                          # noqa: E402
 from marquee_director import director as D                           # noqa: E402
 
 
@@ -154,7 +155,7 @@ def test_parse_and_render_agree():
     for secs in (5.0, 5.17, 7.29, 8.0, 8.71, 10.12, 11.0, 11.54, 12.96, 13.2, 15.0):
         parsed = int(round(pp.chain_seconds(secs) * pp.FPS))
         assert parsed == C.chain_length(C.seconds_to_frames(secs)), (secs, parsed)
-    print("PASS ⑦ prompt_pack.chain_seconds 与 common.chain_length 同源")
+    print("PASS ⑦ prompt_pack.chain_seconds 与 core.grid.chain_length 同源")
 
 
 if __name__ == "__main__":

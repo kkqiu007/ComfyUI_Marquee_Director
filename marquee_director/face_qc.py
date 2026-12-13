@@ -25,8 +25,9 @@ denoise 给多少就修多少，修完就贴回去。于是 denoise 调高一档
 2. **detail** —— 人脸区域的高频能量（拉普拉斯方差）。修糊了会**掉**。
    这是识别蜡像脸的主力：ArcFace 对轻微的"变光滑"其实相当宽容，
    而人眼对"塑料感"极其敏感 —— 两者必须同时看。
-3. **stability** —— 相邻帧之间的 ArcFace 余弦均值。脸在逐帧"沸腾"
-   （每帧微调一点、连起来像水在流）时，均值会明显低于静止镜头。
+3. **stability** —— **采样序列里真相邻**两帧之间的 ArcFace 余弦均值。脸在逐帧"沸腾"
+   （每帧微调一点、连起来像水在流）时，均值会明显低于静止镜头。不相邻的帧对不参与
+   （那是跨镜头漂移，不是沸腾）；凑不出相邻对时这一项**不判**，报告写"稳定未测"。
 
 ★ 依赖缺失一律降级，不报错
 ------------------------------------------------------------------
@@ -41,10 +42,13 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from .common import log
+from .core.log import log
 
-# ArcFace 余弦：同一人通常 >0.5，0.30 是业界公认的通过线。
-# 我们的判据不是"是不是同一个人"，而是"有没有比修前掉得离谱"，所以默认很宽松。
+# ★ 2026-12-05（第 7 轮）更正注释：这里量的是**修后 vs 修前**同一帧同一张脸的
+#   余弦（``pair`` 按帧配对），不是"与参考图是不是同一个人"—— 业界那条"0.30 是
+#   公认通过线"说的是后者，与本判据无关，旧注释把两件事写在一起，读起来像这里的
+#   门槛比业界严了一倍、其实不是。掉到 0.72 以下 = embedding 换了大半，五官被修
+#   成了另一个人。与"修前本来就低（侧脸/小脸）"无关：那种情况修后修前仍然相近。
 IDENTITY_FLOOR = 0.72
 
 # 高频能量比：修后 / 修前。低于这个数就是画面被抹平了。
@@ -121,20 +125,71 @@ def _hf_of(frames) -> float:
     return float(np.mean(vals)) if vals else 0.0
 
 
-def _crop_face_box(frames: np.ndarray, box, pad: float = 0.45) -> np.ndarray:
-    """按检测框外扩后裁出人脸区域（外扩是为了把头发/下巴纳入高频统计）。"""
-    h, w = frames.shape[1:3]
-    x0, y0, x1, y1 = [float(v) for v in box[:4]]
-    bw, bh = x1 - x0, y1 - y0
-    cx, cy = x0 + bw * 0.5, y0 + bh * 0.5
+def _crop_face_box(frame, box, pad: float = 0.45):
+    """按检测框外扩后裁出人脸区域（外扩是为了把头发/下巴纳入高频统计）。
+
+    ★ 2026-12-01 修两个叠在一起、互相掩盖的错误 —— 结果是**人脸区域从来没被
+      裁出来过**，质检一直在整幅画面上量高频：
+
+      1. **框的格式读错**。``face_refine.track_and_crop`` 存的是
+         ``(x, y, w, h)``（见那里的 ``box = (float(x), float(y), float(bw),
+         float(bh))``，``stitch_faces`` 也按这个口径喂 ``affine_crop``），
+         这里却按 ``(x0, y0, x1, y1)`` 解 —— 宽高被算成 ``w - x``、``h - y``。
+      2. **切片轴错**。入参是**单帧** ``(H, W, 3)``，而 ``h, w = frames.shape[1:3]``
+         拿到的是 ``(W, 3)``：w 变成了通道数 3，于是 ``b - a`` 永远 ≤3，
+         下面那句"脸太小就原样返回"**每次都会命中**，函数恒等于不裁剪 ——
+         错误因此从不报错、也从不显形。就算传进来的是批量 ``(N, H, W, 3)``，
+         ``frames[:, a:b, c:d]`` 也是按行取 x 范围、按列取 y 范围，两轴反了。
+
+      为什么要裁：整幅画面里衣服/背景/噪点的纹理能量会淹没脸本身的糊与不糊，
+      这个判据就变成了"整段画面糊不糊"——一张蜡像脸放在细节丰富的房间里
+      照样通过。这与模块 docstring 里写的判据口径直接矛盾。
+    """
+    arr = np.asarray(frame)
+    single = arr.ndim == 3
+    if single:
+        h, w = int(arr.shape[0]), int(arr.shape[1])
+    elif arr.ndim == 4:
+        h, w = int(arr.shape[1]), int(arr.shape[2])
+    else:
+        return frame
+    if box is None or len(box) < 4:
+        return frame
+    x, y, bw, bh = [float(v) for v in box[:4]]
+    if bw <= 0 or bh <= 0:
+        # ★ 没有可用框（跟踪没框到这一帧 / 框退化）时返回**整帧**。这意味着同一段里
+        #   会出现尺寸不同的裁片，调用方必须按"形状可能不一致"处理
+        #   （见 :func:`_pairwise_mean_abs_diff`）。
+        return frame
+    cx, cy = x + bw * 0.5, y + bh * 0.5
     half_w, half_h = bw * (0.5 + pad), bh * (0.5 + pad)
     a = int(max(0, round(cx - half_w)))
     b = int(min(w, round(cx + half_w)))
     c = int(max(0, round(cy - half_h)))
     d = int(min(h, round(cy + half_h)))
     if b - a < 8 or d - c < 8:            # 脸太小，高频统计不可靠
-        return frames
-    return frames[:, a:b, c:d]
+        return frame
+    return arr[c:d, a:b] if single else arr[:, c:d, a:b]
+
+
+def _pairwise_mean_abs_diff(crops) -> float:
+    """相邻采样帧的平均绝对差，**形状不一致的那一对跳过**。
+
+    ★ 为什么必须按形状筛（2026-12-02 自查）：``_crop_face_box`` 对过小的脸、没框到的
+      帧返回的是**整帧**，其余样本是裁片 —— 同一个列表里混着 ``(H,W,3)`` 和 ``(h,w,3)``。
+      两两相减在 numpy 里是广播 ``ValueError``，而 ``judge`` 的调用方（face_refine 的
+      质检环）整个包在 ``try`` 里，异常只会留下一行日志 —— 于是这段**没做过任何质检**
+      却按"通过"交付。返回 0.0 表示"这一维没有可用信息"，下游的比较本来就只在
+      两侧都拿到数时才作判读。
+    """
+    vals = []
+    for i in range(len(crops) - 1):
+        cur, nxt = crops[i], crops[i + 1]
+        if getattr(cur, "shape", None) != getattr(nxt, "shape", None):
+            continue
+        vals.append(float(np.abs(nxt.astype(np.float32)
+                                 - cur.astype(np.float32)).mean()))
+    return float(np.mean(vals)) if vals else 0.0
 
 
 def highfreq_energy(gray2d: np.ndarray) -> float:
@@ -240,20 +295,31 @@ def judge(before: torch.Tensor, after: torch.Tensor, boxes, *,
     n_before = int(before.shape[0])
     n_after = min(int(after.shape[0]), n_before)
     if n_after < 1 or not boxes:
-        return {"ok": True, "reason": "", "degraded": True, "sampled": 0}
+        # ★ 2026-12-05（第 7 轮）：``unjudged`` 不是失败位，是"这一项**压根没跑**"的
+        #   标记 —— 报告不能把它念成"通过"（以前 "像素判据：通过，细节 100%" 就是
+        #   从这条回来的：一张脸都没检到，三条判据一条没跑）。
+        return {"ok": True, "reason": "", "degraded": True, "unjudged": True,
+                "sampled": 0}
 
     idx = sample_indices(n_before)
     idx = [i for i in idx if i < n_after]
     if len(idx) < 2:
         # 只剩一帧可判：做不了稳定性，也做不了前后对比，退回"不判"。
-        return {"ok": True, "reason": "", "degraded": True, "sampled": len(idx)}
+        return {"ok": True, "reason": "", "degraded": True, "unjudged": True,
+                "sampled": len(idx)}
 
     b_u8 = [_to_uint8(before[i]) for i in idx]
     a_u8 = [_to_uint8(after[i]) for i in idx]
     # 裁到人脸区域再量高频：整幅画面里有大量与脸无关的纹理（衣服、背景、
     # 噪点），它们的能量会淹没脸本身的糊与不糊。
-    crops_b = [_crop_face_box(f, boxes[i]) for f, i in zip(b_u8, idx)]
-    crops_a = [_crop_face_box(f, boxes[i]) for f, i in zip(a_u8, idx)]
+    # ★ ``boxes`` 按**帧号**取，而帧号来自采样：跟踪框数少于采样到的帧号时
+    #   ``boxes[i]`` 直接 IndexError，整个 ``judge`` 炸掉 —— 调用方面把它包在 try 里
+    #   静默降级，于是这一段**一个字都没检**却显示通过（2026-12-02 自查）。
+    _n_boxes = len(boxes)
+    crops_b = [_crop_face_box(f, boxes[i] if i < _n_boxes else None)
+               for f, i in zip(b_u8, idx)]
+    crops_a = [_crop_face_box(f, boxes[i] if i < _n_boxes else None)
+               for f, i in zip(a_u8, idx)]
 
     detail_b = _hf_of(crops_b)
     detail_a = _hf_of(crops_a)
@@ -261,12 +327,8 @@ def judge(before: torch.Tensor, after: torch.Tensor, boxes, *,
 
     # 帧间差：逐帧平均绝对差。修糊了它会掉（画面变平），也能顺手抓住"整段
     # 变成一张静止图"这种病态情况。不用 ArcFace 也能用。
-    wob_b = float(np.mean([np.abs(crops_b[i + 1].astype(np.float32)
-                                  - crops_b[i].astype(np.float32)).mean()
-                           for i in range(len(crops_b) - 1)]))
-    wob_a = float(np.mean([np.abs(crops_a[i + 1].astype(np.float32)
-                                  - crops_a[i].astype(np.float32)).mean()
-                           for i in range(len(crops_a) - 1)]))
+    wob_b = _pairwise_mean_abs_diff(crops_b)
+    wob_a = _pairwise_mean_abs_diff(crops_a)
 
     result = {
         "ok": True,
@@ -299,33 +361,53 @@ def judge(before: torch.Tensor, after: torch.Tensor, boxes, *,
         return result
 
     result["degraded"] = False
-    emb_b, emb_a = [], []
-    for fb, fa in zip(crops_b, crops_a):
+    emb_b, emb_a, emb_slot = [], [], []
+    for slot, (_frame_no, fb, fa) in enumerate(zip(idx, crops_b, crops_a)):
         eb, _ = _embed(app, fb)
         ea, _ = _embed(app, fa)
         if eb is None or ea is None:
             continue
         emb_b.append(eb)
         emb_a.append(ea)
+        emb_slot.append(slot)       # ← 采样序列里的**位置**，不是过滤后的列表下标
 
     if len(emb_b) < 2:
         # 判据 2 已经跑过了；识别不出来不再额外扣分（可能是侧脸/遮挡）。
         return result
 
     pair = [_cosine(b, a) for b, a in zip(emb_b, emb_a)]
-    stab = float(np.mean([_cosine(emb_a[i], emb_a[i + 1]) for i in range(len(emb_a) - 1)]))
     identity = float(np.mean(pair))
+    # ★ 2026-12-05（第 7 轮）：稳定性只能算**采样序列里真的相邻**的两帧。以前直接
+    #   对过滤后的 ``emb_a`` 取 i 与 i+1 —— 而识别失败（没检到脸）的帧是被 ``continue``
+    #   跳过的，于是第 3 帧与第 17 帧也会当"相邻"来算，这个量测的其实是"跨镜头漂移"，
+    #   门槛 0.55 说的却是"沸腾"：名字与算法不是同一件事，侧脸多几帧就会误喊沸腾，
+    #   而真在逐帧抖的链如果采样点摊得开，反而能被平均掉。凑不出相邻对时**不判**，
+    #   并把 ``stability`` 留在结果外（见 format_report 的"稳定未测"）。
+    adjacent = [(_cosine(emb_a[i], emb_a[i + 1]), idx[emb_slot[i]],
+                 idx[emb_slot[i + 1]])
+                for i in range(len(emb_slot) - 1)
+                if emb_slot[i + 1] == emb_slot[i] + 1]
+    stab = float(np.mean([v for v, _a, _b in adjacent])) if adjacent else None
     result.update({"identity": identity, "identity_min": float(np.min(pair)),
-                   "stability": stab, "faces_scored": len(emb_b)})
+                   "faces_scored": len(emb_b)})
+    if stab is not None:
+        result["stability"] = stab
+        result["stability_pairs"] = len(adjacent)
 
     if identity < identity_floor:
         result["ok"] = False
         result["reason"] = ("身份漂移（修前修后余弦 %.3f < %.2f）：这一遍把人修成了"
-                           "另一个人，换低 denoise 或换种子" % (identity, identity_floor))
-    elif stab < stability_floor:
+                            "另一个人，换低 denoise 或换种子" % (identity, identity_floor))
+    elif stab is not None and stab < stability_floor:
         result["ok"] = False
-        result["reason"] = ("脸在沸腾（相邻帧余弦 %.3f < %.2f）：逐帧改动太大，"
-                           "降 denoise 或加大帧间平滑" % (stab, stability_floor))
+        result["reason"] = ("脸在沸腾（采样序列里相邻帧余弦 %.3f < %.2f，%d 对真相邻帧"
+                            "，如第 %d→%d 帧）：逐帧改动太大，降 denoise 或加大帧间平滑"
+                            % (stab, stability_floor, len(adjacent),
+                               adjacent[0][1], adjacent[0][2]))
+    elif stab is None and len(emb_a) >= 2:
+        # 能比身份、比不了沸腾：这不算通过，只是这一项没测到。
+        result["stability_note"] = ("每个能配对的采样点之间都隔着识别失败的帧，"
+                                    "帧间稳定**没测成**（不是通过）")
     return result
 
 
@@ -342,9 +424,24 @@ def format_report(result: dict, attempt: int = 1, total: int = 1) -> str:
     if not result.get("faces_scored") and not result.get("degraded"):
         base += "（未检到可比对的人脸，已跳过身份判据）"
     if result.get("ok"):
+        if result.get("unjudged"):
+            # 一条判据都没跑（一张脸都没检到 / 只剩一帧可比对）—— 说"通过"是假信用。
+            return ("修脸质检（%s）：没跑（%s）—— 这一遍的画面没有任何身份/细节实测值"
+                    % (base, "没检到可比对的人脸"
+                       if not result.get("sampled") else "可比对的帧不足 2 帧"))
         tail = "通过"
-        if "identity" in result:
-            tail += "，身份 %.3f" % result["identity"]
-        tail += "，细节 %.0f%%" % (result.get("detail_ratio", 1.0) * 100.0)
+        tail += ("，身份 %.3f" % result["identity"]) if "identity" in result \
+            else "，身份未测"
+        # ★ 2026-12-05（第 7 轮）：以前写 ``result.get("detail_ratio", 1.0)`` ——
+        #   判据**没跑**的那几条路（只剩一帧可判、识别全失败）拿默认值 1.0 印成
+        #   "细节 100%"，报告把"没测"念成了"满分"。现在没测就说不清。
+        tail += (("，细节 %.0f%%" % (result["detail_ratio"] * 100.0))
+                 if "detail_ratio" in result else "，细节未测")
+        if "stability" in result:
+            tail += "，稳定 %.3f" % result["stability"]
+        elif not result.get("degraded"):
+            tail += "，稳定未测"
+        if result.get("stability_note"):
+            tail += "（%s）" % result["stability_note"]
         return "修脸质检（%s）：%s" % (base, tail)
     return "修脸质检（%s）：%s" % (base, result.get("reason") or "未通过")

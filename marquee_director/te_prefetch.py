@@ -43,10 +43,14 @@ behaviour is upstream's.
 Switch it off with ``MARQUEE_TE_PREFETCH=0``.
 """
 
+import inspect
 import os
 import sys
 
-from .common import log, warn
+from .core.log import (
+    log,
+    warn,
+)
 
 #: ``MARQUEE_TE_PREFETCH=0`` disables the shim entirely.
 ENABLED = os.environ.get("MARQUEE_TE_PREFETCH", "1").strip().lower() not in (
@@ -142,18 +146,32 @@ def install():
         _installed = True
         return True
 
-    def make_prefetch_queue(queue, device, transformer_options):
-        options = transformer_options
+    # ★ *args/**kwargs 而不是写死三个位置参数（2026-12-03）：上游只要多一个
+    #   参数、或调用方按关键字传 device=，写死签名会在**进入 try 之前**就
+    #   TypeError —— 那是整个文本编码路径，不是"少省几分钟"。宽签名把任何
+    #   形态原样转给上游；真正要改的 transformer_options 从绑定后的实参里取。
+    def make_prefetch_queue(*args, **kwargs):
+        try:
+            bound = inspect.signature(original).bind(*args, **kwargs)
+            options = bound.arguments.get("transformer_options")
+            if options is None:
+                options = bound.arguments.get("options")
+        except Exception:
+            options = None
+        if not isinstance(options, dict):
+            # 认不出参数形态就原样放行 —— shim 绝不能连累渲染。
+            return original(*args, **kwargs)
         try:
             if not options.get("prefetch_dynamic_vbars", False):
                 options = _restore(options)
+            bound.arguments["transformer_options"] = options
+            return original(*bound.args, **bound.kwargs)
         except Exception as exc:
             # A shim that can take down a render is worse than the wasted
             # minutes it saves, so any surprise falls back to upstream exactly.
             warn("text-encoder prefetch shim skipped this "
                         "call (%s: %s)", type(exc).__name__, exc)
-            options = transformer_options
-        return original(queue, device, options)
+            return original(*args, **kwargs)
 
     make_prefetch_queue._marquee_te_prefetch = True
     mp.make_prefetch_queue = make_prefetch_queue

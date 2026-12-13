@@ -32,10 +32,9 @@ from prompt_pack import (  # noqa: E402
     pack_dur_spec,
     grid_seconds,
     chain_seconds,
+    header_declared_drift,
     HANDOFF_SECONDS,
-    MAX_NEW_SECONDS,
-    MIN_NEW_SECONDS,
-    GRID_SLACK_SECONDS,
+    SHOT_SCRIPT_LAYOUT,
 )
 
 # 写作提示 ≠ 结构性问题。合成固件不可能也不该满足这些「动笔写」的规范：
@@ -43,8 +42,11 @@ from prompt_pack import (  # noqa: E402
 #   * 英文词数 —— 350–500 词是给**写提示词的人**的区间，解析器 tolerant 下限
 #     是 200 词（EN_WORDS_TOLERANCE），合成固件凑够它只会让断言测的是长度
 #     而不是解析。
-# 真正的结构性问题（中文混入、缺任务前缀、碎片段、超长段）仍然必须为零。
-WRITING_NOTES = ("缺少 PACK 头部", "英文词数")
+#   * ★ 2026-12-12 新增时长偏短 / 超过规范单段上限 —— 这两条同样是指给作者的
+#     （"在剧本里把这一镜写成两镜"）。节点不再拆段/并段，所以它们**必然**出现在
+#     越界固件里；把它们算成结构性问题，等于让回归去要求节点改分镜。
+# 真正的结构性问题（中文混入、缺任务前缀）仍然必须为零。
+WRITING_NOTES = ("缺少 PACK 头部", "英文词数", "新增时长")
 
 
 def structural(issues):
@@ -57,12 +59,17 @@ def structural(issues):
 # asserting the old wording back at itself.
 _MUSIC_EN = MUSIC_BLOCK_TEMPLATE.format(style="restrained ambient")
 
+# ★ 头部 `Total duration` 必须是**段标题新增秒数之和**（11 + 11 = 22），不是
+#   `11 + 12.6`（那是把 S02 的段首回放也算进片长）。以前这里写 00:23，正好是
+#   那种把重叠算成时长的写法 —— `header_declared_drift` 现在会报它（第 5 轮 F7）。
+#   网格吸附后的真实片长更长（各段向上取到 39+51n），那是节点行为，写在解析报告里，
+#   不进头部声明。
 SAMPLE_PACK = f"""\
 ==========================================================
 MiniMax H3 SHOT PROMPT PACK / H3 分镜提示词包
 Project / 项目         : 曹贼的性价比
 Mode / 模式            : Ref2VA (full reference)
-Total duration / 总时长 : 00:23
+Total duration / 总时长 : 00:22
 Segments / 段数        : 2
 Aspect / 画幅          : 16:9 / 2K / 24fps
 Music / 配乐           : Per MUSIC block
@@ -169,6 +176,26 @@ class TestPromptPack(unittest.TestCase):
                          round(chain_seconds(11.0 + handoff) - handoff, 3))
         self.assertEqual(segments[1]["replay_in"], handoff)
 
+    def test_header_declared_drift(self):
+        """头部声明比的是**段标题名义值**，不是吸附后的合计（第 5 轮 F7）。
+
+        反例是真链实测：头部 00:45 = 10.6+5.2+11+10.8+7.4，作者一个数没错，
+        而吸附后合计 52.625s —— 拿吸附后的去比，每个写法正确的 PACK 都会挨一条
+        "改头部或调分镜"，判据就废了。
+        """
+        segments, meta, issues = self._parse()
+        nominal = sum(s["new_seconds_nominal"] for s in segments)
+        aligned = sum(s["new_seconds"] for s in segments)
+        self.assertAlmostEqual(nominal, 22.0, places=3)
+        self.assertGreater(aligned - nominal, 0.5, (nominal, aligned))
+        self.assertNotIn("header_total_drift",
+                         [getattr(i, "code", "") for i in issues], issues)
+        # 作者真算错（头部写 00:30）必须出声。
+        drift = header_declared_drift(dict(meta, **{"Total duration": "00:30"}),
+                                      segments)
+        self.assertEqual([getattr(i, "code", "") for i in drift],
+                         ["header_total_drift"], drift)
+
     def test_to_shots_json(self):
         segments, _meta, _issues = self._parse()
         board = to_shots_json(segments, session_name="test")
@@ -259,20 +286,32 @@ non_diegetic_music:
 N/A
 """
 
-    def test_split_along_shot_boundary(self):
+    def test_one_shot_one_segment_no_rebalance(self):
         segments, meta, issues = parse_pack(self.SCRIPT, language="en",
                                             default_duration=11.0, auto_fix=True)
-        # Four shots, uneven durations 10/2/13/5 -> should rebalance to 11/11/11/7
-        self.assertGreaterEqual(len(segments), 3)
+        # ★ 2026-12-12：这条以前叫"不齐的 10/2/13/5 应当被重排成 11/11/11/7"，
+        #   验的是拆段器（``split_shot_prompt`` + ``_coalesce_short_segments`` +
+        #   ±3s 边界滑动）。用户口径翻转后那些组件整条删除 —— 一镜一段，段界逐位
+        #   等于脚本时间码，越界只出声。所以钉反面：段数、名义段长、越界必报但不改。
+        self.assertEqual(meta.get("layout"), SHOT_SCRIPT_LAYOUT)
+        self.assertEqual(len(segments), 4)
+        self.assertEqual([s["new_seconds_nominal"] for s in segments],
+                         [10.0, 2.0, 13.0, 11.0])
+        band = [i for i in issues if "新增时长" in i]
+        self.assertEqual(len(band), 2, band)
+        self.assertTrue(any("偏短" in i for i in band), band)
+        self.assertTrue(any("超过规范单段上限" in i for i in band), band)
+        # 报的是"你在剧本里怎么改"，不是"节点替你改了"。
+        self.assertTrue(all("剧本" in i for i in band), band)
         for seg in segments:
-            self.assertGreaterEqual(seg["new_seconds"], MIN_NEW_SECONDS - 0.001)
-            # ★ 2026-09-30：`new_seconds` 现在是网格对齐后的**真实贡献**
-            #   （网格帧 − 回放帧），最多比名义值大 16/24 ≈ 0.667s，所以判据要
-            #   带上 GRID_SLACK_SECONDS，否则每段都误报"超过单段上限"。
-            self.assertLessEqual(seg["new_seconds"],
-                                 MAX_NEW_SECONDS + GRID_SLACK_SECONDS + 0.001)
-        # 中文混入 / 缺任务前缀 / 碎片段 / 超长段这些**结构性**问题必须为零；
-        # 「缺少 PACK 头部」「英文词数」是写作提示，不算（见头部说明）。
+            # 网格只会把段**放大**到 17k+5，不会把作者写的切点挪走。
+            self.assertGreaterEqual(seg["new_seconds"],
+                                    seg["new_seconds_nominal"] - 0.001)
+        # 上限那一侧**不再断言**：作者写 13 秒就是 13 秒（网格只会把它抬到 14.875），
+        # 以前的 "≤ MAX_NEW + GRID_SLACK" 之所以成立，是因为拆段器会替作者切一刀。
+        # 现在越界变成一条 issue（上面已断言），段长本身照抄原文。
+        # 中文混入 / 缺任务前缀这些**结构性**问题必须为零；「缺少 PACK 头部」「英文词数」
+        # 「新增时长」是写作提示，不算（见头部说明）。
         self.assertEqual(len(structural(issues)), 0, structural(issues))
 
 

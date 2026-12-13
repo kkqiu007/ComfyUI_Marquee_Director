@@ -6,15 +6,17 @@
 面板不是「点一次解析一次」，而是一直在问：PACK 文本框每敲一下发一次
 /h3/pack_preview、时间线每段完成拉一次 /h3/session、参考图每次重绘拉一次
 /h3/input_images。这些端点以前每次都全量重做（两遍 PACK 解析、一次目录树
-walk、每段一个 ffprobe 子进程）。于是加了一层缓存。
+walk）。于是加了一层缓存。
 
 缓存一旦加错，失败模式全是**静默的**：返回上一份结果 → 面板显示旧数据，
 用户以为渲染参数没生效。所以本文件把每一条边界都钉死：
 
   1) pack 缓存：同文本命中 / 改文本必失效 / 会话名参与键 / 返回值是副本
-  2) ffprobe 缓存：同 mtime+size 命中 / 文件重写必失效 / 失败也缓存
-  3) panel 元数据：同 mtime 命中 / 重写必失效
-  4) LRU 容量有界，且真的会淘汰
+  2) LRU 容量有界，且真的会淘汰
+  3) / 4) ffprobe 与 panel 元数据两节 —— **2026-12-04 步骤 5 随被测函数删除**
+     （/h3/session 不再下发没人读的 seconds / prompt / speakers /
+     planned_seconds，于是"每次轮询按段 fork ffprobe"这件事本身消失了）。
+     删除理由与教训去向写在那一节的位置上。
   5) _find_session 不再重复调用 _session_dirs（用计数器证明）
   6) 语言守卫仍然拦住「往不存在的版块写回」，且两个端点口径一致
 
@@ -22,7 +24,6 @@ walk、每段一个 ffprobe 子进程）。于是加了一层缓存。
 """
 import importlib.machinery
 import importlib.util
-import json
 import os
 import sys
 import time
@@ -47,8 +48,8 @@ def check(cond, msg):
 
 
 # ---------------------------------------------------------------------------
-# 加载 routes.py：它 import aiohttp + common(要 torch)，离线跑不起，
-# 所以把两个重依赖替换成最小桩，其余代码原样执行 —— 被测逻辑是缓存本身。
+# 加载 routes.py：它顶层 import aiohttp，离线跑不起，所以把它换成最小桩，
+# 其余代码原样执行 —— 被测逻辑是缓存本身（naming 用真模块，见下面的 core 桩）。
 # ---------------------------------------------------------------------------
 class _FakeWeb:
     def json_response(self, *a, **k):
@@ -63,20 +64,6 @@ class _FakeAiohttp:
 
     def __init__(self, *a, **k):
         pass
-
-
-class _FakeCommon:
-    @staticmethod
-    def log(msg, *args):
-        pass
-
-    @staticmethod
-    def safe_session_name(*cands):
-        for raw in cands:
-            text = str(raw or "").strip()
-            if text:
-                return text[:60]
-        return "h3_pack"
 
 
 sys.modules.setdefault("aiohttp", _FakeAiohttp())
@@ -98,10 +85,17 @@ routes.__package__ = "marquee_director"
 _pkg = type(sys)("marquee_director")
 _pkg.__path__ = [PKG]
 _pkg.prompt_pack = pp
-_pkg.common = _FakeCommon()
 sys.modules["marquee_director"] = _pkg
 sys.modules["marquee_director.prompt_pack"] = pp
-sys.modules["marquee_director.common"] = _FakeCommon()
+# 桩打在 core.log / core.naming 真正住人的那一层，不再打整个门面的桩。
+# naming 用**真模块**：只依赖标准库，而会话名算成哪个目录正是路由要测的事。
+_core = type(sys)("marquee_director.core")
+_core.__path__ = [os.path.join(PKG, "core")]
+sys.modules["marquee_director.core"] = _core
+_log = type(sys)("marquee_director.core.log")
+_log.log = _log.warn = lambda *a, **k: None
+sys.modules["marquee_director.core.log"] = _log
+_core.log = _log
 rd_loader.exec_module(routes)
 
 # 一份最小可解析的 PACK（英文单版、六字段、分段形态）
@@ -188,138 +182,20 @@ check(len(routes._preview_cache) <= routes._PREVIEW_CACHE_MAX,
 
 
 # ===========================================================================
-# 3) ffprobe 缓存：按 (mtime, size) 失效
+# 3) / 4) 这两节测 ffprobe 时长缓存与 panel 元数据缓存 —— 随被测函数一起删掉
 # ===========================================================================
-routes._ffprobe_cache.clear()
-
-tmp_dir = os.path.join(HERE, "_tmp_cache_probe")
-os.makedirs(tmp_dir, exist_ok=True)
-probe_file = os.path.join(tmp_dir, "seg_01.mp4")
-
-calls = {"n": 0}
-_real_run = None
-
-
-def _fake_run(cmd, **kw):
-    calls["n"] += 1
-    class R:
-        stdout = "12.5"
-    return R()
-
-
-try:
-    import subprocess as _sp
-    _real_run = _sp.run
-    _sp.run = _fake_run
-
-    with open(probe_file, "w", encoding="utf-8") as fh:
-        fh.write("v1")
-
-    v1 = routes._ffprobe_seconds(probe_file)
-    check(v1 == 12.5, "ffprobe 应返回 12.5，实得 %r" % (v1,))
-    check(calls["n"] == 1, "首次应真的起一次子进程")
-
-    v2 = routes._ffprobe_seconds(probe_file)
-    check(v2 == 12.5, "命中缓存后返回值不变")
-    check(calls["n"] == 1,
-          "mtime/size 未变时不应再起子进程（已起 %d 次）" % calls["n"])
-
-    # 重写文件 → mtime/size 变 → 必须重新探测
-    time.sleep(0.02)
-    with open(probe_file, "w", encoding="utf-8") as fh:
-        fh.write("v2-longer-content")
-    v3 = routes._ffprobe_seconds(probe_file)
-    check(calls["n"] == 2,
-          "文件重写后必须重新探测（子进程起了 %d 次）" % calls["n"])
-    check(v3 == 12.5, "重新探测后返回值仍应正确")
-
-    # 探测失败也要缓存：ffprobe 缺失时不该每次请求都 fork 再失败一次
-    calls["n"] = 0
-
-    def _boom(cmd, **kw):
-        calls["n"] += 1
-        raise OSError("ffprobe not found")
-
-    _sp.run = _boom
-    missing = os.path.join(tmp_dir, "seg_99.mp4")
-    with open(missing, "w", encoding="utf-8") as fh:
-        fh.write("x")
-    r1 = routes._ffprobe_seconds(missing)
-    r2 = routes._ffprobe_seconds(missing)
-    check(r1 is None and r2 is None, "探测失败应返回 None")
-    check(calls["n"] == 1,
-          "失败结果同样应被缓存，不该反复 fork（起了 %d 次）" % calls["n"])
-finally:
-    import subprocess as _sp
-    if _real_run is not None:
-        _sp.run = _real_run
-    for fn in ("seg_01.mp4", "seg_99.mp4"):
-        try:
-            os.remove(os.path.join(tmp_dir, fn))
-        except OSError:
-            pass
-    try:
-        os.rmdir(tmp_dir)
-    except OSError:
-        pass
-
-
-# ===========================================================================
-# 4) panel 元数据缓存：按 mtime 失效
-# ===========================================================================
-routes._panel_meta_cache.clear()
-sess_dir = os.path.join(HERE, "_tmp_cache_session")
-os.makedirs(sess_dir, exist_ok=True)
-panel_file = os.path.join(sess_dir, "panel.json")
-
-PAYLOAD = {"shots": [
-    {"prompt": "A woman walks into a lit room and stops for a beat.", "duration": 8},
-    {"prompt": "She sits down and speaks.", "speakers": ["S1"], "duration": 8},
-]}
-with open(panel_file, "w", encoding="utf-8") as fh:
-    json.dump(PAYLOAD, fh)
-
-meta1 = routes._load_panel_meta(sess_dir)
-check(len(meta1) == 2, "panel.json 应解析出 2 段，实得 %d" % len(meta1))
-check(meta1[2]["speakers"] == ["S1"], "第 2 段的 speakers 应被读出")
-
-meta2 = routes._load_panel_meta(sess_dir)
-check(meta2 == meta1, "命中缓存时结果必须一致")
-check(meta2 is not meta1, "返回值必须是副本，调用方改动不得污染缓存")
-meta2[1]["prompt"] = "MUTATED"
-meta2[2]["speakers"].append("S9")          # 浅拷贝漏掉的正是这一层
-check(routes._load_panel_meta(sess_dir)[1]["prompt"] != "MUTATED",
-      "调用方对缓存结果的修改泄漏了")
-check("S9" not in routes._load_panel_meta(sess_dir)[2]["speakers"],
-      "speakers 列表必须是深拷贝：调用方 append 泄漏进了缓存")
-# ★ int 键：走 JSON 序列化后必须还能用整数下标取到（json 会把键变成字符串）
-fresh_meta = routes._load_panel_meta(sess_dir)
-check(isinstance(list(fresh_meta.keys())[0], int),
-      "缓存往返后段号键必须仍是 int（json 会把它变成 str）")
-check(fresh_meta.get(1) is not None,
-      "panel.get(1) 必须能命中（'1' != 1，键类型错了摘要就全空）")
-
-time.sleep(0.02)
-PAYLOAD["shots"][0]["prompt"] = "Completely different first shot description."
-with open(panel_file, "w", encoding="utf-8") as fh:
-    json.dump(PAYLOAD, fh)
-meta3 = routes._load_panel_meta(sess_dir)
-check("Completely different" in meta3[1]["prompt"],
-      "panel.json 重写后必须重新读取（mtime 变了就该失效）")
-
-# 解析不出 rows 的文件也要缓存，且不抛
-with open(panel_file, "w", encoding="utf-8") as fh:
-    fh.write("{ not json")
-check(routes._load_panel_meta(sess_dir) == {},
-      "坏 JSON 应被吞掉并返回空，不得抛出")
-check(routes._load_panel_meta(sess_dir) == {},
-      "坏 JSON 的结果同样走缓存路径，不得抛")
-
-try:
-    os.remove(panel_file)
-    os.rmdir(sess_dir)
-except OSError:
-    pass
+# 2026-12-04 步骤 5：/h3/session 不再下发 ``seconds``（面板从不读它，而它正是
+# v20 自查 P2「每次轮询按段 fork ffprobe」的唯一源头），也不再下发
+# prompt / speakers / planned_seconds —— 时间线每一格的「讲了什么」一直是前端按
+# **当前 PACK** 现算的（h3_director.js 的 segBrief），磁盘存档那份摘要从下发那天
+# 起没被读过。``_ffprobe_seconds`` / ``_load_panel_meta`` 与它们的缓存随之删除，
+# 这两节的被测对象不复存在。
+# 两条仍然有效的教训换了地方钉：
+#   · 缓存往返后必须是**深**副本、int 键不许变成 str →
+#     tests/test_pack_preview_args.py 的"返回值仍是副本"那节（已含嵌套列表与
+#     issues 两处 append）；
+#   · 子进程输出显式 encoding="utf-8"、失败结果也要缓存 →
+#     analysis/02-invariants.md ROUTE-04（标退役，理由同上）。
 
 
 # ===========================================================================

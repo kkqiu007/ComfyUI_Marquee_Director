@@ -1,8 +1,8 @@
 {
-  "id": "31ffbb1c-01c7-5e11-bc3e-e8f9fe832bbe",
+  "id": "h3-director-integrated-fast-quality",
   "revision": 0,
   "last_node_id": 752,
-  "last_link_id": 97,
+  "last_link_id": 101,
   "nodes": [
     {
       "id": 4,
@@ -108,10 +108,10 @@
         }
       },
       "widgets_values": [
-        "minimax_h3_video_vae_int8_convrot.safetensors"
+        "minimax_h3_mt_video_vae_int8_convrot.safetensors"
       ],
       "widgets_values_named": {
-        "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+        "vae_name": "minimax_h3_mt_video_vae_int8_convrot.safetensors"
       },
       "color": "#3f5159",
       "bgcolor": "#222d33"
@@ -193,7 +193,7 @@
           ]
         }
       ],
-      "title": "⑤-4 采样器",
+      "title": "⑤-4 采样器 Euler",
       "properties": {
         "Node name for S&R": "KSamplerSelect",
         "cnr_id": "comfy-core",
@@ -245,7 +245,7 @@
           ]
         }
       ],
-      "title": "⑤-5 调度 8 步（快）",
+      "title": "⑤-5 调度 10 步（快 · true 档）",
       "properties": {
         "Node name for S&R": "BasicScheduler",
         "cnr_id": "comfy-core",
@@ -262,13 +262,13 @@
       },
       "widgets_values": [
         "simple",
-        8,
-        1
+        10,
+        1.0
       ],
       "widgets_values_named": {
         "scheduler": "simple",
-        "steps": 8,
-        "denoise": 1
+        "steps": 10,
+        "denoise": 1.0
       },
       "color": "#3f5159",
       "bgcolor": "#222d33"
@@ -304,7 +304,7 @@
           ]
         }
       ],
-      "title": "⑤-8 画布分辨率（→⑤-9 生效）",
+      "title": "⑤-8 画布分辨率（低负载 · 0.35MP →⑤-9 生效）",
       "properties": {
         "Node name for S&R": "ResolutionSelector",
         "cnr_id": "comfy-core",
@@ -320,13 +320,13 @@
         }
       },
       "widgets_values": [
-        "9:16 (Portrait Widescreen)",
-        0.4,
+        "16:9 (Widescreen)",
+        0.35,
         32
       ],
       "widgets_values_named": {
-        "aspect_ratio": "9:16 (Portrait Widescreen)",
-        "megapixels": 0.4,
+        "aspect_ratio": "16:9 (Widescreen)",
+        "megapixels": 0.35,
         "multiple": 32
       },
       "color": "#3f5159",
@@ -405,7 +405,7 @@
         {
           "name": "on_true",
           "type": "*",
-          "link": 30
+          "link": 100
         },
         {
           "name": "switch",
@@ -413,7 +413,7 @@
           "widget": {
             "name": "switch"
           },
-          "link": 76
+          "link": 101
         }
       ],
       "outputs": [
@@ -427,7 +427,7 @@
           ]
         }
       ],
-      "title": "③-3 加速开关（懒）",
+      "title": "③-3 档位模型开关（true=INT8+LoRA 快速 / false=W6A8 质量）",
       "properties": {
         "Node name for S&R": "LazySwitch",
         "ue_properties": {
@@ -465,16 +465,16 @@
           "name": "value",
           "type": "BOOLEAN",
           "links": [
-            76,
-            77
+            77,
+            101
           ]
         }
       ],
-      "title": "🎛 总开关 LoRA+步数（true=8步快）",
+      "title": "🎛 渲染档位（true=快速 INT8+LoRA/10步；false=质量 W6A8/20步）",
       "properties": {
         "Node name for S&R": "BOOLConstant",
         "cnr_id": "ComfyUI-KJNodes",
-        "ver": "1.0",
+        "ver": "unknown",
         "ue_properties": {
           "widget_ue_connectable": {
             "value": true
@@ -624,7 +624,7 @@
           ]
         }
       ],
-      "title": "⑤-6 调度 20 步（稳）",
+      "title": "⑤-6 调度 20 步（稳 · false 档）",
       "properties": {
         "Node name for S&R": "BasicScheduler",
         "cnr_id": "comfy-core",
@@ -695,7 +695,7 @@
           ]
         }
       ],
-      "title": "⑤-7 步数开关（懒）",
+      "title": "⑤-7 同步步数开关（快速=10步 / 质量=20步）",
       "properties": {
         "Node name for S&R": "LazySwitch",
         "ue_properties": {
@@ -726,7 +726,7 @@
       ],
       "flags": {},
       "order": 30,
-      "mode": 0,
+      "mode": 4,
       "inputs": [
         {
           "name": "model",
@@ -754,25 +754,25 @@
       },
       "widgets_values": [
         "sol-attn",
-        1.3,
+        1.0,
         0.2,
         1,
         "",
-        12288,
+        20000,
         256,
         "exact_kv_and_rows",
-        false
+        true
       ],
       "widgets_values_named": {
         "selection": "sol-attn",
-        "selection.tau": 1.3,
+        "selection.tau": 1.0,
         "start_percent": 0.2,
         "end_percent": 1,
         "dense_blocks": "",
-        "min_tokens": 12288,
+        "min_tokens": 20000,
         "extra_tokens": 256,
         "sink_conditioning": "exact_kv_and_rows",
-        "verbose": false
+        "verbose": true
       },
       "color": "#8ca130",
       "bgcolor": "#2e3a1a"
@@ -797,12 +797,11 @@
           "name": "MODEL",
           "type": "MODEL",
           "links": [
-            21,
-            31
+            99
           ]
         }
       ],
-      "title": "③-1 主模型 UNET",
+      "title": "③-1A 官方 INT8 convrot 底板（快速档，需配 Flex LoRA）",
       "properties": {
         "Node name for S&R": "UNETLoader",
         "cnr_id": "comfy-core",
@@ -824,11 +823,11 @@
         }
       },
       "widgets_values": [
-        "Minimax_H3\\Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors",
+        "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
         "default"
       ],
       "widgets_values_named": {
-        "unet_name": "Minimax_H3\\Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors",
+        "unet_name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
         "weight_dtype": "default"
       },
       "color": "#3f789e",
@@ -916,7 +915,7 @@
           "links": null
         }
       ],
-      "title": "参考图1 → ref_image_0（待填·未连）",
+      "title": "参考图1 → ref_image_0 · Picture 1 · 人物 Subject 1（客户）",
       "properties": {
         "Node name for S&R": "LoadImage",
         "ue_properties": {
@@ -926,77 +925,15 @@
         }
       },
       "widgets_values": [
-        "",
+        "Qwen_four_view__00014.png",
         "image"
       ],
       "widgets_values_named": {
-        "image": "",
+        "image": "Qwen_four_view__00014.png",
         "upload": "image"
       },
       "color": "#4a4a4a",
       "bgcolor": "#3a3a3a"
-    },
-    {
-      "id": 3,
-      "type": "LoraLoaderModelOnly",
-      "pos": [
-        373.95000000000005,
-        271.59000000000015
-      ],
-      "size": [
-        480,
-        140
-      ],
-      "flags": {},
-      "order": 17,
-      "mode": 0,
-      "inputs": [
-        {
-          "name": "model",
-          "type": "MODEL",
-          "link": 21
-        }
-      ],
-      "outputs": [
-        {
-          "name": "MODEL",
-          "type": "MODEL",
-          "links": [
-            30
-          ]
-        }
-      ],
-      "title": "③-2 Turbo LoRA",
-      "properties": {
-        "Node name for S&R": "LoraLoaderModelOnly",
-        "cnr_id": "comfy-core",
-        "ver": "0.34.0",
-        "models": [
-          {
-            "name": "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
-            "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
-            "directory": "loras"
-          }
-        ],
-        "ue_properties": {
-          "widget_ue_connectable": {
-            "lora_name": true,
-            "strength_model": true
-          },
-          "version": "7.8",
-          "input_ue_unconnectable": {}
-        }
-      },
-      "widgets_values": [
-        "H3\\minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
-        1
-      ],
-      "widgets_values_named": {
-        "lora_name": "H3\\minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
-        "strength_model": 1
-      },
-      "color": "#3f789e",
-      "bgcolor": "#1f3a4d"
     },
     {
       "id": 9,
@@ -1069,7 +1006,7 @@
           ]
         }
       ],
-      "title": "⑤-9 H3 链路设置（宽高←⑤-8）",
+      "title": "⑤-9 H3 链路设置（档位开关同步模型与步数 / TeaCache 关闭）",
       "properties": {
         "Node name for S&R": "H3ChainSettings",
         "ue_properties": {
@@ -1087,10 +1024,10 @@
         }
       },
       "widgets_values": [
-        480,
-        864,
-        307046,
-        "PROJECT_NAME",
+        768,
+        448,
+        307047,
+        "PROJECT_NAME_FIX3",
         "match",
         "latent",
         0.05,
@@ -1100,10 +1037,10 @@
         0.0
       ],
       "widgets_values_named": {
-        "width": 480,
-        "height": 864,
-        "chain_seed": 307046,
-        "session_name": "PROJECT_NAME",
+        "width": 768,
+        "height": 448,
+        "chain_seed": 307047,
+        "session_name": "PROJECT_NAME_FIX3",
         "ref_image_size": "match",
         "handoff_mode": "latent",
         "drift_arrest": 0.05,
@@ -1205,7 +1142,7 @@
           "links": null
         }
       ],
-      "title": "参考图2 → ref_image_1（待填·未连）",
+      "title": "参考图2 → ref_image_1 · Picture 2 · 人物 Subject 2（律师）",
       "properties": {
         "Node name for S&R": "LoadImage",
         "ue_properties": {
@@ -1215,11 +1152,11 @@
         }
       },
       "widgets_values": [
-        "",
+        "Qwen_four_view__00013.png",
         "image"
       ],
       "widgets_values_named": {
-        "image": "",
+        "image": "Qwen_four_view__00013.png",
         "upload": "image"
       },
       "color": "#4a4a4a",
@@ -1245,12 +1182,10 @@
           "name": "CLIP",
           "type": "CLIP",
           "slot_index": 0,
-          "links": [
-            71
-          ]
+          "links": []
         }
       ],
-      "title": "①-A2 英译文本模型 qwen3vl_8b",
+      "title": "①-A2 英译文本模型 qwen3vl_8b（仅「本地」模式才接）",
       "properties": {
         "Node name for S&R": "CLIPLoader",
         "ue_properties": {
@@ -1381,7 +1316,7 @@
           "name": "clip",
           "shape": 7,
           "type": "CLIP",
-          "link": 71
+          "link": null
         },
         {
           "name": "text",
@@ -1419,7 +1354,7 @@
         }
       },
       "widgets_values": [
-        true,
+        false,
         "openai_api",
         false,
         900,
@@ -1437,7 +1372,7 @@
         ""
       ],
       "widgets_values_named": {
-        "enabled": true,
+        "enabled": false,
         "model_source": "openai_api",
         "thinking": false,
         "chunk_chars": 900,
@@ -1563,6 +1498,12 @@
           "links": [
             70
           ]
+        },
+        {
+          "name": "规范PACK",
+          "type": "STRING",
+          "slot_index": 4,
+          "links": []
         }
       ],
       "title": "①-B PACK → 分镜 JSON",
@@ -1578,18 +1519,20 @@
         "auto",
         11,
         true,
-        "PROJECT_NAME",
+        "PROJECT_NAME_FIX3",
         "warn",
         "",
+        true,
         ""
       ],
       "widgets_values_named": {
         "language": "auto",
         "default_duration": 11,
         "auto_fix": true,
-        "session_name": "PROJECT_NAME",
+        "session_name": "PROJECT_NAME_FIX3",
         "on_issue": "warn",
         "pack_override": "",
+        "normalize": true,
         "h3_director_panels": ""
       },
       "color": "#7b4a9e",
@@ -1632,10 +1575,10 @@
         }
       },
       "widgets_values": [
-        "==========================================================\nMiniMax H3 SHOT PROMPT PACK / H3 分镜提示词包\nProject / 项目         : 曹贼的性价比（影视级运镜·连续衔接版）\nMode / 模式            : Ref2VA (full reference)\nTotal duration / 总时长 : 00:45 (sum of new content; 1.6s replay per join is overlap, not counted)\nSegments / 段数        : 5  (continuous 1.6s handoff)\nAspect / 画幅          : 16:9 / 2K / 24fps\nMusic / 配乐           : Per MUSIC block\nVersion / 版本         : v2\nDate / 日期            : 2026-09-27\n==========================================================\n\n==========================================================\nENGLISH VERSION / 英文版（本文件唯一语言版本）\n==========================================================\n\n########## S01 / 10.6s / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] An ancient bedroom night scene. <Subject 1> kicks the door open and drags <Subject 2> up off the bed where she was intimate with <Subject 3>; he erupts while she calmly gathers herself back together. A single hot-versus-cold axis holds with <Subject 1> at frame-left and <Subject 2> at frame-right. This first take has no replayed opening.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 2], [Shot 3], [Shot 5], [Shot 7]): fully_preserved - identity, frame-left position and rightward eyeline retained.\n<Subject 2> (appears in [Shot 2], [Shot 3], [Shot 4], [Shot 5], [Shot 6], [Shot 8]): fully_preserved - identity and frame-right position retained. From the moment the dressing is finished to the end of the segment, the state of dress of <Subject 2> is the state of <Picture 2> itself, matched frame for frame: every part fastened is a part <Picture 2> has, and no part of <Picture 2> is left unfastened, missing or replaced.\n<Subject 3> (appears in [Shot 2], [Shot 3]): fully_preserved - identity retained in profile only; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; all light and colour follow <Picture 3>. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented.\n[Shot 1] 00:00.000 The camera is locked off outside the half-open door, 35 mm, medium depth, an extreme long shot peering through the gap into the candlelit depth of the bedroom exactly as in <Picture 3>, where two overlapping figures on the bed are drawn close together; only room tone sounds. The camera pushes in with small amplitude at slow speed across the threshold and tilts up slowly along the lower-body region toward the bed.\n[Shot 2] At 00:01.600 a hard cut drops the camera into slight handheld: the door bangs open, dust shakes loose and a fast urgent percussion pattern strikes up. <Subject 1> strides in and lunges at the bed, the camera tracking onto his shoulder; he seizes <Subject 2>'s arm and hauls her off the bed in one motion while <Subject 3> startles upright and shrinks to the dark bed corner in profile.\n[Shot 3] At 00:02.200, as <Subject 2> comes to a stand, the handheld snaps dead still and a large gong lands a held pose — <Subject 1> leaning forward and gripping on frame-left, <Subject 2> standing at frame-right, one bent and one upright on the same axis, a medium shot from the knees to the crown, the camera never closing in and never cropping a face.\n[Shot 4] At 00:02.200 a reverse eyeline match cuts to a medium close-up of <Subject 2>, chest and up: she ignores him, drops her eyes to the wrist he gripped, then lifts her gaze along his arm to his face, composed and appraising, and his grip loosens under it.\n[Shot 5] At 00:02.900 a handheld medium close-up of <Subject 1> at frame-left, chest and up. (S1) <d>[Chinese] 张三，我就问问……总惦记别人老婆，法律上得啥责？</d> from 00:02.900 to 00:08.400, slow and clenched, the voice splitting on the second word, over a sparse clapper-drum pulse.\n[Shot 6] At 00:05.600 a short locked-off insert of <Subject 2>'s hand pausing for one pressing fingertip before she resumes setting herself in order in one continuous motion, the camera easing a touch wider, never cropping her face.\n[Shot 7] At 00:06.400 back to a handheld medium close-up of <Subject 1>, chest and up, finishing the line as <Subject 2> continues gathering herself in the side medium shot.\n[Shot 8] At 00:08.600 a slow locked-off tilt-up rises along the leg region, rests a beat at the waist region and continues to the chest region as she finishes straightening and looks up at the furious client like pricing a delivered load; one soft small gong sounds at the start and then the score clears. From 00:09.000 to 00:10.600 the take holds on her motionless composed medium close-up in silence; no spoken word, no music and no cut occur in the closing 1.6 seconds.\n\noverall_soundscape:\nCandle crackle, a distant night watch-drum and soft wind under a wooden room. A door kicking open and slapping the wall, dust trickling, hurried heavy footsteps, cloth pulled taut, a foot landing on a board and a stumbling half-step, the rustle of her setting herself in order. His breath is rough and pressurised and cracks; her movement is almost soundless. The closing seconds hold only room tone.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. It continues only through the replayed 1.6-second opening; no new music cue, no BGM swell and no sound effect starts before 00:01.600. It ducks to clearly below the voice one second before every spoken line and stays silent for the entire duration of every line unless the user explicitly asks for music under dialogue. It stops 1.6 seconds before the end of each shot; the closing 1.6 seconds of every shot carry no music, no BGM and no sound effects.\n\n########## S02 / 5.2s+1.6=6.8 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing the same bedroom axis from the replayed opening. <Subject 2>, now set fully in order, prices <Subject 1> with a single line and his rage cracks into stunned defeat.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 3]): fully_preserved - identity, frame-left position and rightward eyeline retained.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, frame-right position and leftward eyeline retained.\n<Subject 3> does not appear as a speaker in this segment and never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; all light and colour follow <Picture 3>. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.6 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.6-second mark.\n[Shot 2] At 00:01.600 the shot settles into a locked-off centre-symmetric medium close-up of <Subject 2>, chest and up, set fully in order; she tilts her head and lets her eyes travel slowly across <Subject 1>'s face toward frame-left as if grading a flawed piece of goods, and a single isolated small gong sounds.\n[Shot 3] At 00:03.200 she speaks, the camera pushing in with small amplitude at slow speed and never closing into a face close-up. (S2) <d>[Chinese] 汝与曹贼何异？</d> from 00:03.200 to 00:05.200, word by word and unhurried, while the whole ensemble falls to one jinghu sliding a thin dissonant rise beneath each syllable; her jaw sets on the last word.\n[Shot 4] At 00:05.200 a hard cut to a slightly handheld medium close-up of <Subject 1>, chest and up, at frame-left: he freezes as if doused, brows lifting and mouth parting while his rage splits into routed shock and the hand still reaching for her stalls and lowers; cymbals and a large gong break into a chaotic hammered pattern that decays to lone clapper-drum taps. From 00:05.200 to 00:06.800 his chest heaves in silence as the camera pushes in very slowly, still chest and up; no spoken word, music or cut occurs in the closing 1.6 seconds.\n\noverall_soundscape:\nCandle crackle and low night ambience. One small gong, then a single rising fiddle line under a slow spoken phrase, followed by a chaotic crash of large gong and cymbals decaying to lone clapper taps; a rough intake of breath and heaving from <Subject 1>. The closing seconds hold only room tone.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. It continues only through the replayed 1.6-second opening; no new music cue, no BGM swell and no sound effect starts before 00:01.600. It ducks to clearly below the voice one second before every spoken line and stays silent for the entire duration of every line unless the user explicitly asks for music under dialogue. It stops 1.6 seconds before the end of each shot; the closing 1.6 seconds of every shot carry no music, no BGM and no sound effects.\n\n########## S03 / 11s+1.6=12.6 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing the same axis from the replayed opening. A slow arc hands visual authority from <Subject 1> to <Subject 2>, who folds her hands and delivers the cost analysis in a line that stops dead on its final two words.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 5]): fully_preserved - identity and rightward eyeline retained.\n<Subject 2> (appears in [Shot 2], [Shot 3], [Shot 4]): fully_preserved - identity, frame-right position and leftward eyeline retained.\n<Subject 3> (appears in [Shot 2]): fully_preserved - identity retained in the deep background; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; all light and colour follow <Picture 3>. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.6 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.6-second mark.\n[Shot 2] At 00:01.600 the power-reversal move: a slow arc swings from <Subject 1>'s handheld side over his shoulder into a centre-symmetric frame, the camera going from handheld to locked-off; he drifts to frame-left out of focus while <Subject 2> settles at the optical centre in a waist-up medium shot, poised and upright, and in the deep background on the bed edge <Subject 3> huddles unnoticed. The jinghu exits and a plucked sanxian enters. The arc holds to 00:04.200.\n[Shot 3] At 00:04.200 a locked-off centre-symmetric medium close-up of <Subject 2>, chest and up: she folds both hands before her, a small gong tapping once as her fingertips meet like a stamp set or a blade sheathed, then lifts her eyes to measure <Subject 1> toward frame-left head to toe. (S2) <d>[Chinese] 这叫资源优化配置！赔点钱十几万，比代孕划算多了！</d> from 00:04.200 to 00:10.600, unhurried and clinical, over a lively plucked-and-clapper patter that stops dead on the final two words and lets them hang, while the camera orbits her with a very slow small-amplitude arc and <Subject 1>'s silhouette sits only as unsettled heat at the frame-left edge.\n[Shot 4] At 00:10.600 she taps one finger once on the back of her other hand and lifts her eyes to pin him, no spoken word.\n[Shot 5] At 00:11.000 a hard cut to a slightly handheld medium close-up of <Subject 1> at frame-left, chest and up, as the camera pushes in very slowly with small amplitude; his expression settles and the room tone returns. From 00:11.000 to 00:12.600 he is held in silence; no spoken word, music or cut occurs in the closing 1.6 seconds.\n\noverall_soundscape:\nCandle crackle under a lively plucked patter that halts on a held word, one fingertip tapping a hand, then a lone clapper-drum pulse fading into room tone; his breath steadies. No new spoken word in the closing seconds.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. It continues only through the replayed 1.6-second opening; no new music cue, no BGM swell and no sound effect starts before 00:01.600. It ducks to clearly below the voice one second before every spoken line and stays silent for the entire duration of every line unless the user explicitly asks for music under dialogue. It stops 1.6 seconds before the end of each shot; the closing 1.6 seconds of every shot carry no music, no BGM and no sound effects.\n\n########## S04 / 10.8s+1.6=12.4 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing the same axis from the replayed opening. <Subject 1>'s fury turns into a dawning delight that peaks as he breaks the fourth wall and shouts to the camera; three cold reverses of <Subject 2> ride under his line, and a slow arc hands the frame to <Subject 2>. When any speaker faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3], [Shot 4]): fully_preserved - identity and rightward eyeline retained.\n<Subject 2> (appears in [Shot 2], [Shot 3], [Shot 5]): fully_preserved - identity, frame-right position and leftward eyeline retained.\n<Subject 3> (appears in [Shot 5]): fully_preserved - identity retained in the deep background; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; all light and colour follow <Picture 3>. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented. When any speaker faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.6 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.6-second mark.\n[Shot 2] At 00:01.600 the same slow handheld push-in on <Subject 1> continues; his eyes widen and the corners of his strained mouth climb into an uneasy grin as the clapper drum restarts in a rising roll, and at 00:01.700 a five-beat entrance pattern — gong, cymbal, gong, cymbal, gong — nails him as he lifts his gaze straight into the lens and the handheld snaps to a locked-off frontal hold.\n[Shot 3] At 00:02.400 a brief reverse to a locked-off medium close-up of <Subject 2> tilting her head at frame-right, one small gong marking the tilt, no spoken word.\n[Shot 4] At 00:03.200 a hard cut back to a slightly handheld medium close-up of <Subject 1>, chest and up, a joyous sliding jinghu cutting in as the camera pushes in with small amplitude at slow speed, never cropping his face. (S1) <d>[Chinese] 太棒了！不用娶，没彩礼，还能白得一个孩子？兄弟们，以前结婚真的是为了发昏吗？</d> from 00:03.200 to 00:10.800, faster and louder, cracking into laughter; a large gong lands on the second character, a small fast pattern ticks each clause like beads on an abacus, and at the word meaning brothers he breaks the fourth wall and lunges toward the lens while the camera swishes to a frontal locked-off hold and a small gong appeals to the audience. His voice carries uninterrupted across two locked-off cold reverses of <Subject 2> used as insert reaction shots — at 00:05.400 one pressing fingertip and a very soft small gong, and at 00:09.400 a surer curl of the mouth under two very soft small gongs — and the shot returns to his handheld heat between them.\n[Shot 5] At 00:10.800 a slow arc moves from his side to <Subject 2>'s front, the camera going from handheld to locked-off, giving a centre-symmetric waist-up medium shot of <Subject 2> as she nods once; deep in the background <Subject 3> slips along the wall toward the door, blurred and uncounted. From 00:10.800 to 00:12.400 the arc holds in silence; no spoken word, music or cut occurs in the closing 1.6 seconds.\n\noverall_soundscape:\nCandle crackle under a joyous sliding fiddle and a fast percussion run, a large gong hit, a swish of motion, small gongs aimed at the audience, and two brief cold beats of very soft small gong; his laughter rises and splits. Distant light footsteps as the third man edges toward the wall. No new spoken word in the closing seconds.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. It continues only through the replayed 1.6-second opening; no new music cue, no BGM swell and no sound effect starts before 00:01.600. It ducks to clearly below the voice one second before every spoken line and stays silent for the entire duration of every line unless the user explicitly asks for music under dialogue. It stops 1.6 seconds before the end of each shot; the closing 1.6 seconds of every shot carry no music, no BGM and no sound effects.\n\n########## S05 / 7.4s+1.6=9.0 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); he does not appear in this segment; preserve his identity exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing from the replayed opening to a quieter framing. <Subject 2> is alone in a fully locked-off symmetric frame and closes on her final line, a held smile and a fade to black. When she faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n\nretention_analysis:\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity and centre position retained.\n<Subject 3> (appears in [Shot 2]): fully_preserved - identity retained in the deep background doorway; never speaks, no dialogue.\n<Subject 1> does not appear in this segment.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; all light and colour follow <Picture 3>. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented. When any speaker faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.6 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.6-second mark.\n[Shot 2] At 00:01.600 the arc has delivered a fully locked-off, centre-symmetric waist-up medium shot of <Subject 2>, alone in the frame with clean foreground and background and open negative space, exactly matching the room in <Picture 3>; a wider 35 mm holds the empty room and the plucked strings give way to a single bright, assured, lightly mocking yueqin line. In the deep background at the doorway <Subject 3> glances back once and slips out, never given a clear face. At 00:02.500 she lifts one hand into a calm OK gesture, the yueqin tapping one note at the rising fingers while a thin high jinghu tone hangs far above; she looks off-frame for a half second toward a client already persuaded elsewhere, then returns her gaze to the lens as the camera pushes in with small amplitude at slow speed to a medium close-up, chest and up, never cropping her face. (S2) <d>[Chinese] 记得找我也行，我是专业的。</d> from 00:03.200 to 00:06.870, unhurried and clinical, every character clean.\n[Shot 3] At 00:06.870 a very slow arc settles into a held medium close-up and a complete stop as the score retires instrument by instrument, leaving one long small-gong tail; from 00:07.400 her closed-mouth professional smile holds in silence and the image fades to black by 00:09.000 over the room tone of candle crackle, night insects and two distant watch-drum beats. The final 1.6 seconds (00:07.400 to 00:09.000) hold no spoken word, no music, no effect and no cut.\n\noverall_soundscape:\nCandle crackle, low night insects and two distant watch-drum beats. One bright plucked solo with a thin sustained fiddle note above it, a small note at the rising fingers, the soft sound of one person leaving through a doorway, then the room tone alone. No new spoken word in the closing seconds.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. It continues only through the replayed 1.6-second opening; no new music cue, no BGM swell and no sound effect starts before 00:01.600. It ducks to clearly below the voice one second before every spoken line and stays silent for the entire duration of every line unless the user explicitly asks for music under dialogue. It stops 1.6 seconds before the end of each shot; the closing 1.6 seconds of every shot carry no music, no BGM and no sound effects.\n\n==========================================================\nEND OF PACK / 文件结束\n==========================================================\n"
+        "==========================================================\nMiniMax H3 SHOT PROMPT PACK / H3 分镜提示词包\nProject / 项目         : 曹贼的性价比（影视级运镜·连续衔接版）\nMode / 模式            : Ref2VA (full reference)\nTotal duration / 总时长 : 00:44 (sum of new content; 1.625s replay per join is overlap, not counted)\nSegments / 段数        : 5  (continuous 1.625s handoff)\nAspect / 画幅          : 16:9 / 2K / 24fps\nMusic / 配乐           : Per MUSIC block\nVersion / 版本         : v3\nDate / 日期            : 2026-12-13\n==========================================================\n\n==========================================================\nENGLISH VERSION / 英文版（本文件唯一语言版本）\n==========================================================\n\n########## S01 / 10.6s / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] An ancient bedroom night scene. <Subject 1> kicks the door open and drags <Subject 2> up off the bed where she was intimate with <Subject 3>; he erupts while she calmly gathers herself back together. A single hot-versus-cold axis holds with <Subject 1> at frame-left and <Subject 2> at frame-right. This first take has no replayed opening.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 2], [Shot 3], [Shot 5], [Shot 7]): fully_preserved - identity, frame-left position and rightward eyeline retained.\n<Subject 2> (appears in [Shot 2], [Shot 3], [Shot 4], [Shot 5], [Shot 6], [Shot 8]): fully_preserved - identity and frame-right position retained. From the moment the dressing is finished to the end of the segment, the state of dress of <Subject 2> is the state of <Picture 2> itself, matched frame for frame: every part fastened is a part <Picture 2> has, and no part of <Picture 2> is left unfastened, missing or replaced.\n<Subject 3> (appears in [Shot 2], [Shot 3]): fully_preserved - identity retained in profile only; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; the light direction and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, those of <Subject 2> exactly as <Picture 2> shows them, and those of <Subject 3> exactly as <Picture 4> shows them. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented.\n[Shot 1] 00:00.000 The camera is locked off outside the half-open door, 35 mm, medium depth, an extreme long shot peering through the gap into the candlelit depth of the bedroom exactly as in <Picture 3>, where two overlapping figures on the bed are drawn close together; only room tone sounds. The camera pushes in with small amplitude at slow speed across the threshold and tilts up slowly along the lower-body region toward the bed.\n[Shot 2] At 00:01.625 a hard cut drops the camera into slight handheld: the door bangs open, dust shakes loose and a fast urgent percussion pattern strikes up. <Subject 1> strides in and lunges at the bed, the camera tracking onto his shoulder; he seizes <Subject 2>'s arm and hauls her off the bed in one motion while <Subject 3> startles upright and shrinks to the dark bed corner in profile.\n[Shot 3] At 00:02.200, as <Subject 2> comes to a stand, the handheld snaps dead still and a large gong lands a held pose — <Subject 1> leaning forward and gripping on frame-left, <Subject 2> standing at frame-right, one bent and one upright on the same axis, a medium shot from the knees to the crown, the camera never closing in and never cropping a face.\n[Shot 4] At 00:02.200 a reverse eyeline match cuts to a medium close-up of <Subject 2>, chest and up: she ignores him, drops her eyes to the wrist he gripped, then lifts her gaze along his arm to his face, composed and appraising, and his grip loosens under it.\n[Shot 5] At 00:02.900 a handheld medium close-up of <Subject 1> at frame-left, chest and up. (S1) <d>[Chinese] 张三，我就问问……总惦记别人老婆，法律上得啥责？</d> from 00:02.900 to 00:08.400, slow and clenched, the voice splitting on the second word, over a sparse clapper-drum pulse.\n[Shot 6] At 00:05.600 a short locked-off insert of <Subject 2>'s hand pausing for one pressing fingertip before she resumes setting herself in order in one continuous motion, the camera easing a touch wider, never cropping her face.\n[Shot 7] At 00:06.400 back to a handheld medium close-up of <Subject 1>, chest and up, finishing the line as <Subject 2> continues gathering herself in the side medium shot.\n[Shot 8] At 00:08.600 a slow locked-off tilt-up rises along the leg region, rests a beat at the waist region and continues to the chest region as she finishes straightening and looks up at the furious client like pricing a delivered load; one soft small gong sounds at the start and then the score clears. From 00:09.000 to 00:10.600 the take holds on her motionless composed medium close-up in silence; no spoken word and no cut occur in the closing 1.625 seconds.\n\noverall_soundscape:\nCandle crackle, a distant night watch-drum and soft wind under a wooden room. A door kicking open and slapping the wall, dust trickling, hurried heavy footsteps, cloth pulled taut, a foot landing on a board and a stumbling half-step, the rustle of her setting herself in order. His breath is rough and pressurised and cracks; her movement is almost soundless. The closing seconds hold room tone.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. A continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n########## S02 / 5.2s+1.6=6.8 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing the same bedroom axis from the replayed opening. <Subject 2>, now set fully in order, prices <Subject 1> with a single line and his rage cracks into stunned defeat.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 3]): fully_preserved - identity, frame-left position and rightward eyeline retained.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, frame-right position and leftward eyeline retained.\n<Subject 3> does not appear as a speaker in this segment and never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; the light direction and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, those of <Subject 2> exactly as <Picture 2> shows them, and those of <Subject 3> exactly as <Picture 4> shows them. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.625 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.625-second mark.\n[Shot 2] At 00:01.625 the shot settles into a locked-off centre-symmetric medium close-up of <Subject 2>, chest and up, set fully in order; she tilts her head and lets her eyes travel slowly across <Subject 1>'s face toward frame-left as if grading a flawed piece of goods, and a single isolated small gong sounds.\n[Shot 3] At 00:03.200 she speaks, the camera pushing in with small amplitude at slow speed and never closing into a face close-up. (S2) <d>[Chinese] 汝与曹贼何异？</d> from 00:03.200 to 00:05.200, word by word and unhurried, while the whole ensemble falls to one jinghu sliding a thin dissonant rise beneath each syllable; her jaw sets on the last word.\n[Shot 4] At 00:05.200 a hard cut to a slightly handheld medium close-up of <Subject 1>, chest and up, at frame-left: he freezes as if doused, brows lifting and mouth parting while his rage splits into routed shock and the hand still reaching for her stalls and lowers; cymbals and a large gong break into a chaotic hammered pattern that decays to lone clapper-drum taps. From 00:05.200 to 00:06.300 his chest heaves in silence as the camera pushes in very slowly, still chest and up; no spoken word or cut occurs in the closing 1.625 seconds.\n\noverall_soundscape:\nCandle crackle and low night ambience. One small gong, then a single rising fiddle line under a slow spoken phrase, followed by a chaotic crash of large gong and cymbals decaying to lone clapper taps; a rough intake of breath and heaving from <Subject 1>. The closing seconds hold room tone.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. A continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n########## S03 / 10.6s+1.6=12.2 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing the same axis from the replayed opening. A slow arc hands visual authority from <Subject 1> to <Subject 2>, who folds her hands and delivers the cost analysis in a line that stops dead on its final two words.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 5]): fully_preserved - identity and rightward eyeline retained.\n<Subject 2> (appears in [Shot 2], [Shot 3], [Shot 4]): fully_preserved - identity, frame-right position and leftward eyeline retained.\n<Subject 3> (appears in [Shot 2]): fully_preserved - identity retained in the deep background; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; the light direction and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, those of <Subject 2> exactly as <Picture 2> shows them, and those of <Subject 3> exactly as <Picture 4> shows them. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.625 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.625-second mark.\n[Shot 2] At 00:01.625 the power-reversal move: a slow arc swings from <Subject 1>'s handheld side over his shoulder into a centre-symmetric frame, the camera going from handheld to locked-off; he drifts to frame-left out of focus while <Subject 2> settles at the optical centre in a waist-up medium shot, poised and upright, and in the deep background on the bed edge <Subject 3> huddles unnoticed. The jinghu exits and a plucked sanxian enters. The arc holds to 00:04.200.\n[Shot 3] At 00:04.200 a locked-off centre-symmetric medium close-up of <Subject 2>, chest and up: she folds both hands before her, a small gong tapping once as her fingertips meet like a stamp set or a blade sheathed, then lifts her eyes to measure <Subject 1> toward frame-left head to toe. (S2) <d>[Chinese] 这叫资源优化配置！赔点钱十几万，比代孕划算多了！</d> from 00:04.200 to 00:10.400, unhurried and clinical, over a lively plucked-and-clapper patter that stops dead on the final two words and lets them hang, while the camera orbits her with a very slow small-amplitude arc and <Subject 1>'s silhouette sits only as unsettled heat at the frame-left edge.\n[Shot 4] At 00:10.400 she taps one finger once on the back of her other hand and lifts her eyes to pin him, no spoken word.\n[Shot 5] At 00:10.500 a hard cut to a slightly handheld medium close-up of <Subject 1> at frame-left, chest and up, as the camera pushes in very slowly with small amplitude; his expression settles and the room tone returns. From 00:10.500 to 00:10.600 he is held in silence; no spoken word or cut occurs in the closing 1.625 seconds.\n\noverall_soundscape:\nCandle crackle under a lively plucked patter that halts on a held word, one fingertip tapping a hand, then a lone clapper-drum pulse fading into room tone; his breath steadies. No new spoken word in the closing seconds.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. A continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n########## S04 / 10.6s+1.6=12.2 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing the same axis from the replayed opening. <Subject 1>'s fury turns into a dawning delight that peaks as he breaks the fourth wall and shouts to the camera; three cold reverses of <Subject 2> ride under his line, and a slow arc hands the frame to <Subject 2>. When any speaker faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3], [Shot 4]): fully_preserved - identity and rightward eyeline retained.\n<Subject 2> (appears in [Shot 2], [Shot 3], [Shot 5]): fully_preserved - identity, frame-right position and leftward eyeline retained.\n<Subject 3> (appears in [Shot 5]): fully_preserved - identity retained in the deep background; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; the light direction and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, those of <Subject 2> exactly as <Picture 2> shows them, and those of <Subject 3> exactly as <Picture 4> shows them. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented. When any speaker faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.625 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.625-second mark.\n[Shot 2] At 00:01.625 the same slow handheld push-in on <Subject 1> continues; his eyes widen and the corners of his strained mouth climb into an uneasy grin as the clapper drum restarts in a rising roll, and at 00:01.700 a five-beat entrance pattern — gong, cymbal, gong, cymbal, gong — nails him as he lifts his gaze straight into the lens and the handheld snaps to a locked-off frontal hold.\n[Shot 3] At 00:02.400 a brief reverse to a locked-off medium close-up of <Subject 2> tilting her head at frame-right, one small gong marking the tilt, no spoken word.\n[Shot 4] At 00:03.200 a hard cut back to a slightly handheld medium close-up of <Subject 1>, chest and up, a joyous sliding jinghu cutting in as the camera pushes in with small amplitude at slow speed, never cropping his face. (S1) <d>[Chinese] 太棒了！不用娶，没彩礼，还能白得一个孩子？兄弟们，以前结婚真的是为了发昏吗？</d> from 00:03.200 to 00:10.400, faster and louder, cracking into laughter; a large gong lands on the second character, a small fast pattern ticks each clause like beads on an abacus, and at the word meaning brothers he breaks the fourth wall and lunges toward the lens while the camera swishes to a frontal locked-off hold and a small gong appeals to the audience. His voice carries uninterrupted across two locked-off cold reverses of <Subject 2> used as insert reaction shots — at 00:05.400 one pressing fingertip and a very soft small gong, and at 00:09.400 a surer curl of the mouth under two very soft small gongs — and the shot returns to his handheld heat between them.\n[Shot 5] At 00:10.500 a slow arc moves from his side to <Subject 2>'s front, the camera going from handheld to locked-off, giving a centre-symmetric waist-up medium shot of <Subject 2> as she nods once; deep in the background <Subject 3> slips along the wall toward the door, blurred and uncounted. From 00:10.500 to 00:10.600 the arc holds in silence; no spoken word or cut occurs in the closing 1.625 seconds.\n\noverall_soundscape:\nCandle crackle under a joyous sliding fiddle and a fast percussion run, a large gong hit, a swish of motion, small gongs aimed at the audience, and two brief cold beats of very soft small gong; his laughter rises and splits. Distant light footsteps as the third man edges toward the wall. No new spoken word in the closing seconds.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. A continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n########## S05 / 7.4s+1.6=9.0 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); he does not appear in this segment; preserve his identity exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing from the replayed opening to a quieter framing. <Subject 2> is alone in a fully locked-off symmetric frame and closes on her final line, a held smile and a fade to black. When she faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n\nretention_analysis:\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity and centre position retained.\n<Subject 3> (appears in [Shot 2]): fully_preserved - identity retained in the deep background doorway; never speaks, no dialogue.\n<Subject 1> does not appear in this segment.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; the light direction and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, those of <Subject 2> exactly as <Picture 2> shows them, and those of <Subject 3> exactly as <Picture 4> shows them. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented. When any speaker faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.625 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.625-second mark.\n[Shot 2] At 00:01.625 the arc has delivered a fully locked-off, centre-symmetric waist-up medium shot of <Subject 2>, alone in the frame with clean foreground and background and open negative space, exactly matching the room in <Picture 3>; a wider 35 mm holds the empty room and the plucked strings give way to a single bright, assured, lightly mocking yueqin line. In the deep background at the doorway <Subject 3> glances back once and slips out, never given a clear face. At 00:02.500 she lifts one hand into a calm OK gesture, the yueqin tapping one note at the rising fingers while a thin high jinghu tone hangs far above; she looks off-frame for a half second toward a client already persuaded elsewhere, then returns her gaze to the lens as the camera pushes in with small amplitude at slow speed to a medium close-up, chest and up, never cropping her face. (S2) <d>[Chinese] 记得找我也行，我是专业的。</d> from 00:03.200 to 00:06.870, unhurried and clinical, every character clean.\n[Shot 3] At 00:06.870 a very slow arc settles into a held medium close-up and a complete stop as the score retires instrument by instrument, leaving one long small-gong tail; from 00:07.400 her closed-mouth professional smile holds in silence and the image fades to black by 00:09.000 over the room tone of candle crackle, night insects and two distant watch-drum beats. The final 1.625 seconds (00:07.400 to 00:09.000) hold no spoken word, no effect and no cut.\n\noverall_soundscape:\nCandle crackle, low night insects and two distant watch-drum beats. One bright plucked solo with a thin sustained fiddle note above it, a small note at the rising fingers, the soft sound of one person leaving through a doorway, then the room tone alone. No new spoken word in the closing seconds.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. A continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n==========================================================\nEND OF PACK / 文件结束\n==========================================================\n"
       ],
       "widgets_values_named": {
-        "value": "==========================================================\nMiniMax H3 SHOT PROMPT PACK / H3 分镜提示词包\nProject / 项目         : 曹贼的性价比（影视级运镜·连续衔接版）\nMode / 模式            : Ref2VA (full reference)\nTotal duration / 总时长 : 00:45 (sum of new content; 1.6s replay per join is overlap, not counted)\nSegments / 段数        : 5  (continuous 1.6s handoff)\nAspect / 画幅          : 16:9 / 2K / 24fps\nMusic / 配乐           : Per MUSIC block\nVersion / 版本         : v2\nDate / 日期            : 2026-09-27\n==========================================================\n\n==========================================================\nENGLISH VERSION / 英文版（本文件唯一语言版本）\n==========================================================\n\n########## S01 / 10.6s / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] An ancient bedroom night scene. <Subject 1> kicks the door open and drags <Subject 2> up off the bed where she was intimate with <Subject 3>; he erupts while she calmly gathers herself back together. A single hot-versus-cold axis holds with <Subject 1> at frame-left and <Subject 2> at frame-right. This first take has no replayed opening.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 2], [Shot 3], [Shot 5], [Shot 7]): fully_preserved - identity, frame-left position and rightward eyeline retained.\n<Subject 2> (appears in [Shot 2], [Shot 3], [Shot 4], [Shot 5], [Shot 6], [Shot 8]): fully_preserved - identity and frame-right position retained. From the moment the dressing is finished to the end of the segment, the state of dress of <Subject 2> is the state of <Picture 2> itself, matched frame for frame: every part fastened is a part <Picture 2> has, and no part of <Picture 2> is left unfastened, missing or replaced.\n<Subject 3> (appears in [Shot 2], [Shot 3]): fully_preserved - identity retained in profile only; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; all light and colour follow <Picture 3>. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented.\n[Shot 1] 00:00.000 The camera is locked off outside the half-open door, 35 mm, medium depth, an extreme long shot peering through the gap into the candlelit depth of the bedroom exactly as in <Picture 3>, where two overlapping figures on the bed are drawn close together; only room tone sounds. The camera pushes in with small amplitude at slow speed across the threshold and tilts up slowly along the lower-body region toward the bed.\n[Shot 2] At 00:01.600 a hard cut drops the camera into slight handheld: the door bangs open, dust shakes loose and a fast urgent percussion pattern strikes up. <Subject 1> strides in and lunges at the bed, the camera tracking onto his shoulder; he seizes <Subject 2>'s arm and hauls her off the bed in one motion while <Subject 3> startles upright and shrinks to the dark bed corner in profile.\n[Shot 3] At 00:02.200, as <Subject 2> comes to a stand, the handheld snaps dead still and a large gong lands a held pose — <Subject 1> leaning forward and gripping on frame-left, <Subject 2> standing at frame-right, one bent and one upright on the same axis, a medium shot from the knees to the crown, the camera never closing in and never cropping a face.\n[Shot 4] At 00:02.200 a reverse eyeline match cuts to a medium close-up of <Subject 2>, chest and up: she ignores him, drops her eyes to the wrist he gripped, then lifts her gaze along his arm to his face, composed and appraising, and his grip loosens under it.\n[Shot 5] At 00:02.900 a handheld medium close-up of <Subject 1> at frame-left, chest and up. (S1) <d>[Chinese] 张三，我就问问……总惦记别人老婆，法律上得啥责？</d> from 00:02.900 to 00:08.400, slow and clenched, the voice splitting on the second word, over a sparse clapper-drum pulse.\n[Shot 6] At 00:05.600 a short locked-off insert of <Subject 2>'s hand pausing for one pressing fingertip before she resumes setting herself in order in one continuous motion, the camera easing a touch wider, never cropping her face.\n[Shot 7] At 00:06.400 back to a handheld medium close-up of <Subject 1>, chest and up, finishing the line as <Subject 2> continues gathering herself in the side medium shot.\n[Shot 8] At 00:08.600 a slow locked-off tilt-up rises along the leg region, rests a beat at the waist region and continues to the chest region as she finishes straightening and looks up at the furious client like pricing a delivered load; one soft small gong sounds at the start and then the score clears. From 00:09.000 to 00:10.600 the take holds on her motionless composed medium close-up in silence; no spoken word, no music and no cut occur in the closing 1.6 seconds.\n\noverall_soundscape:\nCandle crackle, a distant night watch-drum and soft wind under a wooden room. A door kicking open and slapping the wall, dust trickling, hurried heavy footsteps, cloth pulled taut, a foot landing on a board and a stumbling half-step, the rustle of her setting herself in order. His breath is rough and pressurised and cracks; her movement is almost soundless. The closing seconds hold only room tone.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. It continues only through the replayed 1.6-second opening; no new music cue, no BGM swell and no sound effect starts before 00:01.600. It ducks to clearly below the voice one second before every spoken line and stays silent for the entire duration of every line unless the user explicitly asks for music under dialogue. It stops 1.6 seconds before the end of each shot; the closing 1.6 seconds of every shot carry no music, no BGM and no sound effects.\n\n########## S02 / 5.2s+1.6=6.8 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing the same bedroom axis from the replayed opening. <Subject 2>, now set fully in order, prices <Subject 1> with a single line and his rage cracks into stunned defeat.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 3]): fully_preserved - identity, frame-left position and rightward eyeline retained.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, frame-right position and leftward eyeline retained.\n<Subject 3> does not appear as a speaker in this segment and never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; all light and colour follow <Picture 3>. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.6 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.6-second mark.\n[Shot 2] At 00:01.600 the shot settles into a locked-off centre-symmetric medium close-up of <Subject 2>, chest and up, set fully in order; she tilts her head and lets her eyes travel slowly across <Subject 1>'s face toward frame-left as if grading a flawed piece of goods, and a single isolated small gong sounds.\n[Shot 3] At 00:03.200 she speaks, the camera pushing in with small amplitude at slow speed and never closing into a face close-up. (S2) <d>[Chinese] 汝与曹贼何异？</d> from 00:03.200 to 00:05.200, word by word and unhurried, while the whole ensemble falls to one jinghu sliding a thin dissonant rise beneath each syllable; her jaw sets on the last word.\n[Shot 4] At 00:05.200 a hard cut to a slightly handheld medium close-up of <Subject 1>, chest and up, at frame-left: he freezes as if doused, brows lifting and mouth parting while his rage splits into routed shock and the hand still reaching for her stalls and lowers; cymbals and a large gong break into a chaotic hammered pattern that decays to lone clapper-drum taps. From 00:05.200 to 00:06.800 his chest heaves in silence as the camera pushes in very slowly, still chest and up; no spoken word, music or cut occurs in the closing 1.6 seconds.\n\noverall_soundscape:\nCandle crackle and low night ambience. One small gong, then a single rising fiddle line under a slow spoken phrase, followed by a chaotic crash of large gong and cymbals decaying to lone clapper taps; a rough intake of breath and heaving from <Subject 1>. The closing seconds hold only room tone.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. It continues only through the replayed 1.6-second opening; no new music cue, no BGM swell and no sound effect starts before 00:01.600. It ducks to clearly below the voice one second before every spoken line and stays silent for the entire duration of every line unless the user explicitly asks for music under dialogue. It stops 1.6 seconds before the end of each shot; the closing 1.6 seconds of every shot carry no music, no BGM and no sound effects.\n\n########## S03 / 11s+1.6=12.6 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing the same axis from the replayed opening. A slow arc hands visual authority from <Subject 1> to <Subject 2>, who folds her hands and delivers the cost analysis in a line that stops dead on its final two words.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 5]): fully_preserved - identity and rightward eyeline retained.\n<Subject 2> (appears in [Shot 2], [Shot 3], [Shot 4]): fully_preserved - identity, frame-right position and leftward eyeline retained.\n<Subject 3> (appears in [Shot 2]): fully_preserved - identity retained in the deep background; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; all light and colour follow <Picture 3>. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.6 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.6-second mark.\n[Shot 2] At 00:01.600 the power-reversal move: a slow arc swings from <Subject 1>'s handheld side over his shoulder into a centre-symmetric frame, the camera going from handheld to locked-off; he drifts to frame-left out of focus while <Subject 2> settles at the optical centre in a waist-up medium shot, poised and upright, and in the deep background on the bed edge <Subject 3> huddles unnoticed. The jinghu exits and a plucked sanxian enters. The arc holds to 00:04.200.\n[Shot 3] At 00:04.200 a locked-off centre-symmetric medium close-up of <Subject 2>, chest and up: she folds both hands before her, a small gong tapping once as her fingertips meet like a stamp set or a blade sheathed, then lifts her eyes to measure <Subject 1> toward frame-left head to toe. (S2) <d>[Chinese] 这叫资源优化配置！赔点钱十几万，比代孕划算多了！</d> from 00:04.200 to 00:10.600, unhurried and clinical, over a lively plucked-and-clapper patter that stops dead on the final two words and lets them hang, while the camera orbits her with a very slow small-amplitude arc and <Subject 1>'s silhouette sits only as unsettled heat at the frame-left edge.\n[Shot 4] At 00:10.600 she taps one finger once on the back of her other hand and lifts her eyes to pin him, no spoken word.\n[Shot 5] At 00:11.000 a hard cut to a slightly handheld medium close-up of <Subject 1> at frame-left, chest and up, as the camera pushes in very slowly with small amplitude; his expression settles and the room tone returns. From 00:11.000 to 00:12.600 he is held in silence; no spoken word, music or cut occurs in the closing 1.6 seconds.\n\noverall_soundscape:\nCandle crackle under a lively plucked patter that halts on a held word, one fingertip tapping a hand, then a lone clapper-drum pulse fading into room tone; his breath steadies. No new spoken word in the closing seconds.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. It continues only through the replayed 1.6-second opening; no new music cue, no BGM swell and no sound effect starts before 00:01.600. It ducks to clearly below the voice one second before every spoken line and stays silent for the entire duration of every line unless the user explicitly asks for music under dialogue. It stops 1.6 seconds before the end of each shot; the closing 1.6 seconds of every shot carry no music, no BGM and no sound effects.\n\n########## S04 / 10.8s+1.6=12.4 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing the same axis from the replayed opening. <Subject 1>'s fury turns into a dawning delight that peaks as he breaks the fourth wall and shouts to the camera; three cold reverses of <Subject 2> ride under his line, and a slow arc hands the frame to <Subject 2>. When any speaker faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3], [Shot 4]): fully_preserved - identity and rightward eyeline retained.\n<Subject 2> (appears in [Shot 2], [Shot 3], [Shot 5]): fully_preserved - identity, frame-right position and leftward eyeline retained.\n<Subject 3> (appears in [Shot 5]): fully_preserved - identity retained in the deep background; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; all light and colour follow <Picture 3>. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented. When any speaker faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.6 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.6-second mark.\n[Shot 2] At 00:01.600 the same slow handheld push-in on <Subject 1> continues; his eyes widen and the corners of his strained mouth climb into an uneasy grin as the clapper drum restarts in a rising roll, and at 00:01.700 a five-beat entrance pattern — gong, cymbal, gong, cymbal, gong — nails him as he lifts his gaze straight into the lens and the handheld snaps to a locked-off frontal hold.\n[Shot 3] At 00:02.400 a brief reverse to a locked-off medium close-up of <Subject 2> tilting her head at frame-right, one small gong marking the tilt, no spoken word.\n[Shot 4] At 00:03.200 a hard cut back to a slightly handheld medium close-up of <Subject 1>, chest and up, a joyous sliding jinghu cutting in as the camera pushes in with small amplitude at slow speed, never cropping his face. (S1) <d>[Chinese] 太棒了！不用娶，没彩礼，还能白得一个孩子？兄弟们，以前结婚真的是为了发昏吗？</d> from 00:03.200 to 00:10.800, faster and louder, cracking into laughter; a large gong lands on the second character, a small fast pattern ticks each clause like beads on an abacus, and at the word meaning brothers he breaks the fourth wall and lunges toward the lens while the camera swishes to a frontal locked-off hold and a small gong appeals to the audience. His voice carries uninterrupted across two locked-off cold reverses of <Subject 2> used as insert reaction shots — at 00:05.400 one pressing fingertip and a very soft small gong, and at 00:09.400 a surer curl of the mouth under two very soft small gongs — and the shot returns to his handheld heat between them.\n[Shot 5] At 00:10.800 a slow arc moves from his side to <Subject 2>'s front, the camera going from handheld to locked-off, giving a centre-symmetric waist-up medium shot of <Subject 2> as she nods once; deep in the background <Subject 3> slips along the wall toward the door, blurred and uncounted. From 00:10.800 to 00:12.400 the arc holds in silence; no spoken word, music or cut occurs in the closing 1.6 seconds.\n\noverall_soundscape:\nCandle crackle under a joyous sliding fiddle and a fast percussion run, a large gong hit, a swish of motion, small gongs aimed at the audience, and two brief cold beats of very soft small gong; his laughter rises and splits. Distant light footsteps as the third man edges toward the wall. No new spoken word in the closing seconds.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. It continues only through the replayed 1.6-second opening; no new music cue, no BGM swell and no sound effect starts before 00:01.600. It ducks to clearly below the voice one second before every spoken line and stays silent for the entire duration of every line unless the user explicitly asks for music under dialogue. It stops 1.6 seconds before the end of each shot; the closing 1.6 seconds of every shot carry no music, no BGM and no sound effects.\n\n########## S05 / 7.4s+1.6=9.0 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); he does not appear in this segment; preserve his identity exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing from the replayed opening to a quieter framing. <Subject 2> is alone in a fully locked-off symmetric frame and closes on her final line, a held smile and a fade to black. When she faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n\nretention_analysis:\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity and centre position retained.\n<Subject 3> (appears in [Shot 2]): fully_preserved - identity retained in the deep background doorway; never speaks, no dialogue.\n<Subject 1> does not appear in this segment.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; all light and colour follow <Picture 3>. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented. When any speaker faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.6 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.6-second mark.\n[Shot 2] At 00:01.600 the arc has delivered a fully locked-off, centre-symmetric waist-up medium shot of <Subject 2>, alone in the frame with clean foreground and background and open negative space, exactly matching the room in <Picture 3>; a wider 35 mm holds the empty room and the plucked strings give way to a single bright, assured, lightly mocking yueqin line. In the deep background at the doorway <Subject 3> glances back once and slips out, never given a clear face. At 00:02.500 she lifts one hand into a calm OK gesture, the yueqin tapping one note at the rising fingers while a thin high jinghu tone hangs far above; she looks off-frame for a half second toward a client already persuaded elsewhere, then returns her gaze to the lens as the camera pushes in with small amplitude at slow speed to a medium close-up, chest and up, never cropping her face. (S2) <d>[Chinese] 记得找我也行，我是专业的。</d> from 00:03.200 to 00:06.870, unhurried and clinical, every character clean.\n[Shot 3] At 00:06.870 a very slow arc settles into a held medium close-up and a complete stop as the score retires instrument by instrument, leaving one long small-gong tail; from 00:07.400 her closed-mouth professional smile holds in silence and the image fades to black by 00:09.000 over the room tone of candle crackle, night insects and two distant watch-drum beats. The final 1.6 seconds (00:07.400 to 00:09.000) hold no spoken word, no music, no effect and no cut.\n\noverall_soundscape:\nCandle crackle, low night insects and two distant watch-drum beats. One bright plucked solo with a thin sustained fiddle note above it, a small note at the rising fingers, the soft sound of one person leaving through a doorway, then the room tone alone. No new spoken word in the closing seconds.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. It continues only through the replayed 1.6-second opening; no new music cue, no BGM swell and no sound effect starts before 00:01.600. It ducks to clearly below the voice one second before every spoken line and stays silent for the entire duration of every line unless the user explicitly asks for music under dialogue. It stops 1.6 seconds before the end of each shot; the closing 1.6 seconds of every shot carry no music, no BGM and no sound effects.\n\n==========================================================\nEND OF PACK / 文件结束\n==========================================================\n"
+        "value": "==========================================================\nMiniMax H3 SHOT PROMPT PACK / H3 分镜提示词包\nProject / 项目         : 曹贼的性价比（影视级运镜·连续衔接版）\nMode / 模式            : Ref2VA (full reference)\nTotal duration / 总时长 : 00:44 (sum of new content; 1.625s replay per join is overlap, not counted)\nSegments / 段数        : 5  (continuous 1.625s handoff)\nAspect / 画幅          : 16:9 / 2K / 24fps\nMusic / 配乐           : Per MUSIC block\nVersion / 版本         : v3\nDate / 日期            : 2026-12-13\n==========================================================\n\n==========================================================\nENGLISH VERSION / 英文版（本文件唯一语言版本）\n==========================================================\n\n########## S01 / 10.6s / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] An ancient bedroom night scene. <Subject 1> kicks the door open and drags <Subject 2> up off the bed where she was intimate with <Subject 3>; he erupts while she calmly gathers herself back together. A single hot-versus-cold axis holds with <Subject 1> at frame-left and <Subject 2> at frame-right. This first take has no replayed opening.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 2], [Shot 3], [Shot 5], [Shot 7]): fully_preserved - identity, frame-left position and rightward eyeline retained.\n<Subject 2> (appears in [Shot 2], [Shot 3], [Shot 4], [Shot 5], [Shot 6], [Shot 8]): fully_preserved - identity and frame-right position retained. From the moment the dressing is finished to the end of the segment, the state of dress of <Subject 2> is the state of <Picture 2> itself, matched frame for frame: every part fastened is a part <Picture 2> has, and no part of <Picture 2> is left unfastened, missing or replaced.\n<Subject 3> (appears in [Shot 2], [Shot 3]): fully_preserved - identity retained in profile only; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; the light direction and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, those of <Subject 2> exactly as <Picture 2> shows them, and those of <Subject 3> exactly as <Picture 4> shows them. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented.\n[Shot 1] 00:00.000 The camera is locked off outside the half-open door, 35 mm, medium depth, an extreme long shot peering through the gap into the candlelit depth of the bedroom exactly as in <Picture 3>, where two overlapping figures on the bed are drawn close together; only room tone sounds. The camera pushes in with small amplitude at slow speed across the threshold and tilts up slowly along the lower-body region toward the bed.\n[Shot 2] At 00:01.625 a hard cut drops the camera into slight handheld: the door bangs open, dust shakes loose and a fast urgent percussion pattern strikes up. <Subject 1> strides in and lunges at the bed, the camera tracking onto his shoulder; he seizes <Subject 2>'s arm and hauls her off the bed in one motion while <Subject 3> startles upright and shrinks to the dark bed corner in profile.\n[Shot 3] At 00:02.200, as <Subject 2> comes to a stand, the handheld snaps dead still and a large gong lands a held pose — <Subject 1> leaning forward and gripping on frame-left, <Subject 2> standing at frame-right, one bent and one upright on the same axis, a medium shot from the knees to the crown, the camera never closing in and never cropping a face.\n[Shot 4] At 00:02.200 a reverse eyeline match cuts to a medium close-up of <Subject 2>, chest and up: she ignores him, drops her eyes to the wrist he gripped, then lifts her gaze along his arm to his face, composed and appraising, and his grip loosens under it.\n[Shot 5] At 00:02.900 a handheld medium close-up of <Subject 1> at frame-left, chest and up. (S1) <d>[Chinese] 张三，我就问问……总惦记别人老婆，法律上得啥责？</d> from 00:02.900 to 00:08.400, slow and clenched, the voice splitting on the second word, over a sparse clapper-drum pulse.\n[Shot 6] At 00:05.600 a short locked-off insert of <Subject 2>'s hand pausing for one pressing fingertip before she resumes setting herself in order in one continuous motion, the camera easing a touch wider, never cropping her face.\n[Shot 7] At 00:06.400 back to a handheld medium close-up of <Subject 1>, chest and up, finishing the line as <Subject 2> continues gathering herself in the side medium shot.\n[Shot 8] At 00:08.600 a slow locked-off tilt-up rises along the leg region, rests a beat at the waist region and continues to the chest region as she finishes straightening and looks up at the furious client like pricing a delivered load; one soft small gong sounds at the start and then the score clears. From 00:09.000 to 00:10.600 the take holds on her motionless composed medium close-up in silence; no spoken word and no cut occur in the closing 1.625 seconds.\n\noverall_soundscape:\nCandle crackle, a distant night watch-drum and soft wind under a wooden room. A door kicking open and slapping the wall, dust trickling, hurried heavy footsteps, cloth pulled taut, a foot landing on a board and a stumbling half-step, the rustle of her setting herself in order. His breath is rough and pressurised and cracks; her movement is almost soundless. The closing seconds hold room tone.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. A continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n########## S02 / 5.2s+1.6=6.8 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing the same bedroom axis from the replayed opening. <Subject 2>, now set fully in order, prices <Subject 1> with a single line and his rage cracks into stunned defeat.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 3]): fully_preserved - identity, frame-left position and rightward eyeline retained.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, frame-right position and leftward eyeline retained.\n<Subject 3> does not appear as a speaker in this segment and never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; the light direction and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, those of <Subject 2> exactly as <Picture 2> shows them, and those of <Subject 3> exactly as <Picture 4> shows them. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.625 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.625-second mark.\n[Shot 2] At 00:01.625 the shot settles into a locked-off centre-symmetric medium close-up of <Subject 2>, chest and up, set fully in order; she tilts her head and lets her eyes travel slowly across <Subject 1>'s face toward frame-left as if grading a flawed piece of goods, and a single isolated small gong sounds.\n[Shot 3] At 00:03.200 she speaks, the camera pushing in with small amplitude at slow speed and never closing into a face close-up. (S2) <d>[Chinese] 汝与曹贼何异？</d> from 00:03.200 to 00:05.200, word by word and unhurried, while the whole ensemble falls to one jinghu sliding a thin dissonant rise beneath each syllable; her jaw sets on the last word.\n[Shot 4] At 00:05.200 a hard cut to a slightly handheld medium close-up of <Subject 1>, chest and up, at frame-left: he freezes as if doused, brows lifting and mouth parting while his rage splits into routed shock and the hand still reaching for her stalls and lowers; cymbals and a large gong break into a chaotic hammered pattern that decays to lone clapper-drum taps. From 00:05.200 to 00:06.300 his chest heaves in silence as the camera pushes in very slowly, still chest and up; no spoken word or cut occurs in the closing 1.625 seconds.\n\noverall_soundscape:\nCandle crackle and low night ambience. One small gong, then a single rising fiddle line under a slow spoken phrase, followed by a chaotic crash of large gong and cymbals decaying to lone clapper taps; a rough intake of breath and heaving from <Subject 1>. The closing seconds hold room tone.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. A continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n########## S03 / 10.6s+1.6=12.2 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing the same axis from the replayed opening. A slow arc hands visual authority from <Subject 1> to <Subject 2>, who folds her hands and delivers the cost analysis in a line that stops dead on its final two words.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 5]): fully_preserved - identity and rightward eyeline retained.\n<Subject 2> (appears in [Shot 2], [Shot 3], [Shot 4]): fully_preserved - identity, frame-right position and leftward eyeline retained.\n<Subject 3> (appears in [Shot 2]): fully_preserved - identity retained in the deep background; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; the light direction and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, those of <Subject 2> exactly as <Picture 2> shows them, and those of <Subject 3> exactly as <Picture 4> shows them. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.625 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.625-second mark.\n[Shot 2] At 00:01.625 the power-reversal move: a slow arc swings from <Subject 1>'s handheld side over his shoulder into a centre-symmetric frame, the camera going from handheld to locked-off; he drifts to frame-left out of focus while <Subject 2> settles at the optical centre in a waist-up medium shot, poised and upright, and in the deep background on the bed edge <Subject 3> huddles unnoticed. The jinghu exits and a plucked sanxian enters. The arc holds to 00:04.200.\n[Shot 3] At 00:04.200 a locked-off centre-symmetric medium close-up of <Subject 2>, chest and up: she folds both hands before her, a small gong tapping once as her fingertips meet like a stamp set or a blade sheathed, then lifts her eyes to measure <Subject 1> toward frame-left head to toe. (S2) <d>[Chinese] 这叫资源优化配置！赔点钱十几万，比代孕划算多了！</d> from 00:04.200 to 00:10.400, unhurried and clinical, over a lively plucked-and-clapper patter that stops dead on the final two words and lets them hang, while the camera orbits her with a very slow small-amplitude arc and <Subject 1>'s silhouette sits only as unsettled heat at the frame-left edge.\n[Shot 4] At 00:10.400 she taps one finger once on the back of her other hand and lifts her eyes to pin him, no spoken word.\n[Shot 5] At 00:10.500 a hard cut to a slightly handheld medium close-up of <Subject 1> at frame-left, chest and up, as the camera pushes in very slowly with small amplitude; his expression settles and the room tone returns. From 00:10.500 to 00:10.600 he is held in silence; no spoken word or cut occurs in the closing 1.625 seconds.\n\noverall_soundscape:\nCandle crackle under a lively plucked patter that halts on a held word, one fingertip tapping a hand, then a lone clapper-drum pulse fading into room tone; his breath steadies. No new spoken word in the closing seconds.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. A continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n########## S04 / 10.6s+1.6=12.2 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); preserve his identity and his low, hoarse, easily-cracking mid-low voice exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing the same axis from the replayed opening. <Subject 1>'s fury turns into a dawning delight that peaks as he breaks the fourth wall and shouts to the camera; three cold reverses of <Subject 2> ride under his line, and a slow arc hands the frame to <Subject 2>. When any speaker faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3], [Shot 4]): fully_preserved - identity and rightward eyeline retained.\n<Subject 2> (appears in [Shot 2], [Shot 3], [Shot 5]): fully_preserved - identity, frame-right position and leftward eyeline retained.\n<Subject 3> (appears in [Shot 5]): fully_preserved - identity retained in the deep background; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; the light direction and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, those of <Subject 2> exactly as <Picture 2> shows them, and those of <Subject 3> exactly as <Picture 4> shows them. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented. When any speaker faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.625 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.625-second mark.\n[Shot 2] At 00:01.625 the same slow handheld push-in on <Subject 1> continues; his eyes widen and the corners of his strained mouth climb into an uneasy grin as the clapper drum restarts in a rising roll, and at 00:01.700 a five-beat entrance pattern — gong, cymbal, gong, cymbal, gong — nails him as he lifts his gaze straight into the lens and the handheld snaps to a locked-off frontal hold.\n[Shot 3] At 00:02.400 a brief reverse to a locked-off medium close-up of <Subject 2> tilting her head at frame-right, one small gong marking the tilt, no spoken word.\n[Shot 4] At 00:03.200 a hard cut back to a slightly handheld medium close-up of <Subject 1>, chest and up, a joyous sliding jinghu cutting in as the camera pushes in with small amplitude at slow speed, never cropping his face. (S1) <d>[Chinese] 太棒了！不用娶，没彩礼，还能白得一个孩子？兄弟们，以前结婚真的是为了发昏吗？</d> from 00:03.200 to 00:10.400, faster and louder, cracking into laughter; a large gong lands on the second character, a small fast pattern ticks each clause like beads on an abacus, and at the word meaning brothers he breaks the fourth wall and lunges toward the lens while the camera swishes to a frontal locked-off hold and a small gong appeals to the audience. His voice carries uninterrupted across two locked-off cold reverses of <Subject 2> used as insert reaction shots — at 00:05.400 one pressing fingertip and a very soft small gong, and at 00:09.400 a surer curl of the mouth under two very soft small gongs — and the shot returns to his handheld heat between them.\n[Shot 5] At 00:10.500 a slow arc moves from his side to <Subject 2>'s front, the camera going from handheld to locked-off, giving a centre-symmetric waist-up medium shot of <Subject 2> as she nods once; deep in the background <Subject 3> slips along the wall toward the door, blurred and uncounted. From 00:10.500 to 00:10.600 the arc holds in silence; no spoken word or cut occurs in the closing 1.625 seconds.\n\noverall_soundscape:\nCandle crackle under a joyous sliding fiddle and a fast percussion run, a large gong hit, a swish of motion, small gongs aimed at the audience, and two brief cold beats of very soft small gong; his laughter rises and splits. Distant light footsteps as the third man edges toward the wall. No new spoken word in the closing seconds.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. A continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n########## S05 / 7.4s+1.6=9.0 / EN ##########\nsubject_definitions:\n<Subject 1> is the man in <Picture 1> (the client, S1); he does not appear in this segment; preserve his identity exactly as <Picture 1>.\n<Subject 2> is the person in <Picture 2> (the lawyer, S2); preserve her identity and her clear, precise, unhurried lower-countertenor voice exactly as <Picture 2>. <Subject 2> owns exactly one garment in the whole film, the one worn in <Picture 2>: what is worn, what is taken off and what is put back on is always that same single garment, so no second garment, no substitute and no added layer ever appears, and it reads as the same garment in every state of dress, off, half on or fully worn, fastened exactly the way <Picture 2> is fastened and no other way, and no part, layer or fastening that <Picture 2> does not show is ever added to it.\n<Subject 3> is the man in <Picture 4>; no speaker number, never speaks, no dialogue in any segment.\n<Picture 1> is the reference image for Subject 1. <Picture 2> is the reference image for Subject 2. <Picture 3> is the reference image for the ancient bedroom scene. <Picture 4> is the reference image for Subject 3.\n\nsummary:\n[reference generation] Continuing from the replayed opening to a quieter framing. <Subject 2> is alone in a fully locked-off symmetric frame and closes on her final line, a held smile and a fade to black. When she faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n\nretention_analysis:\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity and centre position retained.\n<Subject 3> (appears in [Shot 2]): fully_preserved - identity retained in the deep background doorway; never speaks, no dialogue.\n<Subject 1> does not appear in this segment.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3>: fully_preserved - the scene is unchanged with no new props. <Picture 4>: fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic Chinese-period costume drama, an ancient bedroom night scene, warm candlelight, 2K, 16:9, 24 fps. Camera grammar — two systems drive the hot-versus-cold clash: the hot side, <Subject 1> the furious client, uses a slightly handheld camera, 35–50 mm, fast small push-ins, a hard cut and a low, slight upward angle; the cold side, <Subject 2> the lawyer, uses a locked-off static camera, 50 mm, eye level, centre-symmetric, moving only with very slow tilt-ups, trucks and arcs. Medium depth of field, background soft but readable. Key light is candle at the side-rear near 2700 K with a thin rim on the figures, natural shadows held, no beauty retouching and no flat fill; the light direction and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, those of <Subject 2> exactly as <Picture 2> shows them, and those of <Subject 3> exactly as <Picture 4> shows them. A 180-degree axis is fixed with <Subject 1> at frame-left and <Subject 2> at frame-right, the camera stays on the audience side and never crosses, and every reverse is an eyeline match. The appearance of every person and object follows the reference images exactly and nothing is invented. When any speaker faces the lens, the emotion is carried by the eyes and brows, each syllable shapes clearly, the body stays quiet with only head, shoulder and one hand assisting, and no held open-mouth smile.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.625 seconds of the preceding take and carries that motion straight through, so the join is invisible. The subject holds the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continues out of it without any reset or restart; no new action, no new spoken word and no new cut begins before the 1.625-second mark.\n[Shot 2] At 00:01.625 the arc has delivered a fully locked-off, centre-symmetric waist-up medium shot of <Subject 2>, alone in the frame with clean foreground and background and open negative space, exactly matching the room in <Picture 3>; a wider 35 mm holds the empty room and the plucked strings give way to a single bright, assured, lightly mocking yueqin line. In the deep background at the doorway <Subject 3> glances back once and slips out, never given a clear face. At 00:02.500 she lifts one hand into a calm OK gesture, the yueqin tapping one note at the rising fingers while a thin high jinghu tone hangs far above; she looks off-frame for a half second toward a client already persuaded elsewhere, then returns her gaze to the lens as the camera pushes in with small amplitude at slow speed to a medium close-up, chest and up, never cropping her face. (S2) <d>[Chinese] 记得找我也行，我是专业的。</d> from 00:03.200 to 00:06.870, unhurried and clinical, every character clean.\n[Shot 3] At 00:06.870 a very slow arc settles into a held medium close-up and a complete stop as the score retires instrument by instrument, leaving one long small-gong tail; from 00:07.400 her closed-mouth professional smile holds in silence and the image fades to black by 00:09.000 over the room tone of candle crackle, night insects and two distant watch-drum beats. The final 1.625 seconds (00:07.400 to 00:09.000) hold no spoken word, no effect and no cut.\n\noverall_soundscape:\nCandle crackle, low night insects and two distant watch-drum beats. One bright plucked solo with a thin sustained fiddle note above it, a small note at the rising fingers, the soft sound of one person leaving through a doorway, then the room tone alone. No new spoken word in the closing seconds.\n\nnon_diegetic_music:\nA single low, sustained Peking-opera percussion-and-string bed at low level. A continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n==========================================================\nEND OF PACK / 文件结束\n==========================================================\n"
       },
       "color": "#7b4a9e",
       "bgcolor": "#2e1a3d"
@@ -1656,30 +1599,35 @@
       "mode": 0,
       "inputs": [
         {
+          "localized_name": "settings",
           "name": "settings",
           "shape": 7,
           "type": "H3_SETTINGS",
           "link": 53
         },
         {
+          "localized_name": "分镜资产结果JSON",
           "name": "shots_json",
           "shape": 7,
           "type": "STRING",
           "link": 64
         },
         {
+          "localized_name": "PACK信息",
           "name": "pack_info",
           "shape": 7,
           "type": "STRING",
           "link": 70
         },
         {
+          "localized_name": "源视频",
           "name": "video",
           "shape": 7,
           "type": "VIDEO",
           "link": null
         },
         {
+          "localized_name": "续接会话",
           "name": "chain_state",
           "shape": 7,
           "type": "H3_CHAIN",
@@ -1687,45 +1635,312 @@
         },
         {
           "label": "ref_image_0",
+          "localized_name": "ref_image_0",
           "name": "ref_images.ref_image_0",
           "shape": 7,
           "type": "IMAGE",
           "link": 94
         },
         {
+          "localized_name": "ref_image_1",
           "name": "ref_images.ref_image_1",
           "shape": 7,
           "type": "IMAGE",
           "link": 95
         },
         {
+          "localized_name": "ref_image_2",
           "name": "ref_images.ref_image_2",
           "shape": 7,
           "type": "IMAGE",
           "link": 96
         },
         {
-          "name": "refine",
-          "shape": 7,
-          "type": "H3_REFINE",
-          "link": null
-        },
-        {
-          "name": "face_refine",
-          "shape": 7,
-          "type": "H3_FACE_REFINE",
-          "link": null
-        },
-        {
+          "localized_name": "ref_image_3",
           "name": "ref_images.ref_image_3",
           "shape": 7,
           "type": "IMAGE",
           "link": 97
         },
         {
+          "localized_name": "ref_image_4",
           "name": "ref_images.ref_image_4",
           "shape": 7,
           "type": "IMAGE",
+          "link": null
+        },
+        {
+          "localized_name": "二采精修",
+          "name": "refine",
+          "shape": 7,
+          "type": "H3_REFINE",
+          "link": null
+        },
+        {
+          "localized_name": "脸部修复",
+          "name": "face_refine",
+          "shape": 7,
+          "type": "H3_FACE_REFINE",
+          "link": null
+        },
+        {
+          "localized_name": "全局提示词",
+          "name": "global_prompt",
+          "shape": 7,
+          "type": "STRING",
+          "widget": {
+            "name": "global_prompt"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "分镜提示词（一行一个）",
+          "name": "prompt_lines",
+          "shape": 7,
+          "type": "STRING",
+          "widget": {
+            "name": "prompt_lines"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "切点灵敏度",
+          "name": "sensitivity",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "sensitivity"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "最短镜头（秒）",
+          "name": "min_shot_seconds",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "min_shot_seconds"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "最长镜头（秒）",
+          "name": "max_shot_seconds",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "max_shot_seconds"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "缺省提示词",
+          "name": "fallback_prompt",
+          "shape": 7,
+          "type": "STRING",
+          "widget": {
+            "name": "fallback_prompt"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "最多渲染分镜（0=全部）",
+          "name": "max_shots",
+          "shape": 7,
+          "type": "INT",
+          "widget": {
+            "name": "max_shots"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "回放衔接（秒）",
+          "name": "handoff_seconds",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "handoff_seconds"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "resume",
+          "name": "resume",
+          "shape": 7,
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "resume"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "duration=新增时长",
+          "name": "duration_is_new_content",
+          "shape": 7,
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "duration_is_new_content"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "每 N 段卸载模型",
+          "name": "unload_every",
+          "shape": 7,
+          "type": "INT",
+          "widget": {
+            "name": "unload_every"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "crf",
+          "name": "crf",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "crf"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "亮度稳定",
+          "name": "stabilize",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "stabilize"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "生成时间线",
+          "name": "build_timeline",
+          "shape": 7,
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "build_timeline"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "逐段导出 MP4",
+          "name": "export_segments",
+          "shape": 7,
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "export_segments"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "参考图尺寸",
+          "name": "ref_image_size",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "ref_image_size"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "参考图分类",
+          "name": "ref_classify",
+          "shape": 7,
+          "type": "STRING",
+          "widget": {
+            "name": "ref_classify"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "单段修复（0=关闭）",
+          "name": "repair_segment",
+          "shape": 7,
+          "type": "INT",
+          "widget": {
+            "name": "repair_segment"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "选择渲染段（空=全部）",
+          "name": "run_segments",
+          "shape": 7,
+          "type": "STRING",
+          "widget": {
+            "name": "run_segments"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "剧本来源",
+          "name": "source",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "source"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "源视频路径",
+          "name": "video_path",
+          "shape": 7,
+          "type": "STRING",
+          "widget": {
+            "name": "video_path"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "段缓存像素",
+          "name": "seg_cache_codec",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "seg_cache_codec"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "输出宽度（0=跟随上游）",
+          "name": "width",
+          "shape": 7,
+          "type": "INT",
+          "widget": {
+            "name": "width"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "输出高度（0=跟随上游）",
+          "name": "height",
+          "shape": 7,
+          "type": "INT",
+          "widget": {
+            "name": "height"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "关键帧间隔（帧，0=默认）",
+          "name": "h264_gop",
+          "shape": 7,
+          "type": "INT",
+          "widget": {
+            "name": "h264_gop"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "允许 B 帧（关=抗花屏）",
+          "name": "h264_bframes",
+          "shape": 7,
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "h264_bframes"
+          },
           "link": null
         },
         {
@@ -1814,14 +2029,21 @@
         true,
         true,
         "match",
-        "[{\"slot\":1,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":2,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":3,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":4,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":5,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":6,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":7,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":8,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"}]",
+        "[{\"slot\":1,\"kind\":\"人物\",\"name\":\"Subject 1 客户\",\"mode\":\"auto\"},{\"slot\":2,\"kind\":\"人物\",\"name\":\"Subject 2 律师\",\"mode\":\"auto\"},{\"slot\":3,\"kind\":\"场景\",\"name\":\"古卧室\",\"mode\":\"auto\"},{\"slot\":4,\"kind\":\"人物\",\"name\":\"Subject 3\",\"mode\":\"auto\"},{\"slot\":5,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":6,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":7,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":8,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"}]",
         0,
         "",
         "分镜JSON",
         "",
-        "h264",
+        "ffv1",
         0,
         0,
+        24,
+        false,
+        "av1",
+        "6",
+        "off",
+        "3000",
+        "",
         ""
       ],
       "widgets_values_named": {
@@ -1841,15 +2063,22 @@
         "build_timeline": true,
         "export_segments": true,
         "ref_image_size": "match",
-        "ref_classify": "[{\"slot\":1,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":2,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":3,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":4,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":5,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":6,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":7,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":8,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"}]",
+        "ref_classify": "[{\"slot\":1,\"kind\":\"人物\",\"name\":\"Subject 1 客户\",\"mode\":\"auto\"},{\"slot\":2,\"kind\":\"人物\",\"name\":\"Subject 2 律师\",\"mode\":\"auto\"},{\"slot\":3,\"kind\":\"场景\",\"name\":\"古卧室\",\"mode\":\"auto\"},{\"slot\":4,\"kind\":\"人物\",\"name\":\"Subject 3\",\"mode\":\"auto\"},{\"slot\":5,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":6,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":7,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"},{\"slot\":8,\"kind\":\"\",\"name\":\"\",\"mode\":\"auto\"}]",
         "repair_segment": 0,
         "run_segments": "",
         "source": "分镜JSON",
         "video_path": "",
+        "h264_gop": 24,
+        "h264_bframes": false,
         "h3_director_panels": "",
-        "seg_cache_codec": "h264",
+        "seg_cache_codec": "ffv1",
         "width": 0,
-        "height": 0
+        "height": 0,
+        "out_codec": "av1",
+        "av1_preset": "6",
+        "ref_multiview": "off",
+        "ref_view_budget": "3000",
+        "ref_anchor": ""
       },
       "color": "#b58b2a",
       "bgcolor": "#3d3116"
@@ -1885,7 +2114,7 @@
           "links": null
         }
       ],
-      "title": "参考图4 → ref_image_3（待填·未连）",
+      "title": "参考图4 → ref_image_3 · Picture 4 · 人物 Subject 3（女性）",
       "properties": {
         "Node name for S&R": "LoadImage",
         "ue_properties": {
@@ -1895,11 +2124,11 @@
         }
       },
       "widgets_values": [
-        "",
+        "Qwen_four_view__00005.png",
         "image"
       ],
       "widgets_values_named": {
-        "image": "",
+        "image": "Qwen_four_view__00005.png",
         "upload": "image"
       },
       "color": "#4a4a4a",
@@ -1936,7 +2165,7 @@
           "links": null
         }
       ],
-      "title": "参考图3 → ref_image_2（待填·未连）",
+      "title": "参考图3 → ref_image_2 · Picture 3 · 场景 古卧室",
       "properties": {
         "Node name for S&R": "LoadImage",
         "ue_properties": {
@@ -1946,11 +2175,11 @@
         }
       },
       "widgets_values": [
-        "",
+        "image_sensenova_u16_t2i_00001_.png",
         "image"
       ],
       "widgets_values_named": {
-        "image": "",
+        "image": "image_sensenova_u16_t2i_00001_.png",
         "upload": "image"
       },
       "color": "#4a4a4a",
@@ -2151,6 +2380,144 @@
       },
       "color": "#4a4a4a",
       "bgcolor": "#3a3a3a"
+    },
+    {
+      "id": 3,
+      "type": "LoraLoaderModelOnly",
+      "pos": [
+        373.95000000000005,
+        271.59000000000015
+      ],
+      "size": [
+        480,
+        140
+      ],
+      "flags": {},
+      "order": 17,
+      "mode": 0,
+      "inputs": [
+        {
+          "localized_name": "模型",
+          "name": "model",
+          "type": "MODEL",
+          "link": 99
+        },
+        {
+          "localized_name": "LoRA名称",
+          "name": "lora_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "lora_name"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "模型强度",
+          "name": "strength_model",
+          "type": "FLOAT",
+          "widget": {
+            "name": "strength_model"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "模型",
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            100
+          ]
+        }
+      ],
+      "title": "③-2 Flex Ref2VA LoRA（仅快速档，强度 1.0）",
+      "properties": {
+        "Node name for S&R": "LoraLoaderModelOnly",
+        "cnr_id": "comfy-core",
+        "ver": "0.34.0",
+        "models": [
+          {
+            "name": "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+            "directory": "loras"
+          }
+        ],
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "lora_name": true,
+            "strength_model": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "widgets_values": [
+        "pika_h3_flex_ref2va_v1_bf16.safetensors",
+        1.0
+      ],
+      "widgets_values_named": {
+        "lora_name": "pika_h3_flex_ref2va_v1_bf16.safetensors",
+        "strength_model": 1.0
+      },
+      "color": "#3f789e",
+      "bgcolor": "#1f3a4d"
+    },
+    {
+      "id": 752,
+      "type": "UNETLoader",
+      "pos": [
+        373.95,
+        811.59
+      ],
+      "size": [
+        480,
+        140
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            31
+          ]
+        }
+      ],
+      "title": "③-1B W6A8 Turbo-Fusion 主模型（质量档）",
+      "properties": {
+        "Node name for S&R": "UNETLoader",
+        "cnr_id": "comfy-core",
+        "ver": "0.34.0",
+        "models": [
+          {
+            "name": "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_pruned_w6a8_g32.safetensors",
+            "url": "https://www.modelscope.cn/models/OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion/resolve/master/Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_pruned_w6a8_g32.safetensors",
+            "directory": "diffusion_models"
+          }
+        ],
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "unet_name": true,
+            "weight_dtype": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "widgets_values": [
+        "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_pruned_w6a8_g32.safetensors",
+        "default"
+      ],
+      "widgets_values_named": {
+        "unet_name": "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_pruned_w6a8_g32.safetensors",
+        "weight_dtype": "default"
+      },
+      "color": "#3f789e",
+      "bgcolor": "#1f3a4d"
     }
   ],
   "links": [
@@ -2169,14 +2536,6 @@
       351,
       0,
       "STRING"
-    ],
-    [
-      21,
-      2,
-      0,
-      3,
-      0,
-      "MODEL"
     ],
     [
       23,
@@ -2203,16 +2562,8 @@
       "SAMPLER"
     ],
     [
-      30,
-      3,
-      0,
-      38,
-      1,
-      "MODEL"
-    ],
-    [
       31,
-      2,
+      752,
       0,
       38,
       0,
@@ -2299,14 +2650,6 @@
       "STRING"
     ],
     [
-      71,
-      742,
-      0,
-      743,
-      0,
-      "CLIP"
-    ],
-    [
       72,
       361,
       0,
@@ -2337,14 +2680,6 @@
       747,
       0,
       "STRING"
-    ],
-    [
-      76,
-      40,
-      0,
-      38,
-      2,
-      "BOOLEAN"
     ],
     [
       77,
@@ -2441,6 +2776,30 @@
       700,
       10,
       "IMAGE"
+    ],
+    [
+      99,
+      2,
+      0,
+      3,
+      0,
+      "MODEL"
+    ],
+    [
+      100,
+      3,
+      0,
+      38,
+      1,
+      "MODEL"
+    ],
+    [
+      101,
+      40,
+      0,
+      38,
+      2,
+      "BOOLEAN"
     ]
   ],
   "groups": [
@@ -2458,12 +2817,12 @@
     },
     {
       "id": 3,
-      "title": "③ 主模型 → Turbo LoRA 加速（懒开关）",
+      "title": "③ 渲染档位（快速 INT8+LoRA / 质量 W6A8）",
       "bounding": [
         333.9500000000001,
         10.889999999999946,
         571.5200000000002,
-        882.5300000000001
+        1020
       ],
       "color": "#3f789e",
       "flags": {}

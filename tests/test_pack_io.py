@@ -44,14 +44,24 @@ STORYBOARD = json.dumps({
 SCRIPT = "[Shot 1] At 00:00.000 a wide of a street. -"
 
 
-def _input_root(patch_target):
-    tmp = tempfile.mkdtemp(prefix="h3_pack_input_")
-    return Path(tmp), mock.patch.object(folder_paths, "get_input_directory",
-                                        return_value=tmp)
+def _roots():
+    """输入根**和**输出根一起换到临时目录。
+
+    2026-12-05 实测：只换输入根时 ``storyboard.json`` 仍落在用户的真实
+    ``output/h3_continuous/测试剧/r3/`` —— 会话根走的是 ``get_output_directory``，
+    与参考图根是两个入口。
+    """
+    tmp = tempfile.mkdtemp(prefix="h3_pack_")
+    out = os.path.join(tmp, "output")
+    os.makedirs(out)
+    return Path(tmp), out, mock.patch.multiple(
+        folder_paths,
+        get_input_directory=mock.Mock(return_value=tmp),
+        get_output_directory=mock.Mock(return_value=out))
 
 
 def test_roundtrip():
-    input_dir, patch = _input_root(None)
+    input_dir, out_dir, patch = _roots()
     patch.start()
     try:
         (input_dir / "kate.png").write_bytes(PNG_1X1)
@@ -73,6 +83,8 @@ def test_roundtrip():
         # storyboard.json 落进了会话目录（两层布局：<剧本>/<版本>/）
         assert result["storyboard_path"].endswith("storyboard.json")
         assert os.path.isfile(result["storyboard_path"]), result["storyboard_path"]
+        assert Path(result["storyboard_path"]).resolve().is_relative_to(
+            Path(out_dir).resolve()), "storyboard 漏到了真实 output：%s" % result["storyboard_path"]
         print("PASS ① roundtrip：三方数据原样 + storyboard 落会话目录")
     finally:
         patch.stop()
@@ -190,7 +202,7 @@ def test_extension_whitelist():
 
 
 def test_build_side_guards():
-    input_dir, patch = _input_root(None)
+    input_dir, _out, patch = _roots()
     patch.start()
     try:
         # 槽位越界

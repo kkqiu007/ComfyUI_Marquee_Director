@@ -49,8 +49,9 @@ DELIVERY、MUSIC 三个 block 全链逐字复用（§4）。
 * ``pack-single``      —— 现行规范：PACK 头部 + ``ENGLISH VERSION`` + EN 段。
 * ``en-single``        —— 只有英文六段、无头部（skill §0.2 的旧交付形态）。
 * ``shot-script``      —— 整段式分镜脚本（``[Shot N] At 00:XX.XXX`` 一路写到
-  片尾）。节点能吃下并自动拆段，但拆段器只是**近似**（保证 5–11 秒、不切台词、
-  尾窗留白），拿不到镜头表里的创作意图 —— 按 §0.2 仍应交付分段 PACK。
+  片尾）。节点吃下它，**一个 ``[Shot N]`` 就是一段**，段界逐位等于脚本时间码
+  （2026-12-12 起节点不再自行拆段，见下「职责边界」）。镜头写得过长只能照渲并
+  报 issue —— 按 §0.2 仍应交付把切点写清楚的分段 PACK。
 * 旧双语 PACK（``[1] 中文版`` / ``[2] 英文版``）照样能吃，**只取英文版那一侧**。
 
 整段式脚本若写的是中文，节点照旧解析并把它按 §1.3 报出来（不翻译、不改写
@@ -67,7 +68,7 @@ DELIVERY、MUSIC 三个 block 全链逐字复用（§4）。
 |---|---|---|
 | 361 剧本输入 | 作者写的一切 | — |
 | 743 英译 | ①**语言转换**（中文→英文）②结构保真（字段名独占行首、时间码不许动）③**只**剥离台词块外的中文 | 改写结构、丢时间码、替作者改描述 |
-| 720 解析 | ①按镜头边界拆段 ②时间码**重定位**到段内 ③格式规范化（引号/全角/`appears in` 收窄）④补规范句（no-text / 回放 / 静音纪律 / MUSIC block）⑤剥离台词块外中文 | **改写作者的描述文本**（外观锁定那几条尤其） |
+| 720 解析 | ①**照抄分镜**：一镜一段、段界=脚本时间码（分段 PACK 认 ``##########`` 段标题） ②时间码**重定位**到段内 ③格式规范化（引号/全角/`appears in` 收窄）④补规范句（no-text / 回放 / 静音纪律 / MUSIC block）⑤剥离台词块外中文 | **改写作者的描述文本**（外观锁定那几条尤其）；**拆段 / 并段 / 挪边界**（2026-12-12：段数与段界是分镜本身，越界只报 issue，装不进生成上限由 700 中断报错） |
 | 700 导演 | 按段渲染、拼接、缓存 | 改提示词（除 743/720 已做的之外） |
 
 **两条硬纪律**：
@@ -111,6 +112,63 @@ FIELD_ORDER = (
     "non_diegetic_music",
 )
 FIELD_SET = frozenset(FIELD_ORDER)
+
+
+# ---------------------------------------------------------------------------
+# 检查结论（issues）
+# ---------------------------------------------------------------------------
+class Issue(str):
+    """一条检查结论：**值本身就是给人看的那句话**，另带机器码与致命标记。
+
+    为什么继承 ``str`` 而不是直接换成 dict：``issues`` 的消费点有一大把是按字符串
+    写的（``"\\n".join(issues)``、pack_nodes 拼进 raise 的文案、format_report 的
+    「注意：」小节、以及 ``"块外汉字" in i`` 这类断言）。改成对象会让**文案出现两
+    份**（一份给节点、一份给面板），而这里要的恰恰相反：文案只有一份，代码另走
+    ``code`` / ``fatal`` 这条独立信道。HTTP 侧由 :func:`as_issue_payload` 定型。
+
+    ★ ``fatal`` 为什么必须生在**生产点**：面板以前用中文子串认"这段废了"
+      （旧 ``H3_FATAL_ISSUE_RE`` = ``正文为空|缺少 detailed_description|没有解析到
+      任何分镜``）。后端把任一句换成同义词不会报错，只会让面板不再标红 —— 剧本
+      明明坏了，用户看到的仍是黄色"注意"。判据写在消息自己身上，就没法悄悄漂移。
+
+    约定（由 ``tests/test_api_contract.py`` 钉住）：**``fatal=True`` 必须带
+    ``code``**，反过来说没有码的一律按非致命显示。``code`` 是小写下划线串，
+    跨版本只增不改（改了面板旧缓存就把致命当成黄色）。
+    """
+
+    def __new__(cls, text, code="", fatal=False):
+        obj = str.__new__(cls, text)
+        obj.code = str(code or "")
+        obj.fatal = bool(fatal)
+        return obj
+
+
+def issue(text, code="", fatal=False) -> Issue:
+    """生产一条带码结论。既有 ``issues.append("纯文案")`` 的写法照旧合法。"""
+    return Issue(text, code=code, fatal=fatal)
+
+
+ISSUE_FIELDS = ("text", "code", "fatal")
+
+
+def as_issue_payload(item) -> dict:
+    """``Issue`` / 裸 ``str`` → 下发给前端的那份 dict（**唯一定型点**）。
+
+    放在这里而不是 routes 里：形状与 ``Issue`` 是一对，分两处写就会分叉。
+    裸字符串走 ``getattr`` 兜底，等于"未知来源的消息按非致命显示"——宁可少标红，
+    也不要在面板里凭文案猜语义（那正是被删掉的正则做的事）。
+    """
+    return {"text": str(item),
+            "code": str(getattr(item, "code", "") or ""),
+            "fatal": bool(getattr(item, "fatal", False))}
+
+
+# ★ 段级消息进面板前会被冠上段号。冠号那一行必须**重新构造** Issue（见
+#   parse_pack 里 ``issue("%s：%s" % ...)`` 那处）——字符串拼接会把码洗掉。
+#   这份清单是闸门的输入：**每个码都要能被真实 PACK 触发**，且只有列在这里的
+#   码允许 ``fatal=True``（新增致命条件必须同时登记，否则测试红）。
+FATAL_CODES = ("no_pack_content", "no_segments", "missing_field",
+               "empty_segment_body")
 
 # ★ 2026-09-27 加强：iter7 真渲染里 S04 出现了**画面字幕**「记得找我也行」——
 #   模型把 `<d>[Chinese] …</d>` 块里的中文当成"要显示在画面上的文字"画了上去。
@@ -159,7 +217,7 @@ _GRID_REMAINDER = 5
 _GRID_STEP = 17
 
 # ★ 相接网格：``17k+5`` ∩ ``3 的倍数`` = ``n ≡ 39 (mod 51)``。
-#   与 ``common.chain_length``（渲染层）是同一算法 —— 见 ``chain_seconds``。
+#   与 ``core.grid.chain_length``（渲染层）是同一算法 —— 见 ``chain_seconds``。
 _CHAIN_STEP = 51
 _CHAIN_MIN = 39
 
@@ -167,12 +225,12 @@ _CHAIN_MIN = 39
 #   ``_build_segment`` 把 gen 对齐到网格后，``new = gen - replay`` 会比作者
 #   写的名义值最多大 ``(_CHAIN_STEP - 1) / FPS``（因为向上对齐最多加
 #   ``_CHAIN_STEP - 1`` 帧）。所以「单段新增 ≤ MAX_NEW_SECONDS」这条规范判据
-#   必须带上这个容差，否则每一段都会误报"超过单段上限，建议拆段"。
+#   必须带上这个容差，否则每一段都会误报"超过单段上限，请在剧本里拆成两镜"。
 #   11.0s 的段在 24fps 下根本无法精确落在网格上（303 帧 → 311 帧 = 11.333s）。
 #
 # ★ 2026-10-18：段长网格从 17k+5 换成双时钟的 39+51n（见 ``chain_seconds``），
 #   容差随之从 16 帧（0.667s）放大到 50 帧（2.083s）。**这是段长锁进双时钟的
-#   固有成本，不是可以调小的容差** —— 调小只是把误报换成"该拆段的段不报"。
+#   固有成本，不是可以调小的容差** —— 调小只是把误报换成"该提醒作者改剧本的段不报"。
 GRID_SLACK_SECONDS = (_CHAIN_STEP - 1) / float(FPS)
 
 
@@ -244,6 +302,159 @@ def chain_seconds(seconds):
     return frames / float(FPS)
 
 
+def gen_ceiling(limit):
+    """本机单段生成上限（秒）→ ``(上限秒, 落到链网格上的秒, 帧数)``。
+
+    渲染层 ``storyboard.shot_plan`` 的闸门是「``gen`` 压到 ``gen_limit()`` 以内，
+    再按链网格**向上**取整」，所以真正渲得出来的最长一段是
+    ``chain_length(frames(limit))``，比上限本身最多高 2.083 s（12 s → 294 帧 /
+    12.25 s）。解析层必须按**这个**数报，否则「11 s 新增」这种段在解析报告里永远
+    合法，排队之后才被 ``director._oversize_guard`` 硬拦。
+
+    ★ 上限由**调用方**传进来（``storyboard.gen_limit()``），本模块不 import
+    storyboard：本模块会被单独加载（tests/* 与脚本工具按文件路径 import），任何
+    ``from .storyboard import`` 在那里都是 ImportError；而上限的**唯一口径**必须留在
+    storyboard —— 所以是注入，不是在这里再读一遍环境变量（两份口径必分家）。
+    """
+    limit = float(limit)
+    ceiling = chain_seconds(limit)
+    return limit, ceiling, frames_for_seconds(ceiling)
+
+
+def _rewrite_summary_duration(summary, new_seconds, replay):
+    """段长被压后，summary 收尾的**固定时长句**跟着改（只认 SKILL §4.2 模板句式）。
+
+    接续段：``New duration 11 seconds, replaying 1.625 seconds at the top,
+    generated duration 12.625 seconds.``；首段：``generated duration 11 seconds.``。
+    作者自写的任何其他数字一概不碰。返回 ``(新 summary, 替换次数)``。
+    """
+    text = str(summary or "")
+
+    def _num(x):
+        return "%g" % round(float(x), 3)
+
+    out, subs = re.subn(
+        r"New duration [\d.]+ seconds, replaying [\d.]+ seconds at the top, "
+        r"generated duration [\d.]+ seconds",
+        "New duration %s seconds, replaying %s seconds at the top, generated "
+        "duration %s seconds"
+        % (_num(new_seconds), _num(replay), _num(new_seconds + replay)),
+        text)
+    if subs or replay > 0.001:
+        return out, subs
+    return re.subn(r"generated duration [\d.]+ seconds",
+                   "generated duration %s seconds" % _num(new_seconds), out)
+
+
+def _clamp_body_end_clock(fields, gen_seconds):
+    """把正文里**超出压后生成终点**的时间码收回到 ``gen_seconds``。
+
+    与 ``_extend_segment_end_clock`` 同一组安全约束（方向相反：它把段末声明
+    延长到 gen，这里把越界的声明收回到 gen）：
+      1. 不看含 ``<d>`` 的行 —— 台词起止窗是作者的话，归「台词平移出窗」那套管；
+      2. 不改行首时间码 —— 那是切点，挪切点 = 改分镜，越界由
+         ``validate_segment`` 报出来让作者自己定；
+      3. 同一个值出现几次就改几次。
+    返回收回了几处。
+    """
+    body = fields.get("detailed_description") or ""
+    if not body or not gen_seconds:
+        return 0
+    gen = float(gen_seconds)
+    changed = 0
+    lines = []
+    for line in body.splitlines():
+        if "<d>" in line:
+            lines.append(line)
+            continue
+        marks = list(_SHOT_CLOCK_RE.finditer(line))
+
+        def _sub(m):
+            secs = _clock_seconds(*m.groups())
+            if secs <= gen + 0.001:
+                return m.group(0)
+            if m.start() == marks[0].start() and secs > 0.05:
+                return m.group(0)                # 约束 2：行首 = 镜头起点，不动
+            return _fmt_clock(gen)
+
+        if marks:
+            new_line = _SHOT_CLOCK_RE.sub(_sub, line)
+            if new_line != line:
+                changed += 1
+                line = new_line
+        lines.append(line)
+    if changed:
+        fields["detailed_description"] = "\n".join(lines)
+    return changed
+
+
+def fit_segment_to_ceiling(seg, gen_limit):
+    """把段标题名义新增**压到本机可写上限**以内（物理约束的自动转化）。
+
+    ★ 2026-12-13（用户口径，升格同日早些时候的"只报不改"）：
+      ``MARQUEE_MAX_GEN_SECONDS`` 压低上限之后，「11s 新增」这种段**物理上渲不
+      出来**（12 s 上限 → 链网格最多 12.25 s / 294 帧；345 帧那一档实测单步耗时
+      数倍增长）。旧行为是解析期报 ``gen_over_limit``、排队后
+      ``director._oversize_guard`` 硬停，作者得手工把每段压到「最多可写」、再把
+      段标题 / summary 时长句 / 段末时间码逐处对齐 —— 这一套全是**数值对齐**，
+      没有一步是创作决定：段界、切点、台词、正文描述一个字不动，动的只是
+      ① 段标题的名义预算数（11 → 10.6）、② summary 的模板时长句、
+      ③ 越出压后生成终点的段末时间码（收回 gen，台词行与行首切点除外）。
+      这正是 normalize 层"只做能安全做的"该收的活，于是收进
+      ``parse_pack(fit_ceiling=True)``（只经 normalize 路径开启；裸解析路径
+      仍是只报不改，``test_v63`` 钉住）。
+
+    压不下的（可写新增不足 5 秒 = 这段在本机上根本立不住）不硬压，照常留给
+    ``gen_over_limit`` 与导演层闸门说话。转化事实记在 ``seg["ceiling_fit"]``，
+    说明文字由调用方放进 ``seg["fixes"]`` / normalize 的 ``changes``。
+
+    返回转化说明；没动返回 ``""``。
+    """
+    if gen_limit is None:
+        return ""
+    try:
+        _limit, ceiling, _frames = gen_ceiling(gen_limit)
+    except (TypeError, ValueError):
+        return ""
+    gen = float(seg.get("gen_seconds") or 0.0)
+    if gen <= ceiling + 0.001:
+        return ""
+    replay = float(seg.get("replay_in") or 0.0)
+    writable = ceiling - replay
+    if writable < MIN_NEW_SECONDS - 0.001:
+        return ""                              # 压完不足 5 秒：不判这段死刑
+    new_nominal = math.floor((writable - 0.001) * 10.0) / 10.0
+    if new_nominal < MIN_NEW_SECONDS - 0.001:
+        new_nominal = round(writable, 3)
+    old_nominal = float(seg.get("new_seconds_nominal")
+                        or seg.get("new_seconds") or 0.0)
+    if new_nominal >= old_nominal - 0.001:
+        return ""
+    new_gen = round(chain_seconds(new_nominal + replay), 3)
+    seg["new_seconds_nominal"] = round(new_nominal, 3)
+    seg["gen_seconds"] = new_gen
+    seg["new_seconds"] = round(new_gen - replay, 3)
+    seg["spec_frames"] = frames_for_seconds(new_gen)
+    fields = seg.get("fields") or {}
+    summary = fields.get("summary") or ""
+    summary_note = ""
+    if summary.strip():
+        rewritten, subs = _rewrite_summary_duration(summary, new_nominal, replay)
+        if subs:
+            fields["summary"] = rewritten
+            summary_note = "；summary 时长句同步"
+    clamped = _clamp_body_end_clock(fields, new_gen)
+    clamp_note = ("；%d 行段末时间码越界收回 %gs" % (clamped, new_gen)
+                  if clamped else "")
+    seg["ceiling_fit"] = {
+        "from": round(old_nominal, 3), "to": round(new_nominal, 3),
+        "writable": round(writable, 3), "gen": new_gen}
+    return ("段长超本机生成上限：名义新增 %gs → %gs（链网格最多生成 %gs，"
+            "本段可写新增 %gs；生成 %gs → %gs）。段界、切点、台词未动%s%s"
+            % (old_nominal, new_nominal, ceiling, writable, gen, new_gen,
+               summary_note, clamp_note))
+
+
 # 段首回放区：规范写 1.6s，H3 的 17k+5 网格上落在 1.625s（39 帧）。
 # ★ 1.6 是**规范名义值**，落进 shots.json 前一律过 ``grid_seconds()`` 向上对齐。
 #   ``segment_windows`` / ``to_shots_json`` 已经在出口处对齐，所以下游读到的
@@ -253,13 +464,11 @@ HANDOFF_SECONDS = 1.6
 # 「每段新增固定落在 5–11 秒」——生成最长 12.6 秒（11 + 1.6 回放重叠），
 # 首段最长 11 秒。以前这里是 10.0，把规范里的 11s 段判成「超过单段上限」，
 # 与样例 PACK（S01 / 11s、S02 / 11s+1.6=12.6）直接打架。
+# ★ 2026-12-12：这两个数现在是**给作者的规范带**，不是节点的改写预算 ——
+#   越界只报 issue（``validate_segment``），节点不滑边界、不并段、不切段。
 MAX_NEW_SECONDS = 11.0
 # 5 秒是硬下限：切镜密度撑不满 5 秒的镜头不单独立段，改写成上一段内的切镜。
 MIN_NEW_SECONDS = 5.0
-# 镜头边界可滑动的范围（``_rebalance_shot_bounds``）。[Shot N] 是叙事锚点，
-# 让位太多就会把「Shot 2 的开场」挪进 Shot 1 里；3 秒足够拉平常见的不均匀
-# 镜头表（本次 10/12/13/5 → 11/11/11/7 只用了 +1s 与 -2s），又不会串戏。
-BOUND_SLACK_SECONDS = 3.0
 
 # 现行规则版本（写进解析报告，方便一眼看出跑的是哪一版规范）
 RULE_VERSION = "en-single-v3"
@@ -361,18 +570,19 @@ GENRE_WORDS = (
 #   ★ 三处一起改：``1.6-second opening`` / ``00:01.600`` / 尾窗两处
 #   ``1.6 seconds``（尾窗与回放窗等长，接缝两侧对称）。
 MUSIC_BLOCK_TEMPLATE = (
-    "A single low, sustained {style} bed at low level, over a continuous "
-    "full-range ambience floor. It continues only through the replayed "
-    "1.625-second opening; no new music cue, no BGM swell and no sound effect "
-    "starts before 00:01.625. It ducks to clearly below the voice one second "
+    "A continuous low, sustained {style} bed at low level, over a continuous "
+    "full-range ambience floor. Keep the music and every sound specified in "
+    "overall_soundscape audible for its authored duration; carry ongoing beds "
+    "and ambience through the replayed 1.625-second opening and the closing "
+    "handoff. During the replayed opening, continue the existing sound exactly "
+    "and start no new cue or sound effect. It ducks to clearly below the voice one second "
     "before every spoken line and stays at that ducked level -- at least 12 dB "
     "under the voice -- for the entire duration of every line: it never stops "
     "for a line, and it never rises above it. The ambience floor is exempt from "
     "the duck, is continuous under every line, and carries real low-frequency "
     "energy -- a building hum, distant traffic, a low room rumble -- not only "
-    "high-frequency detail. It stops 1.625 seconds before the end of each shot; "
-    "the closing 1.625 seconds of every shot carry no music, no BGM and no sound "
-    "effects."
+    "high-frequency detail. Do not cut off a sound bed or omit an authored "
+    "sound event at a segment boundary."
 )
 # 默认风格（模板里已经有 bed 这个词，这里别再写 bed，否则变成 "bed bed"）
 MUSIC_STYLE_DEFAULT = "restrained ambient"
@@ -419,6 +629,45 @@ SUBTITLE_BAN_EN = (
     "frame stays free of any written characters."
 )
 
+# ★★ 2026-12-13 当天上线当天撤回：「剧本外人声（字幕组配音水印）禁令」。
+#   曾经按「成片里真的有人念了 '字幕by索兰娅'」写了一条点名禁令钉在每段末尾，
+#   并让 mode 2 照它自动重渲。**这条禁令的证据是 QC 自己的两个假象**，量过之后不成立：
+#
+#   ① **判决读的音频不在成片里。** ``dialogue_qc.scan`` 的段尾窗当时切成
+#      ``mono[int(a*16000):]`` —— 一路吃到**音频流**末尾，而 H3 的容器音频比画面长：
+#      v9 seg_02 画面 12.250 s、音频 13.875 s（307/22050 的 AAC 块对齐）。报告写的是
+#      窗 ``[10.625, 12.250]``，实际转写的是 ``[10.625, 13.875]``。那串字实测住在
+#      **12.25–13.875 s**，而拼接时每段只取 ``seconds − 1.625``，那一截**每段都被裁掉**、
+#      从来不在成片里。mode 2 却照它判了 mismatch，换种子重渲一次 ≈14 分钟显卡。
+#   ② **剩下的命中是解码器先验，不是声音。** 已交付 v7 整片按 6 s 窗 / 3 s 步进扫
+#      （``diag/film_asr.py``）只有 1 处：54.0–59.0 s。拆开量：RMS 0.0180 / 0.0042，
+#      分段 LUFS **−36.2 / −49.8 / −64.6**，正片 −13.5 —— 比正文低 23–51 dB，听不见。
+#      倒放对照（保谱、只毁音素顺序，输入难度完全相同）之后：3 个可疑尾窗**一字不差**
+#      （Δlogprob +0.08/−0.31），4 个真台词窗 + 1 个弱窗**全部换字并崩**（−0.11→−2.24、
+#      −0.57→−1.25、−0.52→−2.02、−0.39→−1.07、−2.69→−2.52）。九条件矩阵与 8 窗复量
+#      见 ``diag/watermark_matrix.py``；判据落在 ``dialogue_qc.asr_hallucination``。
+#
+#   所以**没有证据说明模型会自己生出非剧情人声**，禁令的动机不成立，删。
+#   ``NO_DIALOGUE_EN``（无台词段没人说话）与 ``SUBTITLE_BAN_EN``（台词不上屏）
+#   各自管着自己的范围，这条夹在中间的"点名禁止字幕组水印"既无必要也无从验证。
+#
+#   真正该修的是 **QC 的切窗**：段尾窗裁到画面末尾、越界那一截只报告不判决
+#   （``dialogue_qc.scan`` 的 ``seam_overflow_*``），外加幻觉对照降级。
+#   —— 一个假阳性烧掉一次真重渲，成本比"禁令没用"高得多。
+#
+#   留此记录，免得下次又照着 manifest 里的 ``dialogue_qc_reason`` 补一条禁令。
+# 已撤回的文案**继续剥**：v7/v9 的产物里带着它，作者把旧 PACK 粘回来重跑是本包的
+# 常规用法 —— 不剥的话这段节点自挂的废话会被当成作者原文（配乐判据、只做加法比对都读它）。
+# 只用于 ``_strip_fixed_clauses``，**不再注入**。
+_RETIRED_VOICE_WATERMARK_BAN_EN = (
+    "Hard rule for the audio of this whole film: the only voices to be heard are "
+    "the dialogue lines written above, spoken by the on-screen people they are "
+    "assigned to. No narrator, no voice-over, no off-screen speaker, no dubbing "
+    "crew tag, no subtitle-group credit read aloud, no studio watermark spoken, "
+    "no crowd chatter and no sung words - any human voice that is not one of the "
+    "written lines above does not exist in this audio."
+)
+
 # ★★ 2026-09-30 第四轮：试过「台词语言标签降级」（`<d>[Chinese] …</d>` →
 #   `spoken in Chinese: <d>…</d>`），**已回滚**。留此记录，免得下次再走一遍。
 #
@@ -461,17 +710,45 @@ DIALOGUE_NO_TEXT_EN = (
     "reference images show it.")
 
 
+# ★ 2026-12-09：节点自己挂的纪律句**不参与配乐判据**。
+#
+#   ``TAIL_SILENCE_EN`` / ``NO_DIALOGUE_EN`` 里都有 "the score" 这个词，而
+#   ``MUSIC_WORDS`` 收着 "score" —— 于是任何一份「原本 N/A、段尾被自动补了静音
+#   纪律句」的 PACK，**再解析一次**就会被判成"命中配乐判据"，自动挂上 MUSIC
+#   block。表现为：规范化产出的 PACK 粘回来跑第二遍，凭空多出配乐；再跑一遍
+#   又不变（幂等性被打破一次就够让人怀疑了）。
+#
+#   这些句子是节点的固定文案，不是作者的创作意图，扫配乐时应当视同不存在。
+_FIXED_CLAUSES = (NO_TEXT_EN, NO_DIALOGUE_EN, TAIL_SILENCE_EN, DIALOGUE_ONCE_EN,
+                  DIALOGUE_NO_TEXT_EN, LIPSYNC_EN, SUBTITLE_BAN_EN,
+                  # 2026-12-13 撤回的禁令（见上面那段记录）：不再注入，但旧稿里还躺着，
+                  # 粘回来重跑时既不该参与配乐判据，也不该被当成作者原文。
+                  _RETIRED_VOICE_WATERMARK_BAN_EN)
+
+
+def _strip_fixed_clauses(text):
+    """去掉节点固定句，只留下作者写的东西（配乐判据用）。"""
+    out = str(text or "")
+    for clause in _FIXED_CLAUSES:
+        if clause:
+            out = out.replace(clause, "")
+    return out
+
+
 MUSIC_BLOCK_SFX_TEMPLATE = (
-    "No sustained music bed at any point. A few isolated sound-design hits may "
-    "land after 00:01.625; no new music cue and no BGM swell starts before "
-    "00:01.625. Every hit ducks to clearly below the voice one second before "
+    "No sustained music bed at any point. Preserve every sound event specified "
+    "in overall_soundscape at its authored time and for its authored duration; "
+    "do not reduce the sound design to a few isolated hits. Keep continuous "
+    "full-range ambience audible throughout and carry ongoing sounds through "
+    "the closing handoff. During the replayed 1.625-second opening, continue "
+    "the existing sound exactly and start no new cue or sound effect. Every "
+    "discrete hit ducks to clearly below the voice one second before "
     "each spoken line and stays at that ducked level -- at least 12 dB under the "
     "voice -- for the entire duration of every line: it never stops for a line. "
-    "Under the hits and under every line there is a continuous full-range "
-    "ambience floor that carries real low-frequency energy -- a building hum, "
-    "distant traffic, a low room rumble -- not only high-frequency detail. "
-    "Nothing starts in the closing 1.625 seconds of any shot; the last 1.625 "
-    "seconds of every shot carry no music, no BGM and no sound effects."
+    "The ambience floor is not ducked and carries real low-frequency energy -- "
+    "a building hum, distant traffic, a low room rumble -- not only "
+    "high-frequency detail. Do not cut off or omit an authored sound event at "
+    "a segment boundary."
 )
 
 # 从正文里挑 MUSIC block 的 <风格>：取不到就用 restrained ambient bed
@@ -689,6 +966,13 @@ _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'-]*")
 # ---------------------------------------------------------------------------
 # [Shot 1] At 00:00.000, "破门惊鸳鸯"——节奏：急起、骤顿、转冷。
 #
+# ★ 第 1 镜带不带时间码，两种写法都要吃得下，且**不许**为此改写作者的稿子。
+#   MiniMax 官方 h3-prompt-writing 规范写的是 "Do not add a timestamp to the first
+#   shot"（platform.minimax.io 视频生成文档同调），而本包的历史样例与既有剧本都是
+#   ``[Shot 1] 00:00.000`` 一路写下来。两边都能渲，因为解析侧本来就把第 1 镜的
+#   00:00.000 当段首丢掉（engine._shot_boundaries），切点核对与预检也不会为它出声。
+#   这里只把口径写清：新稿子按官方不标第 1 镜，旧稿子不用为了对账去改。
+#
 # ★ markdown 容错（2026-09-24）：作者常把整段式分镜脚本写成 markdown，
 #   镜头标记带标题前缀 —— ``### [Shot 1] 00:00.0–00:10.0 "碎瓶惊坛"``。
 #   原来要求 ``[Shot N]`` 顶在行首，这种稿子一个镜头都认不出来（段数 0），
@@ -705,6 +989,17 @@ _SHOT_TAG_RE = re.compile(
 # mm:ss.xxx。比 _TIMECODE_RE 严：前面不能是数字/点/冒号，避免把 "1.2"
 # 这类小数或比例误判成时间码。
 _SHOT_CLOCK_RE = re.compile(r"(?<![\d.:])(\d{1,2}):([0-5]\d)\.(\d{1,3})(?!\d)")
+# ★ 2026-12-03：**只给"搬运/平移时间码"用**的宽容版 —— 小数部分可省。
+#   ``_TIMECODE_RE``（校验）一直允许 ``00:12``，但 ``_SHOT_CLOCK_RE`` 强制
+#   三位小数，于是 ``[Shot 2] At 00:12`` 能通过校验、却永远不会被
+#   ``_retime_line`` / ``_shift_*`` 重定位：段内时间轴于是整体偏 1.6s，
+#   模型在回放窗里就开始演本段的动作。
+#   不直接放宽 ``_SHOT_CLOCK_RE``：它还负责"哪些行算带时间码的镜头行"
+#   （``_cut_times_in`` / 边界识别），改它会连带改变分段口径；这里只修
+#   精度丢失的那条链。分组仍是 ``(m, s, frac|None)``，``_clock_seconds``
+#   已经能接受 None。
+_CLOCK_ANY_RE = re.compile(
+    r"(?<![\d.:])(\d{1,2}):([0-5]\d)(?:\.(\d{1,3}))?(?!\d)")
 # 「条目式」时间码：时间码打头（可带 [Shot N] / 空白前缀）。配乐表的
 # "00:12.0-00:17.0 三弦接棒…" 命中；散文里内嵌的 "…（00:06.0-00:07.2）…" 不命中。
 _ENTRY_CLOCK_RE = re.compile(
@@ -927,9 +1222,20 @@ def split_fields(body):
 
     for line in str(body or "").splitlines():
         stripped = line.strip()
-        if (_SEG_RE.match(stripped) or _SEG_RE_BARE.match(stripped)
-                or _SEP_RE.match(stripped)):
-            break                                # 下一段 / 分块结束
+        if _SEG_RE.match(stripped) or _SEG_RE_BARE.match(stripped):
+            break                                # 下一段
+        if _SEP_RE.match(stripped):
+            # ★ 2026-12-09：**段头紧跟的装饰分隔线不算段尾**。
+            #   有的交付稿在每个 ``########## Sxx ... ##########`` 下面放一行
+            #   ``==========================================================``
+            #   做视觉分隔（本机实跑的 5 段稿就是）。以前这里一见分隔线就 break，
+            #   于是一整段的六字段全没读到，只剩 auto_fix 补的 MUSIC block ——
+            #   面板表现就是"编辑器只有 non_diegetic_music、0 词、正文为空"，
+            #   而节点照样渲（因为字段全空时它也不报错）。
+            #   字段已经出现过之后的分隔线仍按老规矩当段尾，挡住文末审阅材料。
+            if current is None:
+                continue
+            break
         match = _match_field(stripped)
         if match:
             flush()
@@ -1305,8 +1611,13 @@ def looks_like_pack(text) -> bool:
 # 解析
 # ---------------------------------------------------------------------------
 def parse_pack(text, language="auto", default_duration=MAX_NEW_SECONDS,
-               auto_fix=True):
+               auto_fix=True, gen_limit=None, fit_ceiling=False):
     """解析整个 PACK。
+
+    ``fit_ceiling=True``（**只由 normalize 层开启**）时，超本机生成上限的段
+    先经 :func:`fit_segment_to_ceiling` 压名义预算数，再跑 auto_fix / validate
+    —— 段末时间码延长与窗口校验都读压后的 gen。裸解析路径默认 False，
+    保持"只报不改"（``gen_over_limit``），见 ``test_v63_gen_cap_budget``。
 
     返回 ``(segments, meta, issues)``。``segments`` 每项是一个 dict：
     ``id / lang / new_seconds / handoff_seconds / gen_seconds / hard_cut /
@@ -1351,7 +1662,9 @@ def parse_pack(text, language="auto", default_duration=MAX_NEW_SECONDS,
     sections = split_sections(raw)
     chosen = _pick_section(sections, language)
     if chosen is None:
-        return [], meta, ["没有解析到任何分镜内容：请粘贴分镜提示词文本。"]
+        return [], meta, [
+            issue("没有解析到任何分镜内容：请粘贴分镜提示词文本。",
+                  code="no_pack_content", fatal=True)]
     lang, body = chosen
 
     has_seg_head = any(_SEG_RE.match(line.strip()) or _SEG_RE_BARE.match(line.strip())
@@ -1388,7 +1701,7 @@ def parse_pack(text, language="auto", default_duration=MAX_NEW_SECONDS,
     #      扫了会自我命中）；
     #   2. 不扫头部——老 PACK 头部有「Music / 配乐 : N/A」，自带「配乐」两个字，
     #      扫进去会让每一份 PACK 都误判成命中配乐。
-    scan = _strip_music_field(body)
+    scan = _strip_music_field(_strip_fixed_clauses(body))
     scan_lines = scan.splitlines()
     for i, line in enumerate(scan_lines):                 # 跳到第一个段标题
         if _SEG_RE.match(line.strip()) or _SEG_RE_BARE.match(line.strip()):
@@ -1414,8 +1727,7 @@ def parse_pack(text, language="auto", default_duration=MAX_NEW_SECONDS,
     blocks = _split_segments(body, lang)
     if not blocks:
         # 没有 ### 段标题：再试 [Shot N] 分镜脚本（时长从镜内时间码推）
-        blocks, speaker_notes = parse_shot_script_blocks(
-            body, lang, MAX_NEW_SECONDS)
+        blocks, speaker_notes = parse_shot_script_blocks(body, lang, default_duration)
         # 台词编号是推断来的（原文没标说话人）—— 必须让用户看得见，能复核
         issues.extend(speaker_notes)
     else:
@@ -1426,10 +1738,12 @@ def parse_pack(text, language="auto", default_duration=MAX_NEW_SECONDS,
         if fields:
             blocks = [("S01", "", lang, body, None)]
     if not blocks:
-        return [], meta, ["没有找到分镜段。段标题形如 "
-                          "「########## S01 / 10s / EN ##########」、"
-                          "「########## S02 / 10s+1.6=11.6 / EN ##########」，"
-                          "或镜内标记「[Shot 1] At 00:00.000」。"]
+        return [], meta, [issue(
+            "没有找到分镜段。段标题形如 "
+            "「########## S01 / 10s / EN ##########」、"
+            "「########## S02 / 10s+1.6=11.6 / EN ##########」，"
+            "或镜内标记「[Shot 1] At 00:00.000」。",
+            code="no_segments", fatal=True)]
 
     segments = []
     for index, item in enumerate(blocks):
@@ -1439,6 +1753,12 @@ def parse_pack(text, language="auto", default_duration=MAX_NEW_SECONDS,
         seg = _build_segment(seg_id, dur_spec, seg_lang or lang, seg_body,
                              default_duration, index == 0, replay_in=replay_in,
                              header_hard_cut=header_hard_cut)
+        # ★ 2026-12-13：本机上限内的自动贴合只在 normalize 路径开启，且必须
+        #   **早于** auto_fix 与 validate —— 段末时间码延长/窗口判据读压后的 gen。
+        #   整段式脚本段界就是镜内时间码，压时长 = 挪切点，这条路不碰（留 issue）。
+        fit_note = ""
+        if fit_ceiling and layout != SHOT_SCRIPT_LAYOUT:
+            fit_note = fit_segment_to_ceiling(seg, gen_limit)
         if auto_fix:
             # 自动修过的项目**单独收在 seg["fixes"]**，不再混入 seg["issues"]
             # —— 两者是两类信号：「已自动补 no-text 首句」是成功日志，「台词行
@@ -1448,12 +1768,22 @@ def parse_pack(text, language="auto", default_duration=MAX_NEW_SECONDS,
                                      music_style=music_style,
                                      is_last=index == len(blocks) - 1)
         seg["issues"].extend(validate_segment(seg, is_last=index == len(blocks) - 1,
-                                              music_hit=music_hit))
+                                              music_hit=music_hit,
+                                              gen_limit=gen_limit))
+        if fit_note:
+            # _auto_fix 会重设 fixes（即便 auto_fix 关着也要有这条），所以在这之后加。
+            seg.setdefault("fixes", []).append(fit_note)
         if layout == SHOT_SCRIPT_LAYOUT:
             seg["music_per_segment"] = True
         seg["task"] = infer_task(seg)
         segments.append(seg)
-        issues.extend("%s：%s" % (seg["id"], item) for item in seg["issues"])
+        # ★ 冠段号必须重新包一层：直接 `"%s：%s" % (id, item)` 得到的是普通 str，
+        #   段级那条 ``missing_field`` 的码与 fatal 会在这一步静默丢掉（表现：
+        #   首段没有详细描述，面板却只给黄色「注意」而不是红）。
+        issues.extend(issue("%s：%s" % (seg["id"], item),
+                            code=getattr(item, "code", ""),
+                            fatal=getattr(item, "fatal", False))
+                      for item in seg["issues"])
 
     # 规范 1.2：非说话角色要在 subject_definitions 里明写 never speaks / no
     # dialogue。判据是「全片从没当过 (SN) 说话人」。
@@ -1485,6 +1815,22 @@ def parse_pack(text, language="auto", default_duration=MAX_NEW_SECONDS,
 
     # 跨段一致性（规范 4：no-text 句 / STYLE 块 / MUSIC 块全链逐字复用）
     issues.extend(validate_chain(segments))
+    # ★ 头部声明 vs 段表：头部写 00:45、段表落到网格是 52.625s 时，面板照头部
+    #   显示、渲染照段表执行 —— 两边都对不上，而 issues 一条不报。放在逐段结论
+    #   之后：段本身坏了先报段，别让"总数不符"盖过真正的成因。
+    # ★ 2026-12-13：自动贴合本机上限之后，头部「Total duration」得跟着段标题
+    #   重写，否则规范 PACK 再粘回来必然被 header_declared_drift 判成作者算错账。
+    #   只写 mm:ss 这一格，括注不动（括注是说明，不是账）。
+    if fit_ceiling and any(s.get("ceiling_fit") for s in segments):
+        total_new = round(sum(float(s.get("new_seconds_nominal")
+                                   if s.get("new_seconds_nominal") is not None
+                                   else s.get("new_seconds") or 0.0)
+                              for s in segments), 3)
+        for key in ("Total duration", "总时长", "总长", "Duration", "时长"):
+            if meta.get(key):
+                meta[key] = "%s (sum of new content)" % _fmt_mmss(total_new)
+                break
+    issues.extend(header_declared_drift(meta, segments))
     # ★ 作者文本保真闸门：节点不得改写作者的描述（只允许格式规范化）。
     #   放在**所有 transform 之后**才有意义 —— 它查的是"最终送出去的东西
     #   还是不是作者写的那句话"，任何一处新增的改写都会在这里现形。
@@ -1506,8 +1852,8 @@ def parse_pack(text, language="auto", default_duration=MAX_NEW_SECONDS,
                 "这类块会把台词纪律句吞进台词内部并被模型念出来 —— 必须人工"
                 "回查。" % (seg["id"], n_bad))
     # ★ 2026-09-30 静默丢正文闸门：整段式路径只保留**带时间码的镜头行**，
-    #   [Shot 1] 之前的无时间码叙事散文会被行过滤悄悄丢掉（压测实证：拆段前
-    #   数百块外汉字，拆段后只剩个位数，issues 一条不报）。数据丢失必须可见
+    #   [Shot 1] 之前的无时间码叙事散文会被行过滤悄悄丢掉（压测实证：解析前
+    #   数百块外汉字，解析后只剩个位数，issues 一条不报）。数据丢失必须可见
     #   —— 损失超过 30% 且 ≥50 字时响亮报出，指引作者把散文写进镜头行。
     if layout == SHOT_SCRIPT_LAYOUT:
         _src_hanzi = len(_CJK_RE.findall(_DIALOG_RE.sub("", body)))
@@ -1517,7 +1863,7 @@ def parse_pack(text, language="auto", default_duration=MAX_NEW_SECONDS,
             for seg in segments)
         if _src_hanzi >= 50 and _out_hanzi < _src_hanzi * 0.7:
             issues.append(
-                "整段式脚本里有 %d 个块外汉字，拆段后只保留 %d 个 —— 无时间码、"
+                "整段式脚本里有 %d 个块外汉字，解析后只保留 %d 个 —— 无时间码、"
                 "不在任何 [Shot N] 行内的叙事散文会被镜头行过滤丢弃。请把散文"
                 "写进镜头行内（跟在时间码后面），或改用分段 PACK 交付。"
                 % (_src_hanzi, _out_hanzi))
@@ -1572,15 +1918,23 @@ def _split_segments(body, fallback_lang):
 #     non_diegetic_music:
 #     ...
 #
-# 与 ``########## S01 / 10s / EN ##########`` 的关键差别：段长**不写在标题
-# 里**，要从时间码推。一个 [Shot N] 常常远超单段上限（10s），所以要按镜内
-# 出现的时间码再切一刀——这就是以前「整份脚本被当成一段」的根因。
+# 与 ``########## S01 / 10s / EN ##########`` 的关键差别只有一个：**段长不写在
+# 标题里**，要从相邻两个时间码相减推出来。
+#
+# ★★ 2026-12-12（用户口径「节点不能改变原分段分镜，不能擅自切分」）：
+#   **一个 ``[Shot N]`` 就是一段**，段界逐位等于作者写的时间码。一个镜头超过单段
+#   上限（``MAX_NEW_SECONDS`` 只是建议带，硬边界是 ``storyboard.gen_limit()``）
+#   时，这里**不再补刀**：越界由 ``validate_segment`` 报 issue 请作者自己改剧本，
+#   真装不进单次生成上限则由 ``director._oversize_guard`` 中断报错。
+#   以前「按镜内时间码再切一刀」的做法（``_split_oversized_segments`` +
+#   ``_coalesce_short_segments`` + ±3s 边界滑动）已整条删除 —— 段数与段界是分镜
+#   本身，不是节点可以自由重排的预算。碎段/超长段的规范带仍由
+#   ``MIN_NEW_SECONDS``–``MAX_NEW_SECONDS`` 表达，但只用于**判定**。
 # ---------------------------------------------------------------------------
 SHOT_SCRIPT_LAYOUT = "shot-script"
 # 2026-09-26 清理：`_MIN_SPLIT_SECONDS = 2.0` 随 `_plan_splits` 一并删除 ——
-# 那套「按 Shot 独立切段」的规划器被 `_split_oversized_segments`（段内切一刀，
-# 走 `_off_dialogue` 避台词）取代后，这个常量全包零引用。现在的碎段下限统一
-# 由 `MIN_NEW_SECONDS` 表达，`_coalesce_short_segments` 负责把不足的并回去。
+# 那套「按 Shot 独立切段」的规划器退役后，这个常量全包零引用；现在的碎段下限
+# 统一由 `MIN_NEW_SECONDS` 表达，且只用于**报告**（2026-12-12 起无人再并段）。
 
 
 def _clock_seconds(m, s, frac):
@@ -1623,16 +1977,16 @@ def _retime_line(line, t0, t1, handoff):
        边界 clamp，不越位兜底。）
 
       当初误诊的来源：本机 fixture 里 ``[Shot 3]``（成片 12.0）出现在
-      ``[14,25]`` 段的正文里，看起来像"被 clamp 进了回放窗"。真因其实是
-      上游 ``_rebalance_shot_bounds`` 的**空桶回退把不属于该窗口的行搬了进来**
-      （已在 ``_in_window`` 处修掉）。本函数只负责老老实实做线性映射 +
-      边界 clamp，不再越位兜底。
+      ``[14,25]`` 段的正文里，看起来像"被 clamp 进了回放窗"。真因是上游
+      滑动边界时**空桶回退把不属于该窗口的行搬了进来**。2026-12-12 起段界
+      逐位等于脚本时间码、一镜一段，这种"段里装着别镜的行"从源头消失。
+      本函数只负责老老实实做线性映射 + 边界 clamp，不再越位兜底。
     """
     def _sub(match):
         value = _clock_seconds(*match.groups())
         value = min(max(value, t0), t1)
         return _fmt_clock(value - t0 + handoff)
-    return _SHOT_CLOCK_RE.sub(_sub, line)
+    return _CLOCK_ANY_RE.sub(_sub, line)
 
 
 def _tag_speakers(detail, notes=None):
@@ -1805,8 +2159,15 @@ def _shot_blocks(text):
     return blocks
 
 
-def _shot_bounds(blocks):
-    """每个 Shot 在成片时间线上的 ``[start, end)``。"""
+def _shot_bounds(blocks, default_duration=None):
+    """每个 Shot 在成片时间线上的 ``[start, end)``。
+
+    ``default_duration``（节点 720 的「默认段长」）补的是**作者没写的那一头**：
+    末镜正文里没有比起点更晚的时间码时，段长听用户设的数，而不是抄
+    ``MAX_NEW_SECONDS``（2026-12-12）。以前这里硬编码 11 秒，用户把控件调到 14
+    仍然拿到 11 —— 段长是本包唯一允许节点自定的量，那就更该由用户说话。
+    """
+    fill = float(default_duration or MAX_NEW_SECONDS)
     starts = []
     for _, rest, _lines in blocks:
         match = _SHOT_CLOCK_RE.search(rest or "")
@@ -1818,17 +2179,27 @@ def _shot_bounds(blocks):
         if nxt is not None:
             ends.append(nxt)
             continue
+        # ★ 2026-12-12（用户口径"节点不能改变原分段分镜"）：末镜的收尾时刻只认
+        #   **比自己起点晚**的时间码。``_shot_blocks`` 把 ``[Shot N] At 00:25.000 …``
+        #   这一行也收进 lines，于是"末镜正文里除了自己那行没有别的时间码"时
+        #   max(codes) == start → 段长 0 → ``_shot_script_plans`` 判 t_end<=t_start
+        #   直接跳过 —— 作者写了 4 镜只渲出 3 段，末镜整镜消失（test_time_translate
+        #   的 G 段 fixture 就是这个形状）。取不到更晚的时刻就交给下面的
+        #   ``start + fill`` 兜底（fill = 用户设的默认段长）：**宁可给一段规范的
+        #   长度，也不能丢镜**。
+        own = starts[i]
         codes = [_clock_seconds(*g)
-                 for line in lines for g in _SHOT_CLOCK_RE.findall(line)]
+                 for line in lines for g in _SHOT_CLOCK_RE.findall(line)
+                 if own is None or _clock_seconds(*g) > own + 0.001]
         ends.append(max(codes) if codes else None)
 
     for i, value in enumerate(starts):
         if value is None:
             starts[i] = (ends[i - 1] if i and ends[i - 1] is not None
-                         else max(0.0, (ends[i] or 0.0) - MAX_NEW_SECONDS))
+                         else max(0.0, (ends[i] or 0.0) - fill))
     for i, value in enumerate(ends):
         if value is None:
-            ends[i] = starts[i] + MAX_NEW_SECONDS
+            ends[i] = starts[i] + fill
     return starts, ends
 
 
@@ -1838,11 +2209,11 @@ def _shot_bounds(blocks):
 #
 # ★ 为什么要按语义取，而不是整行取 min/max（2026-09-26 实测事故）：
 #   一句 7 秒的台词，只因为在约束里引用了别处的 00:01.2 和 00:28.0，整行
-#   min/max 就被撑成 (1.2, 31.0) —— 一句台词变成"占了 29.8 秒"。下游
-#   ``_off_dialogue`` 拿这个 span 去避让，算出的避让点远超合法区间、被夹回
-#   原处，等于避让彻底失效；结果段边界正好切在这句台词中间，而 ``_rebucket``
-#   按行首时间码把整句只归给前一段 —— 后一段拿到 0 条台词，模型即兴发声，
-#   成片出现剧本外的含糊人声。改成语义锚后，同一份输入恢复成 (23.5, 31.0)。
+#   min/max 就被撑成 (1.2, 31.0) —— 一句台词变成"占了 29.8 秒"。凡是读台词窗
+#   的地方都跟着坏：``_auto_fix`` 拿它决定哪些行要平移进段内时钟、
+#   ``validate_segment`` 拿它查"回放区里不许有新台词"，窗口虚胖就等于把整段
+#   都说成"在说话"，真正的越界反而看不见。改成语义锚后，同一份输入恢复成
+#   (23.5, 31.0)。
 #
 # 通用性：靠的是「剧本描述台词必然用 from/starting at … before/by … 」这个
 # 写法惯例，与具体是哪一本剧本无关；提取不到就退回 min/max，不会变差。
@@ -1856,7 +2227,7 @@ _TALK_START_RE = re.compile(
 #   后果实测（v23full PACK 的 S05）：台词窗 ``from 00:03.200 to 00:06.870``
 #   被本行镜头头 ``At 00:01.625`` 污染成 ``(1.625, 6.895)`` —— 起点落进回放窗，
 #   ``_auto_fix`` 于是把整行时间码 ``+0.025s`` 平移（本该只动回放区内的那些），
-#   且 ``_off_dialogue`` 把 1.625–6.895 整段当成"在说话"，避让点全部失效。
+#   且这句台词被当成从 1.625 秒就开始说，回放区"不许有新台词"的判定全部失真。
 _TALK_END_RE = re.compile(
     r"(?:\bto|\bbefore|\bby|\buntil|\bconcluding|\bconcludes|\bending|\bends\b"
     r"|\bfinished|\bcompletes|\bcompleted|\bdelivered\s+by|\bno\s+later\s+than"
@@ -1874,8 +2245,10 @@ def _talk_spans(lines):
     把一句台词撑成几十秒，直接破坏切段避让（详见上面正则处的实测事故）。
     只在语义锚缺失或自相矛盾时，才退回整行 min/max。
 
-    切段时要用它做两件事：别把缝切在一句话的中间（规范 1.4：段尾 1.6 秒
-    必须是无台词区，回放过去就是重复语音）。
+    读这个窗口只做**判定**，不做改写（2026-12-12 起节点不滑边界、不切段）：
+    ``_auto_fix`` 据此决定段内时间码怎么平移，``validate_segment`` 据此查
+    "回放区/段尾 1.625 秒里不许有新台词"（规范 1.4：尾窗会被下一段原样回放，
+    带着台词就是接缝处的重复语音）。
     """
     spans = []
     for line in lines or ():
@@ -1902,442 +2275,6 @@ def _talk_spans(lines):
                     continue
         spans.append((min(codes), max(codes)))
     return spans
-
-
-def _coalesce_short_segments(plans, max_new, min_new=MIN_NEW_SECONDS):
-    """对太短的段尝试向相邻段合并 —— 跨 Shot 边界也能合并。
-
-    为什么必须内建（2026-09-19）：``_split_oversized_segments`` 在每个 ``[Shot N]`` 内独立切段，
-    Shot 边界是硬墙。长 Shot 被切到 ≤ max_new 时**必然**产生 < min_new 的尾巴 ——
-    比如 ``[Shot 2]`` 12s 一刀切成 10+2，2 秒那段渲出来是接近静止的镜头，纯浪费。
-    issue 里报"建议合并"也救不了：Shot 边界是脚本意图，**改剧本**才是常规修法；
-    但剧本可以不动，由规划器自动把 2 秒尾巴并到下一段（跨 Shot），结果 12 秒一段，
-    比 2 秒碎段强太多。
-
-    ★ 策略：宁超 MAX 不产碎段（"超 MAX 上限"有 issue 但渲染影响小，"< min 过短"
-      整段浪费 + 退化静止镜头）。合并后允许到 max_new + min_new 才动；超过这个
-      上限就别并 —— 该 issue 就 issue，不该默默吞下。
-
-    ★ 安全：第一段（index=0）永远不向"前"并（没有前一段）所以不会被吞掉回放
-      区；最后一段永远不向"后"并；合并只动 plans 本身，不重算时间码（lines 在
-      prompt 渲染端按 [Shot N] 收口，自带时间码，按行首时间码归桶）。
-    """
-    if not plans or len(plans) < 2:
-        return plans
-    cap = max_new + min_new                  # 合并后允许的上限
-    out = [list(p) for p in plans]           # 转成可变（每项 [a, b, lines]）
-    i = 1
-    while i < len(out):
-        cur_a, cur_b, cur_lines = out[i]
-        if cur_b - cur_a >= min_new - 1e-3:
-            i += 1
-            continue
-        # 优先向左并：上一段"多背一点"比下一段"原地延长"更自然（机位与姿态
-        # 沿用前段的回放锚点）。若合并后超 cap，就别动它，去看下一段。
-        prev = out[i - 1]
-        merged_dur = cur_b - prev[0]
-        if merged_dur <= cap + 1e-3:
-            out[i - 1] = [prev[0], cur_b, prev[2] + cur_lines]
-            del out[i]
-            continue                            # 不前移 i：当前位置的新段可能仍太短
-        i += 1
-    return [tuple(p) for p in out]
-
-
-# ``_snap_cuts_off_dialogue`` 挪边界时，每段**至少**保留的秒数（见那个函数的
-# min_part 说明）。
-#
-# ★ 2026-09-20 实测扫参（同一份 40 秒 PACK，违规数越少越好）：
-#
-#   | min_part | 过短 | 超长 | 尾窗违规 | 时间码倒流 | issues |
-#   |----------|------|------|----------|------------|--------|
-#   | 5.0      | 0    | 0    | **0**    | 2          | **6**  |
-#   | 3.0/2.0  | 0    | 0    | 3        | 1          | 8      |
-#   | 1.5      | 1    | 0    | 1        | 2          | 10     |
-#
-#   5.0 反而最好 —— 关键不是放宽下限，而是 ``_off_dialogue`` 的**夹取**：理想
-#   位置出界时夹到边界而不是整个放弃。放宽下限只会切出碎段，不解决尾窗。
-SNAP_MIN_PART = 5.0
-
-
-def _inside_any(c, spans):
-    """``c`` 是否落在任一 ``(s, e)`` 台词区间**内部**（端点不算）。"""
-    return any(s + 1e-6 < c < e - 1e-6 for s, e in spans)
-
-
-def _off_dialogue(c, spans, lo, hi):
-    """把切点 ``c`` 挪开，别切断一句台词（规范 1.4「别把缝切在一句话的中间」）。
-
-    优先推到「台词结束 + 1.6s 尾窗」——整句留在前一段，且段尾 1.6s 无台词，
-    下一段回放过去不会变成重复语音；推不动就推到台词结束，再推不动就推到台词
-    开始（整句留在后一段）。
-
-    ★ 2026-09-20 加**夹取**：理想位置落在 ``[lo, hi]`` 之外时不再整个放弃，而
-    是夹到区间里最接近目标的那个值 —— 挪 0.6 秒也比一动不动强（尾窗里残留的
-    台词从 0.7s 降到 0.1s）。只有会往回挪（比当前 ``c`` 还小）时才放弃，那
-    种情况返回 ``None``，由调用方决定要不要切这一刀。
-
-    ★ 2026-09-27 夹取**必须再验一次**：夹取后的点可能仍然落在台词内部
-    （实测：台词 23.5–31.0、合法区间 [26.0, 27.6]，夹取给出 27.6 —— 正好
-    切在这句 7 秒台词的第 4.1 秒上）。切穿台词的代价是**两段各说半句 +
-    后段整段零台词（模型即兴发声）**，比"这一段超长"严重得多。所以夹取后
-    仍压着台词的，一律返回 ``None``，让调用方**别切这一刀**，超长交给
-    ``validate_segment`` 报 issue 兜底（软失败，可读、可改）。
-    """
-    tail = []
-    # ★ 尾窗偏移用 17k+5 对齐的 1.625s（grid_seconds），与 handoff_seconds /
-    #   replay_in 同源，避免留下 1 帧残尾被回放。
-    _hw = grid_seconds(HANDOFF_SECONDS)
-    for s, e in spans:
-        if s + 1e-6 < c < e - 1e-6:
-            # 切在台词进行中 —— 必须挪开，挪不动就让调用方别切
-            for cand in (e + _hw, e, s):
-                if lo - 1e-6 <= cand <= hi + 1e-6 and not _inside_any(cand, spans):
-                    return round(cand, 3)
-            clamped = min(max(e + _hw, lo), hi)
-            if clamped > c and not _inside_any(clamped, spans):
-                return round(clamped, 3)
-            return None
-        if e - 1e-6 <= c < e + _hw - 1e-6:
-            # 切点离台词结束不足尾窗：这段尾巴要被下一段回放，等于把这句的
-            # 尾巴再说一遍。
-            tail.append(e + _hw)
-    if not tail:
-        return round(c, 3)
-    target = max(tail)
-    if lo - 1e-6 <= target <= hi + 1e-6:
-        return round(target, 3)
-    clamped = min(max(target, lo), hi)
-    return round(clamped, 3) if clamped > c else round(c, 3)
-
-
-def _rebucket(lines, bounds):
-    """按行首时间码把行重新归到 ``bounds`` 划出的各个窗口里。
-
-    没有时间码的续写行跟着上一行走（它描述的就是上一个时间码之后的动作），
-    不会跑到别的段去。
-    """
-    buckets = [[] for _ in range(len(bounds) - 1)]
-    cur = 0
-    for line in lines:
-        head = _SHOT_CLOCK_RE.search(line)
-        if head:
-            t = _clock_seconds(*head.groups())
-            cur = len(buckets) - 1
-            for i in range(len(buckets)):
-                if t < bounds[i + 1] - 1e-6:
-                    cur = i
-                    break
-        buckets[cur].append(line)
-    return buckets
-
-
-def _snap_cuts_off_dialogue(plans, min_new=MIN_NEW_SECONDS, min_part=None,
-                            max_new=MAX_NEW_SECONDS):
-    """把已经存在的段边界从台词中间 / 台词尾巴上挪开。
-
-    ``_split_oversized_segments``（段内切一刀）与 ``_coalesce_short_segments``（跨 Shot 合并）
-    都可能让边界正好落在一句长台词进行中：两边各说半句，而且尾窗带着半句台词
-    被下一段原样回放 → 成片出现重复语音 + 半截句子。这里统一把这类边界推到
-    台词外；挪不动就保持原样，交给 issue 去报。
-
-    ★ ``min_part``：挪动后每段**至少**保留的秒数。默认等于 ``min_new``（5s，
-    绝对安全但常常挪不动 —— 「尾窗还差 0.6 秒，可下一段就只剩 5 秒」这种僵局
-    直接卡死）。传更小的值（如 2.0）能让边界挪到位，挪完产生的短段交给
-    ``_coalesce_short_segments`` 去并 —— 两者必须配合才解得开这个死结，所以
-    调用方把它们放进同一个迭代里跑。
-
-    ★★ 2026-09-27 **本函数必须"不更坏"**（实测真渲染事故）：本机输入
-      ``[0,13][13,25][25,38][38,45]``，① ``_rebalance`` 已给出合规的
-      ``[0,11][11,22][22,38][38,45]``（新增 11.0/9.4/14.4/5.4，只有第 3 段超）。
-      但本函数为了"避开台词"把 ``[11,22]`` 的边界一路推到 26（挪了 15 秒），
-      结果是：
-
-        * 原本合规的 ``[11,22]``（新增 9.4s）被撑成 ``[11,26]``（新增 **13.4s**）；
-        * 原本就超的 ``[22,38]`` 变成 ``[26,39.1]``（新增 11.5s，仍超）；
-        * 末段被挤成 ``[39.1,45]``（新增 **4.3s**，低于 ``min_new``）。
-
-      **一个超限段被治成了两个超限段 + 一个过短段**，而且 ``[26,39.1]``
-      的台词 ``(28.6, 37.5)`` 占了 68% 跨度、两端又都被 ``min_new`` 吃掉，
-      ``_split_oversized_segments`` 再也切不动 → 它带着 13.1s（渲染 14.7s，
-      超 15s 硬上限的边缘）和"尾窗内有台词（38.9s）→ 下一段回放成重复语音"
-      进了渲染 —— 正是用户报的「乱说话、与剧本对不上」+ 质检抓到的重复语音。
-
-      所以挪动前先算**候选边界下的两侧新增时长**，只在「不越 ``max_new`` 且
-      不破 ``min_new``」时才接受；避免"为了避 0.3 秒台词，制造 4 秒超限"。
-      若两侧都合规而只是尾窗差一点点，仍按原逻辑挪（那是纯收益）。
-    """
-    if len(plans) < 2:
-        return plans
-    guard = float(min_part if min_part is not None else min_new)
-
-    def _new_seconds(seg_index, a, b):
-        """该段的**新增时长**（首段无回放，其余减一个回放窗）。
-
-        ★ 回放窗用 ``grid_seconds``（= 1.625），与 ``_build_shot_script_segments``
-          里写进字段的 ``replay_in`` 同源；用名义 1.6 会让本函数算出的
-          「新增时长」比渲染器实际多 1 帧，边界避让随之偏 1 帧。
-        """
-        replay = 0.0 if seg_index == 0 else grid_seconds(HANDOFF_SECONDS)
-        return (b - a) - replay
-
-    out = [list(p) for p in plans]
-    for i in range(1, len(out)):
-        prev, cur = out[i - 1], out[i]
-        if abs(prev[1] - cur[0]) > 1e-6:
-            continue
-        c = prev[1]
-        spans = _talk_spans(prev[2]) + _talk_spans(cur[2])
-        moved = _off_dialogue(c, spans, prev[0] + guard, cur[1] - guard)
-        if moved is None or abs(moved - c) < 1e-6:
-            continue
-        moved = round(moved, 3)
-        # ★ 挪动后两侧新增时长必须仍然合规 —— 否则宁可不挪（见上面的实测事故）。
-        prev_new = _new_seconds(i - 1, prev[0], moved)
-        cur_new = _new_seconds(i, moved, cur[1])
-        if prev_new > max_new + 0.001 or cur_new > max_new + 0.001:
-            continue
-        if prev_new < min_new - 0.001 or cur_new < min_new - 0.001:
-            continue
-        buckets = _rebucket(prev[2] + cur[2], [prev[0], moved, cur[1]])
-        # ★ 2026-09-27：边界推后时 ``buckets[1]`` 可能整个为空 —— 那一行都没有
-        #   落在新窗口里。空段没有 ``<d>`` 行 = 剧本里这一段没人说话，模型遇到
-        #   没有台词指令的空白会**自己即兴发声**（§4.4 E 类）。宁可不挪边界
-        #   （把尾窗有台词交给 ``validate_segment`` 报 issue 让人决定），也不要
-        #   造出一个零台词段。``_split_oversized_segments`` 里早就有对等保护，
-        #   这里之前漏了。
-        if not buckets[0] or not buckets[1]:
-            continue
-        prev[1], cur[0] = moved, moved
-        prev[2], cur[2] = buckets[0], buckets[1]
-    return [tuple(p) for p in out]
-
-
-def _shot_start_of(plan):
-    """计划段里**第一个 ``[Shot N]`` 头行的成片时间码**；没有则 ``None``。
-
-    段边界滑动必须避让镜头起点（见 ``_rebalance_shot_bounds`` 的禁区说明）。
-    镜头的真实起点只写在它自己的头行里（``[Shot 3] At 00:12.000, …``），
-    计划元组的 ``a`` 只是"这一段的左界"，两者在滑动后就不再相等 —— 所以
-    必须回到行文本里取，不能拿 ``a`` 顶替。
-    """
-    for line in (plan[2] if len(plan) > 2 else []):
-        if not _SHOT_HEAD_RE.search(line):
-            continue
-        m = _SHOT_CLOCK_RE.search(line)
-        if m:
-            return _clock_seconds(*m.groups())
-        return None
-    return None
-
-
-def _rebalance_shot_bounds(plans, max_new=MAX_NEW_SECONDS,
-                           min_new=MIN_NEW_SECONDS,
-                           slack=BOUND_SLACK_SECONDS, rounds=8):
-    """在**不改段数**的前提下滑动镜头边界，让每段新增落回 ``[min_new, max_new]``。
-
-    ``[Shot N]`` 就是 skill §0 说的镜头表：段数由它决定，不该再切碎。但镜头表
-    的时长常常不均匀（本次 10 / 12 / 13 / 5 秒，两个越过 11 秒上限）。这时正确
-    做法是**把一秒从长的镜头让给短的邻居**，而不是把长镜头切开 —— 切开会让一个
-    叙事单元变成两段，凭空多一条接缝，也多一次回放带来的重复风险。
-
-    做法：每个内部边界可在原镜头边界 ±``slack`` 内滑动；对某个边界而言两侧总长
-    ``L`` 是固定的，于是左段的合法取值区间是
-    ``[max(min_new, L - max_new), min(max_new, L - min_new)]``，取区间里离原值
-    最近的点。相邻边界互相影响，所以扫多轮到稳定。
-
-    ★ 区间为空（这一段对无论怎么滑都排不下）就跳过，留给后面的
-    ``_split_oversized_segments`` 兜底 —— 不在明知不可解的地方硬凑。
-
-    实测这份 40 秒 / 4 镜头剧本：``10/12/13/5`` → **``11/11/11/7``**，
-    与人工分段逐值一致。
-    """
-    if len(plans) < 2:
-        return plans
-
-    bounds = [float(plans[0][0])] + [float(p[1]) for p in plans]
-    orig = list(bounds)
-    lo_lim = [max(orig[0], orig[i] - slack) for i in range(len(bounds))]
-    hi_lim = [min(orig[-1], orig[i] + slack) for i in range(len(bounds))]
-    lo_lim[0] = hi_lim[0] = bounds[0]          # 首尾边界是成片首尾，不动
-    lo_lim[-1] = hi_lim[-1] = bounds[-1]
-
-    # ★ 硬约束（两侧都要）：段边界不许落进「镜头起点 s 之后、HANDOFF 秒之内」
-    #   （``(s, s+HANDOFF]``）。落在那里，该镜头的 `[Shot N]` 头（以及散文写法的
-    #   切镜行）就留在**上一段的尾窗**里，而尾窗会被下一段原样回放 → 接缝处
-    #   重演一次切镜（规范 §1.4），且该镜正文里对上一句台词的引用会在同一段里
-    #   造成第二处台词文本。
-    #   左端开、右端闭：边界正好等于 s（切点落在段首）合法；等于 s+HANDOFF 仍违规。
-    #
-    # ★★ 2026-09-27：**窗口要按镜头起点建，不是按计划起点建**。原来用
-    #   ``p[0]``（计划左界，已被上一轮滑动改过）当锚，等于只在"上一轮的结果"上
-    #   自洽；而镜头起点的**原始**位置才是切点必须避让的东西。实测 fixture：
-    #   镜头起点 12.0，边界滑到 14.0 —— 14.0 是 ``(14.0, 15.6)`` 的左端点（合法），
-    #   可 12.0 这个镜头起点落在 14.0 **之前** 2 秒，属于"留在上一段里但离切点
-    #   不足 HANDOFF"，`_retime_line` 会把它 clamp 进回放窗。所以除"切点后"的
-    #   禁区外，还要禁"切点前不足 HANDOFF 的镜头起点所在的那一小段"。
-    starts = sorted({float(p[0]) for p in plans} |
-                    {float(_shot_start_of(p)) for p in plans
-                     if _shot_start_of(p) is not None})
-    # 禁区宽度 = 一个回放窗，取 ``grid_seconds``（= 1.625）与 ``replay_in`` 同源。
-    # 用名义 1.6 会让禁区比真实回放窗短 1 帧，正好放过"离切点 1.625 秒"的镜头
-    # 起点 → 它被 clamp 进回放窗 → validate 报「回放区内有切点」。
-    forbidden = [(s, s + grid_seconds(HANDOFF_SECONDS)) for s in starts]
-    def _legal(value, lo, hi):
-        """``[lo, hi]`` 内离 ``value`` 最近的合法边界；没有返回 ``None``。
-
-        合法部分 = ``[lo, hi]`` 去掉若干 ``(s, s+HANDOFF]``。候选只可能在区间端点
-        与各禁用区间的左端点 ``s``（它本身合法），枚举即可，不必扫连续量。
-        """
-        if lo > hi + 1e-9:
-            return None
-        cands = {lo, hi}
-        for a, _c in forbidden:
-            if lo - 1e-9 <= a <= hi + 1e-9:
-                cands.add(min(max(a, lo), hi))
-        best = None
-        for x in cands:
-            if any(a < x <= c + 1e-9 for a, c in forbidden):
-                continue
-            if best is None or abs(x - value) < abs(best - value):
-                best = x
-        return best
-
-    for _ in range(rounds):
-        changed = False
-        for i in range(1, len(bounds) - 1):
-            span = bounds[i + 1] - bounds[i - 1]
-            want_lo = max(min_new, span - max_new)
-            want_hi = min(max_new, span - min_new)
-            if want_lo > want_hi + 1e-6:
-                # 这一对排不下（两侧不可能同时落回 [min,max]）。**不能直接跳过**：
-                # 跳过等于把边界丢在原地。退让成「先保住左侧 ≤ max_new」，右侧
-                # 超出的一点留给邻居边界在后续轮次里匀掉。
-                want_lo = want_hi = max(min_new, min(max_new, span - min_new))
-            lo_a = max(bounds[i - 1] + want_lo, lo_lim[i])
-            hi_a = min(bounds[i - 1] + want_hi, hi_lim[i])
-            cand = None
-            if lo_a <= hi_a + 1e-6:
-                cand = _legal(min(max(bounds[i], lo_a), hi_a), lo_a, hi_a)
-            if cand is None:
-                # 严格区间整段违规 → 退到「不违规、且不超滑动上限」的最近点：
-                # 宁可这一对略微失衡，也不能把切点留在尾窗里。
-                cand = _legal(min(max(bounds[i], lo_lim[i]), hi_lim[i]),
-                              lo_lim[i], hi_lim[i])
-            if cand is None:
-                continue
-            new_b = round(cand, 3)
-            if abs(new_b - bounds[i]) > 1e-6:
-                bounds[i] = new_b
-                changed = True
-        if not changed:
-            break
-
-    if all(abs(bounds[i] - orig[i]) <= 1e-6 for i in range(len(bounds))):
-        return plans                            # 一个边界都没动，省一次重排
-
-    all_lines = []
-    for _a, _b, lines in plans:
-        all_lines.extend(lines)
-    # 按**全部**边界一次性归桶再取各段：只传一对边界的话所有行都会落进唯一的
-    # 那个桶里，等于没重排（无时间码的续写行由 _rebucket 自己跟着上一行走）。
-    buckets = _rebucket(all_lines, bounds)
-
-    def _in_window(lines, a, b):
-        """只保留时间码确实落在 ``[a, b)`` 里的行。
-
-        ★★ 2026-09-27（本机 fixture 实测的真凶）：空桶回退以前直接
-        ``seg_lines = list(plans[i][2])`` —— 把**原计划那一整段的行**搬回来，
-        完全不看它们的时间码是否属于新窗口。实测 ``[Shot 3] At 00:12.000``
-        本该属于 ``[7,14)``，滑动后桶 2（``[14,25)``）为空，回退就把它塞进了
-        段 3；``_retime_line`` 再把 12.0 clamp 到段首 → ``At 00:01.600``，
-        落在回放窗内 → 校验报「回放区内有切点」。
-
-        改为按窗口**过滤**：只有时间码在窗内的行才允许回来（它们的语义确实
-        是"这段时间的动作"）；一行都不在窗内就让它保持为空 —— 空段由
-        ``_coalesce_short_segments`` / 下游校验处理，都好过把别的段的行搬进来。
-        无时间码的续写行（``_clock_seconds`` 取不到）跟着上一行走，判据与
-        ``_rebucket`` 一致：以"最近一次出现的时间码"为准。
-        """
-        keep = []
-        last_t = None
-        for x in lines:
-            m = _SHOT_CLOCK_RE.search(x)
-            t = _clock_seconds(*m.groups()) if m else last_t
-            if t is None:
-                keep.append(x)                  # 段首就没有时间码：保留（无法判定）
-                continue
-            last_t = t
-            if a - 1e-6 <= t < b - 1e-6:
-                keep.append(x)
-        return keep
-
-    out = []
-    for i in range(len(bounds) - 1):
-        seg_lines = buckets[i] if i < len(buckets) else []
-        if not seg_lines and i < len(plans):
-            # 窗口空了（这段时间剧本没写新指令）→ 语义上是延续上一段的动作。
-            # ★ 只回退**属于本窗口**的行（见 _in_window 说明）。
-            seg_lines = _in_window(list(plans[i][2]), bounds[i], bounds[i + 1])
-        out.append([bounds[i], bounds[i + 1], seg_lines])
-    return out
-
-
-def _split_oversized_segments(plans, max_new, min_new=MIN_NEW_SECONDS):
-    """兜底：滑动 + 避台词 + 合并之后仍 > max_new 的段，才在段内切一刀。
-
-    正常剧本到不了这一步（镜头表会先被 ``_rebalance_shot_bounds`` 拉平）。留着
-    是给「镜头表极端不均、滑动量又不够」的输入一个出口，而不是让它带着 20 秒的
-    段去渲染。切点走 ``_off_dialogue`` 避开台词，切完两侧都 ≥ min_new 才真切。
-
-    ★ 2026-09-27 **口径修正**：``max_new`` 是**新增内容**的上限
-      （``validate_segment`` 也是拿 ``new_seconds`` 去比它），而本函数原来拿
-      **span**（含段首 1.6s 回放）去比 —— 于是每段凭空少 1.6s 预算，
-      11.6s 的段（新增 10.0s，完全合规）被误判超限并切开。
-      实测本机实例：被误切的那一刀正好落在跨段的一句 7 秒台词上，
-      造成「前段尾窗带台词（下一段回放成重复语音）+ 后段零台词（模型即兴发声）」
-      —— 用户看到的"乱说话、没和剧本对应"。
-      首段没有回放（replay = 0），其余段 replay = HANDOFF_SECONDS。
-    """
-    if not plans:
-        return plans
-    out = []
-    for index, (a, b, lines) in enumerate(plans):
-        span = b - a
-        # ★ replay 窗口用 17k+5 对齐的 1.625s（grid_seconds），与 handoff_seconds
-        #   同源，避免把合规的 11.6s 段（新增 10s）误判超限切开（2026-09-27 口径
-        #   修正的延续：这里原本用名义 1.6s，凭空少 1 帧预算）。
-        replay = 0.0 if index == 0 else grid_seconds(HANDOFF_SECONDS)
-        new_span = span - replay
-        if new_span <= max_new + 0.001:
-            out.append((a, b, lines))
-            continue
-        n = int(math.ceil(new_span / float(max_new) - 1e-9))
-        if n < 2 or new_span / n < min_new - 1e-3:
-            out.append((a, b, lines))           # 切不动：留给 issue，不硬切
-            continue
-        step = span / n
-        spans = _talk_spans(lines)
-        bounds = [a]
-        for i in range(1, n):
-            c = _off_dialogue(a + i * step, spans, a + min_new, b - min_new)
-            if c is None or c <= bounds[-1] + min_new - 1e-6:
-                bounds = None                   # 挪不开台词 / 会切出碎段：不切
-                break
-            bounds.append(round(c, 3))
-        if bounds is None:
-            out.append((a, b, lines))
-            continue
-        bounds.append(b)
-        buckets = _rebucket(lines, bounds)
-        for i in range(n):
-            if not buckets[i]:
-                if out:                         # 空窗口并进前一段
-                    pa, _pb, pl = out[-1]
-                    out[-1] = (pa, bounds[i + 1], pl)
-                continue
-            out.append((bounds[i], bounds[i + 1], buckets[i]))
-    return out
 
 
 def _split_music_lines(music_text, t0, t1, handoff):
@@ -2714,6 +2651,102 @@ def _inject_dialogue_no_text(detail):
     return "\n".join(out)
 
 
+# ---- 台词块的「言语动词锚点」（2026-12-10，把防字幕从下游 QC 挪回源头） -------
+#
+# ★ 为什么还要动提示词 —— 上一轮的结论是"改提示词没用"（本文件 480-501 行、
+#   SKILL §7 症状表），而 2026-12-09 v6《曹贼的性价比》seg_01 把它推到头了：
+#   manifest 里那份**真进模型**的 9585 字符提示词，三道否定禁令**全在位**
+#   （段首 NO_TEXT_EN + 紧贴 </d> 的 DIALOGUE_NO_TEXT_EN + 段尾 SUBTITLE_BAN_EN），
+#   三个种子连烧同一句台词原文（「张三我就问问」「总惦记别人老婆」「法律上得啥责」），
+#   重试 3/3 用尽 → subtitle_qc=exhausted，整段白烧 51 分钟。否定句能降的概率
+#   已经降完了，剩下的不是措辞问题。
+#
+# ★ 缺的是**结构**：H3 的分词器把画面上屏文字放在独立通道
+#   ``<|caption_start|>`` / ``<|caption_end|>``（ID 151674/151675），`<d>`
+#   （151669/151670）才是对白 —— 见 references/official-ref-spec.md §7。官方 §6
+#   与 SKILL §4.4 的规范形态是
+#       The young woman (S1) says: <d>[Chinese] 汝与曹贼何异</d>.
+#   台词块**前面**那个言语动词，是把这串文本声明成"要念出来的话"的唯一结构信号；
+#   而节点实际交付稿写的是 ``(S1) <d>[Chinese] …</d>`` —— 编号直接贴块，一个动词
+#   都没有，模型只能自己判这串中文是发声还是排版。720 的转化既不检查也不补，
+#   所以这是**书写缺口**，不是概率事件。v6 seg_01 的镜头行原文为证：
+#   ``…chest and up. (S1) <d>[Chinese] 张三，我就问问……</d>``。
+#
+# ★ 只动块**前面**那一截：``</d>`` 之后的排布（禁令 0 字符、时间码窗 ~330 字符）
+#   是 09-30 实测出来的位置契约（见 _inject_after_blocks 的第三轮注释），不许动。
+#   与 09-30 那次回滚的 ``spoken in Chinese: `` 也不同 —— 那次挪的是**块内**的
+#   语言标签（官方要求它在块内），这次补的是**块外**的动词（官方要求它在那儿）。
+DIALOGUE_SPEECH_VERB_EN = "says:"
+
+#: 已经写了的言语动词（中英两侧）。判据是**紧贴台词块**那一截：动词与块之间不许
+#: 出现句末标点，否则 "she answers. (S2) <d>…" 这种"上一句说完了、编号另起"的写法
+#: 会被误判成已有锚点（那种块仍然缺锚点，照补）。
+_SPEECH_VERB_RE = re.compile(
+    r"(?:\b(?:says?|said|states?|asks?|answers?|repl(?:y|ies)|responds?"
+    r"|murmurs?|whispers?|utters?|speaks?|spoke|voices|delivers?|questions?"
+    r"|exclaims?|shouts?|yells?|repeats?|recites?|reads?|announces?|comments?"
+    r"|insists?|admits?|sighs?|greets?|warns?|reminds?|declares?|remarks?"
+    r"|drawls?|sings?|sang)\b"
+    r"|(?:说道|问道|答道|喊道|说道|低语|嘟囔|呢喃|开口|说|道|问|答|喊|吼|念|唱|讲))"
+    r"[^。.！!？?；;]{0,40}[:：]?\s*$",
+    re.I)
+
+#: 台词块紧前面的说话人编号组：``(S1)`` / ``(S1,S2)``。锚点插在它与块之间，
+#: 正好落在官方形态 ``(S1) says: <d>`` 的位置上。
+_SPEAKER_TAIL_RE = re.compile(r"\(\s*S\d+(?:\s*,\s*S\d+)*\s*\)\s*$")
+
+
+def _ensure_block_speech_verb(line):
+    """行内**每个** ``<d>`` 块前补言语动词锚点，返回 (新行, 补了几处)。
+
+    逐块处理（不是整行判一次）：同一行两句台词时，第二块前那截文本的尾巴是
+    上一块挂的纪律句（``…as the reference images show it.``），以句末标点收尾
+    → 判不出锚点 → 照样补。与 ``_inject_after_blocks`` 同一范式。
+    """
+    if "<d>" not in line:
+        return line, 0
+    out = []
+    pos = 0
+    hits = 0
+    for m in re.finditer(r"<d>.*?</d>", line):
+        window = line[pos:m.start()]
+        if _SPEECH_VERB_RE.search(_SPEAKER_TAIL_RE.sub("", window)):
+            out.append(window)                  # 作者写了锚点，原样保留
+        else:
+            head = window.rstrip()
+            out.append(head + (" " if head else "") +
+                       DIALOGUE_SPEECH_VERB_EN + " ")
+            hits += 1
+        out.append(m.group(0))
+        pos = m.end()
+    out.append(line[pos:])
+    return "".join(out), hits
+
+
+def _inject_dialogue_speech_verb(detail, notes=None):
+    """每句台词块前补 ``(Sx) says:``（官方 §6 形态，防烧字幕的结构侧）。
+
+    节点层通用规则，与剧本语言/内容无关：任何 ``<d>`` 块前没有言语动词就补一个，
+    作者自己写了 ``says:`` / ``问道：`` 一律原样保留。
+
+    ★ 幂等：补完是 ``says: <d>``，第二遍解析时锚点判据命中 → 不再叠加。
+    ★ 不碰 ``</d>`` 之后的任何文本（禁令与时间码窗的位置契约）。
+    ★ 不含时间码、不含双引号、不含字面 ``<d>``，配乐判据也扫不到它。
+    ★ 全段一致：锚点是固定英文 token，不会让四段提示词分叉。
+
+    ``notes``（可选）逐处收一条留痕，调用方据此写 fixes 说明 —— 静默改写台词行
+    等于把判断藏起来，与 ``_tag_speakers`` 同一口径。
+    """
+    out = []
+    for line in str(detail or "").splitlines():
+        if "<d>" in line:
+            line, n = _ensure_block_speech_verb(line)
+            if n and notes is not None:
+                notes.extend([line] * n)
+        out.append(line)
+    return "\n".join(out)
+
+
 def _normalize_dialogue_spans(detail):
     """台词窗时间码补毫秒：``from 00:01 to 00:03`` → ``from 00:01.000 to 00:03.000``。
 
@@ -2773,7 +2806,43 @@ def _renumber_shots(lines, start=1):
     return [_SHOT_TAG_RE.sub(_sub, line) for line in lines]
 
 
-def _seg_retention(globals_fields, detail, lang=None):
+# ★ 2026-12-13（肤色失真主线）：**肤色分界句**的唯一出处。
+#   实测（曹贼的性价比 v62/v7）：人物参考图的肤色被场景色带走 —— 定妆图 R/G 1.52
+#   → 成片 1.76~1.78、Lab 色度 19.8 → 29.8，而 L 只掉 2~4 —— 是**调色被带走**，
+#   不是变暗。SKILL §6.7 写了「场景色≠人物肤色」，但节点侧此前只有一句兜底文案，
+#   作者原文一存在就被跳过（见 :func:`_seg_retention` 里的 ``authored`` 优先级）。
+_SKIN_BOUNDARY = ("every person's skin tone stays as that person's own reference "
+                  "picture shows it.")
+# 钉在正文**末尾**的那一遍：SKILL 的书写顺序=演绎顺序（SKILL.md:376-381）规定后写
+# 且更具体的文字优先，而锁定句在 retention_analysis 里、位置在正文之前 —— 实测段内
+# 一句 "both reduced to warm silhouettes by the candle" 就把整段肤色带走了。
+_SKIN_TAIL_NOTE = ("Keep every person's skin tone exactly as their own reference "
+                   "picture shows it: the set's colour and the light grade the "
+                   "room, not the people.")
+# 「这段有没有谈肤色」的判据 —— 谈过就不再补，免得同一句在一段里出现两遍。
+_SKIN_CLAUSE_RE = re.compile(r"skin|complexion|flesh tone|肤色", re.I)
+# 「锁到参考图」必须同时出现**肤色**与**参考图**两个成分，才算一句分界。
+# ★ 2026-12-13 实测：曹贼的性价比 v7 每段**都写了** "The skin tone, makeup and
+#   wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them"，
+#   成片仍偏暖 —— 所以"有没有肤色句"不是判据，**它在不在带偏措辞之后**才是。
+#   判据只看正文**末尾**（``_SKIN_TAIL_NOTE`` 自身也匹配，故重复拼装是幂等的）。
+_SKIN_LOCK_RE = re.compile(r"skin[^.\n]*(?:reference|<Picture|参考图|定妆)"
+                           r"|(?:reference|<Picture|参考图|定妆)[^.\n]*skin", re.I)
+
+
+def _with_skin_boundary(desc):
+    """作者原文**一个字不改**，只在整条描述里没有任何肤色表述时补一句分界。
+
+    与 2026-09-27 那条用户裁决（「禁止私自更换描述」）不冲突：这里不替换、不删，
+    只做加法。补出来的句子与 ``generic_scene`` 用的是同一个常量，只有一个真源。
+    """
+    text = str(desc or "").strip()
+    if not text or _SKIN_CLAUSE_RE.search(text):
+        return text
+    return text + " " + _SKIN_BOUNDARY
+
+
+def _seg_retention(globals_fields, detail, lang=None, replay_in=None):
     """只声明**本段出现**的 Subject / Picture，并标出它们在本段的哪些镜头里。
 
     全片 retention 照抄进每段的话，一段 8 秒的段里会读到「Shot 1–Shot 4 全部
@@ -2791,8 +2860,15 @@ def _seg_retention(globals_fields, detail, lang=None):
                     "<Picture %s>, unchanged.")
     generic_pic = "retained as the appearance reference for <Subject %s>."
     generic_pic_plain = "retained as the appearance reference, frame by frame."
-    generic_scene = ("the scene, colour temperature and light direction are "
-                     "fully retained, no jumps and no new props.")
+    # ★ 2026-12-12：兜底句不再把「色温」交出去。原句是 "the scene, colour
+    #   temperature and light direction are fully retained" —— 场景图那一行本来
+    #   只该锁布景，可"色温完全保留"在模型那里没有边界，整镜都跟着走。实测
+    #   曹贼的性价比v7：人物参考图 `<Picture 1>` 的肤色 R/G 1.52 → 成片 1.78、
+    #   Lab 色度 19.8 → 29.8，而 L 只掉 2–4 —— 是调色被带走，不是变暗。
+    #   现在把范围写死在句子里：布景与光位照旧锁，肤色归人物参考图。
+    generic_scene = ("the scene, its layout, props, colour temperature and "
+                     "light direction are fully retained, no jumps and no "
+                     "new props; " + _SKIN_BOUNDARY)
 
     # 段内镜头 → 该镜头里出现了谁
     shots = []
@@ -2837,12 +2913,18 @@ def _seg_retention(globals_fields, detail, lang=None):
     if not order:
         return (globals_fields.get("retention_analysis") or "").strip()
 
-    # 作者写的描述按 token 取用
+    # 作者写的描述按 token 取用；作者自己写的括号标注（``(scene reference)`` 之类）
+    # 单独收一份 —— 场景图那一行要用，见下面 label 处的说明。
     authored = {}
+    authored_label = {}
     for line in str(globals_fields.get("retention_analysis") or "").splitlines():
-        m = re.match(r"^\s*(<[^>]+>)\s*(?:\([^)]*\))?\s*:\s*(.*)$", line)
+        m = re.match(r"^\s*(<[^>]+>)\s*(?:\(([^)]*)\))?\s*:\s*(.*)$", line)
         if m:
-            authored[re.sub(r"\s+", "", m.group(1)).lower()] = m.group(2).strip()
+            key = re.sub(r"\s+", "", m.group(1)).lower()
+            authored[key] = m.group(3).strip()
+            note = (m.group(2) or "").strip()
+            if note:
+                authored_label[key] = note
 
     def _rank(tok):
         # Subject 在前、Picture 在后，各自按编号升序 —— 与官方样例 PACK 一致，
@@ -2858,13 +2940,21 @@ def _seg_retention(globals_fields, detail, lang=None):
         m = re.search(r"<\s*Picture\s*(\d+)\s*>", line, re.I)
         if not m:
             continue
-        # 兼容两种写法：中文规范句的 ``<Subject 1>`` 与英文原句的
-        # ``Subject 1``（不带尖括号）。只认尖括号会让英文定义里的关联全部
-        # 落空，兜底文案就退化成没有主语的"作为外观参考被完整保留"。
-        sm = re.search(r"<\s*Subject\s*(\d+)\s*>|Subject\s*(\d+)", line, re.I)
-        pic_meta[m.group(1)] = (
-            (sm.group(1) or sm.group(2)) if sm else None,
-            bool(re.search(r"场景|背景|scene|background", line, re.I)))
+        # 兼容两种写法：中文规范句的 ``<Subject 1>`` 与英文原句的 ``Subject 1``
+        # （不带尖括号）—— 两种都由 ``_picture_role`` 统一认，判据与 ``picture_roles``
+        # 是同一份（见其 docstring：两处口径一旦分家，报告与节点就会各说各话）。
+        pic_meta[m.group(1)] = _picture_role(line)
+    # ★★ 2026-12-12：按**句**再判一遍，有实质信息的覆盖按行判出来的。
+    #   本剧本把四条声明写在了**同一行**里（"<Picture 1> is the reference image
+    #   for Subject 1. <Picture 2> … <Picture 3> is the reference image for the
+    #   ancient bedroom scene. <Picture 4> …"），而按行扫只认得**第一条**：
+    #   ``<Picture 1>``（人物定妆照）被判成场景图 —— 节点于是给**人像**挂上
+    #   ``([Shot N] first frame)``，真正的场景图 ``<Picture 3>`` 反而一条声明都没有。
+    #   句级判据 ``picture_roles`` 是 2026-12-04 为同一份剧本写的，两处口径必须一致。
+    for _num, _role in picture_roles(
+            str(globals_fields.get("subject_definitions") or "")).items():
+        if _role.get("subject") is not None or _role.get("scene"):
+            pic_meta[_num] = (_role.get("subject"), bool(_role.get("scene")))
 
     # ★ Subject → 它锁定的 Picture 号（从 subject_definitions 读）。
     #   兜底文案 ``generic_subj`` 里的 ``%s`` 是 **Picture 号**，不是 Subject 号。
@@ -2912,8 +3002,30 @@ def _seg_retention(globals_fields, detail, lang=None):
             if not desc:
                 desc = (generic_scene if is_scene
                         else ((generic_pic % sub) if sub else generic_pic_plain))
-            label = (" ([Shot %d] first frame)" % (hits[0] if hits else 1)
-                     if is_scene else "")
+            # ★ 2026-12-13：作者写了场景行，**不等于**他锁住了肤色 —— 实测 v7 的
+            #   场景行只谈布景与光位，肤色分界一个字没有，于是整镜跟着烛光走。
+            #   这里只做加法（见 :func:`_with_skin_boundary`），作者原话不改。
+            if is_scene:
+                desc = _with_skin_boundary(desc)
+            # ★★ 2026-12-12：场景图那一行，**作者自己写了标注就照用**。
+            #   以前一律覆盖成 ``([Shot N] first frame)``，而作者在剧本里没有任何
+            #   办法把它改掉 —— 那句话等于告诉模型「这张图就是本镜首帧」，整镜的
+            #   曝光与色彩都从它起算。实测（曹贼的性价比v7）人物肤色被染成场景色：
+            #   原肤色 R/G 1.52 → 成片 1.78，Lab 色度 19.8 → 29.8。
+            #   「作者写了就用作者的」是本文件对描述文案的一贯口径，标注同理。
+            #   人物参考图不套这条：``appears in`` 是节点**故意**不给图的。
+            note = authored_label.get(key) if is_scene else ""
+            if is_scene:
+                # ★ 2026-12-13：接续段（段首有回放）**不再注入** ``([Shot N] first
+                #   frame)``。这一段的首帧是**上一段的尾帧**（回放锚点），不是场景图；
+                #   把场景图标成首帧等于告诉模型「整镜的曝光与色彩都从这张图起算」，
+                #   正是 v62 实测把人物肤色带走的三个载体之一（SKILL §6.7：除非它真是
+                #   本镜首帧）。作者自己写了标注照样照用，一个字不改。
+                label = (" (%s)" % note) if note else (
+                    "" if (replay_in or 0.0) > 0 else
+                    " ([Shot %d] first frame)" % (hits[0] if hits else 1))
+            else:
+                label = ""
             items.append((tok, label,
                           desc if "fully_preserved" in desc.lower()
                           else "fully_preserved - " + desc))
@@ -2960,6 +3072,11 @@ def _seg_retention(globals_fields, detail, lang=None):
             if not desc:
                 desc = (generic_scene if is_scene
                         else ((generic_pic % sub) if sub else generic_pic_plain))
+            # ★ 2026-12-13：作者写了场景行，**不等于**他锁住了肤色 —— 实测 v7 的
+            #   场景行只谈布景与光位，肤色分界一个字没有，于是整镜跟着烛光走。
+            #   这里只做加法（见 :func:`_with_skin_boundary`），作者原话不改。
+            if is_scene:
+                desc = _with_skin_boundary(desc)
             items.append((tok, "", desc if "fully_preserved" in desc.lower()
                           else "fully_preserved - " + desc))
     # 统一按 Subject → Picture、各自编号升序排（交付样本的顺序），
@@ -3004,7 +3121,7 @@ def _shot_seg_body(globals_fields, detail, a, b, idx, total, music="", hard=Fals
             value = (soundscape if soundscape is not None
                      else (globals_fields.get(name) or "").strip())
         elif name == "retention_analysis":
-            value = _seg_retention(globals_fields, detail)
+            value = _seg_retention(globals_fields, detail, replay_in=replay_in)
         elif name == "summary":
             base = (globals_fields.get("summary") or "").strip()
             # ★ 剧本常常自己写了任务标签（有的还写成孤零零一行）。这里先剥掉
@@ -3059,73 +3176,30 @@ def _shot_seg_body(globals_fields, detail, a, b, idx, total, music="", hard=Fals
     return "\n\n".join(parts)
 
 
-def _shot_script_plans(raw, max_new=MAX_NEW_SECONDS):
+def _shot_script_plans(raw, default_duration=None):
     """整段式 ``[Shot N]`` 脚本 → ``([(a, b, seg_lines), ...], globals_fields)``。
 
     从 ``parse_shot_script_blocks`` 抽出来单独一份，**回写定位也要用它**：
     段号必须与解析时算出的完全一致，否则时间线编辑会写到别的段上。
-    拆段规则（顺序固定，都是通用规则，任何剧本自动生效）：
 
-    ★★ 拆段只沿镜头边界，不切进镜头内部（SKILL §0.2）
-
-    剧本里的 ``[Shot N]`` 就是 §0.2 说的**镜头表**：段边界落在镜头边界上，
-    一段可以是一个镜头，也可以是相邻几个镜头（**段数 ≠ 镜头数**），短镜头并入
-    邻段、超长镜头走兜底切开。
-
-    旧写法是进到**每个 [Shot N] 内部**再按 max_new 切碎，于是 4 个镜头的剧本
-    被切成 7 段还带 2s / 3s 碎段；为了把碎段拼回去又叠了「合并 → 均分 → 避让」
-    三层补丁 + 四轮迭代 —— 全是在补救一个**根本不该发生的切碎动作**。已整体删除。
-
-    现在四步：
-      ① ``_rebalance_shot_bounds``      边界在镜头边界 ±3s 内滑动，把一秒从长
-         的镜头让给短的邻居，使每段落回 5–11s，**段数不变**
-         （实测 10/12/13/5 → 11/11/11/7）。
-      ② ``_snap_cuts_off_dialogue``     边界不落在台词进行中，且离台词结束 ≥1.6s
-         （尾窗无台词）。
-      ③ ``_coalesce_short_segments``    滑动后仍 <5s 的向邻镜头并。
-      ④ ``_split_oversized_segments``   兜底：前三步之后仍 >11s 才在段内单切一刀
-         （正常剧本到不了）。
+    ★★ 2026-12-12（用户定的口径）：**一个 ``[Shot N]`` 就是一段，段界逐位等于脚本
+      时间码**。本函数只读不写 —— 不滑边界、不并短段、不切长段。以前这里有五步
+      改写（①±3s 滑动 ②避台词挪刀 ③短段并邻 ④超长单切 ⑤③① 跑到不动点），
+      后果是一段 5 镜的剧本解析成 7 段、段界离作者写的时间码差 3 秒 —— 段数与段界
+      是**分镜本身**，不是节点可以自由重排的预算。规范带（``MIN_NEW_SECONDS``–
+      ``MAX_NEW_SECONDS``）现在只是**建议**：越界由 ``validate_segment`` 报 issue，
+      改不改由作者在自己的剧本里改。
     """
     blocks = _shot_blocks(raw)
     if not blocks:
         return [], None
     globals_fields = _shot_global_fields(raw)
-    starts, ends = _shot_bounds(blocks)
+    starts, ends = _shot_bounds(blocks, default_duration)
     plans = []
     for (_no, _rest, lines), t_start, t_end in zip(blocks, starts, ends):
         if t_start is None or t_end is None or t_end <= t_start + 0.01:
             continue
         plans.append([float(t_start), float(t_end), list(lines)])
-    if not plans:
-        return [], globals_fields
-    # ① 滑动镜头边界，让每段新增落回 [min_new, max_new]（段数不变）
-    plans = _rebalance_shot_bounds(plans, max_new)
-    # ② 滑动后的边界可能压在台词上，挪开（§1.4 硬要求，这条一直是对的）
-    plans = _snap_cuts_off_dialogue(plans, min_part=SNAP_MIN_PART)
-    # ③ 仍有 < min_new 的（镜头本身就短）向邻镜头并 —— 只在这里合并，不再
-    #    事后均分。合并后若又超长，交给下面的兜底单切一刀。
-    plans = _coalesce_short_segments(plans, max_new)
-    # ④ 兜底：滑动 + 避让 + 合并之后还是 > max_new（镜头表极端不均），才在
-    #    段内按自然切点切一刀。正常剧本到不了这一步。
-    plans = _split_oversized_segments(plans, max_new)
-    # ⑤ ★ 2026-09-27 收尾闸门：再并一次过短段 + 再滑一次边界，直到**全部合规**。
-    #    为什么必须有这一步：①–④ 各自只在**自己的假设**下成立，前一步的"修复"
-    #    可能给后一步造出新违规 —— 实测（本机真渲染）：
-    #      ① 已给出合规的 [0,11][11,22][22,38][38,45]；
-    #      ② 为了避台词把边界推到 26，把 9.4s 撑成 13.4s、把末段挤成 4.3s；
-    #      ③ 只处理 <min_new 的合并，超长的它不管；
-    #      ④ 切开了超长的 [11,26]，但 [26,39.1] 因台词占 68% 跨度而切不动；
-    #    最终 4.3s 的过短段**一路带进渲染**（H3 上退化成近乎静止镜头），
-    #    13.1s 的超限段则带着"尾窗含台词 → 下一段回放成重复语音"进渲染。
-    #    ⑤ 在出口处把「并短 → 滑边界 → 再避台词」跑到不动点，并对**无法修复**
-    #    的残留违规给出明确 issue（而不是静默带过）。
-    for _ in range(4):
-        before = [(a, b) for a, b, _ in plans]
-        plans = _coalesce_short_segments(plans, max_new)
-        plans = _rebalance_shot_bounds(plans, max_new)
-        after = [(a, b) for a, b, _ in plans]
-        if after == before:
-            break
     return plans, globals_fields
 
 
@@ -3143,7 +3217,7 @@ def _shot_line_key(line):
     return _MD_SHOT_PREFIX_RE.sub("", str(line).strip())
 
 
-def shot_script_segment_ranges(text, max_new=MAX_NEW_SECONDS):
+def shot_script_segment_ranges(text):
     """整段式 ``[Shot N]`` 脚本 → 每段在**原文**里的行区间 ``[(start, end), ...]``。
 
     段号与 ``parse_shot_script_blocks`` 的 ``S01…`` 一一对应，``end`` 为开区间。
@@ -3151,14 +3225,14 @@ def shot_script_segment_ranges(text, max_new=MAX_NEW_SECONDS):
     没有段标题，只能靠**行区间**定位。
 
     ★ 为什么能对回去：``_shot_blocks`` 收集的正文行是原文 ``detailed_description``
-      区的一个**有序子序列**，而 ``_rebucket`` / 合并 / 兜底切分都只做"分区"，
-      不重排、不丢行 —— 所以把每段的 ``seg_lines`` 展平后，用双指针按顺序扫一遍
-      原文即可拿回行号（重复行也不会错位）。
+      区的一个**有序子序列**，而 2026-12-12 起每段就是原样一个 ``[Shot N]`` 块 ——
+      不滑边界、不并段、不切段，所以把每段的 ``seg_lines`` 展平后，用双指针按顺序
+      扫一遍原文即可拿回行号（重复行也不会错位）。
       对不回去（原文被外部改过）就返回 ``[]``，宁可让前端退回"只读兜底"，
       也不能瞎写。
     """
     raw = str(text or "")
-    plans, _ = _shot_script_plans(raw, max_new)
+    plans, _ = _shot_script_plans(raw)
     if not plans:
         return []
     lines = raw.split("\n")
@@ -3190,8 +3264,11 @@ def shot_script_segment_ranges(text, max_new=MAX_NEW_SECONDS):
     return ranges
 
 
-def parse_shot_script_blocks(text, fallback_lang=None, max_new=MAX_NEW_SECONDS):
+def parse_shot_script_blocks(text, fallback_lang=None, default_duration=None):
     """[Shot N] 分镜脚本 → ``[(id, dur_spec, lang, body, replay_in), ...]``。
+
+    **一段 = 一个 ``[Shot N]``**（2026-12-12 起，见 ``_shot_script_plans``）：
+    段数、段界、每段装哪些行都由剧本写死，解析器只做搬运。
 
     与 ``_split_segments`` 同构，``_build_segment`` / ``_auto_fix`` /
     ``validate_segment`` 全部原样复用。没有 [Shot N] 时返回 ``[]``，让调用
@@ -3203,13 +3280,14 @@ def parse_shot_script_blocks(text, fallback_lang=None, max_new=MAX_NEW_SECONDS):
     * ``replay_in`` — 段**首**回放上一段结尾的长度。首段没有上一段可回放
       所以是 0；其余各段（含末段）都是 1.6 秒。它决定段内时间码往哪搬、
       要不要补回放句、以及「回放区里不许有新台词」这条校验。
-    * ``tail_out``  — 本段**尾**部留给下一段当锚点的长度。末段没有下一段
-      所以是 0；其余各段（含首段）都是 1.6 秒 —— 首段也要留，否则 Director
-      渲 seg_01 时不写 tail 文件，seg_02 拿不到 start_anchor，只能把第一张
-      参考图当第一帧渲染（表现：分镜 2 开头先闪 1 秒参考图原图）。
+    * ``tail_out``  — 本段**尾**部留给下一段当锚点的长度，由下游
+      ``segment_windows`` 按同一口径算（末段是 0）。这里**不再**算它：段标题
+      与生成时长只吃 ``replay_in`` —— 以前首段在这里多加了一个 tail_out，
+      等于让模型凭空多编 1.6 秒剧本外的内容（成片表现为首段结尾突然冒出
+      剧本里没有的动作或声音）。
     """
     raw = str(text or "")
-    plans, globals_fields = _shot_script_plans(raw, max_new)
+    plans, globals_fields = _shot_script_plans(raw, default_duration)
     if not plans:
         return [], []
     lang = fallback_lang or _infer_lang(raw)
@@ -3217,11 +3295,9 @@ def parse_shot_script_blocks(text, fallback_lang=None, max_new=MAX_NEW_SECONDS):
     total = len(plans)
     out = []
     speaker_notes = []
-    carry = []          # 上一段尾窗里截下的「下一镜开头」，原样交给本段
     for index, (a, b, seg_lines) in enumerate(plans):
         new = round(b - a, 3)
         is_first = index == 0
-        is_last = index == total - 1
         # ★★ 2026-09-27：这里必须用 ``grid_seconds(HANDOFF_SECONDS)``（= 1.625，
         #   39 帧），**不能**用名义值 ``HANDOFF_SECONDS``（= 1.6，38 帧）。
         #   1.6s 不在 H3 的 17k+5 网格上；下游 ``_shot_plan`` 按 ``guide_length_up``
@@ -3232,18 +3308,13 @@ def parse_shot_script_blocks(text, fallback_lang=None, max_new=MAX_NEW_SECONDS):
         #   PACK 路径（``_build_segment``）早已走 ``grid_seconds``，本函数是
         #   整段式（shot-script）路径，之前漏了。
         replay_in = 0.0 if is_first else grid_seconds(HANDOFF_SECONDS)
-        tail_out = 0.0 if is_last else grid_seconds(HANDOFF_SECONDS)
         hard = bool(re.search(r"HARD\s*CUT", "\n".join(seg_lines), re.I))
         if hard:
-            replay_in = tail_out = 0.0
-        # 生成时长 = 新增 + 段首回放。**尾部锚点 tail_out 不额外占生成时长**：
+            replay_in = 0.0
+        # 生成时长 = 新增 + 段首回放。**尾部锚点不额外占生成时长**：
         # 它就是本段新增内容最后那 1.6 秒（规范 1.4 要求这段无台词），渲完从
-        # 结果里切出来给下一段当锚点即可。以前首段在这里多加了一个 tail_out，
-        # 等于让模型凭空多编 1.6 秒剧本外的内容 —— 成片表现为首段结尾突然
-        # 冒出剧本里没有的动作或声音。
+        # 结果里切出来给下一段当锚点即可。
         gen = round(new + replay_in, 3)
-        # tail_out 仍然算出来：HARD CUT 判定和段标题语义都还用得上，只是不再
-        # 加进生成时长。
         extra = gen - new
         # 规范 0.1 段标题固定写法「新增+1.6=生成」：重叠固定 1.6 秒，写成
         # 1.600 既不合规也难读，用 %g 去掉多余的零。
@@ -3252,68 +3323,16 @@ def parse_shot_script_blocks(text, fallback_lang=None, max_new=MAX_NEW_SECONDS):
         # 段内镜头重新编号：段是整片的一小截，编号从 1 起（见 _renumber_shots）。
         # 接续段把 [Shot 1] 让给段首那 1.6 秒回放镜，正文镜头从 2 起。
         start_no = 2 if replay_in > 0 else 1
-        # 滑动边界会把镜头标题行留在上一段（标题行的时间码 = 镜头起点，边界滑
-        # 过它之后它就归了前一段）。本段剩下的内容于是**没有一个 [Shot] 标记**，
-        # 取景纪律无处附着、retention 也没法标 appears in。补一个，写明是承接。
-        work_lines = list(carry) + list(seg_lines)
-        carry = []
-        if work_lines and not any(_SHOT_HEAD_RE.match(x) for x in work_lines):
-            marker = ("[Shot %d] (continuing the shot carried over from the "
-                      "preceding take)")
-            work_lines = [marker % start_no] + work_lines
-        # ---- 尾窗里的「下一镜开头」交给下一段（2026-09-27 实测修复）----------
-        # 边界滑动（`_rebalance_shot_bounds` 把 10.0 滑到 11.0）会把**下一镜**的
-        # `[Shot N]` 头连同它的整段正文留在本段里，而镜头起点正好落在本段的
-        # 最后 1.6 秒（尾窗）内。两层后果：
-        #
-        #   1. 规范 §1.4：尾窗会被下一段原样回放，里面有切点＝接缝处重演一次
-        #      切镜（`validate_segment` 早就报这条 issue，但历来只报不改）。
-        #   2. ★ 更隐蔽的一层，也是「前 6s 乱说话、没和剧本对应」的真凶：
-        #      镜头头后面的正文常常**引用上一镜的台词**。本机实测段 1 的
-        #      `[Shot 2]` 正文里就写着 `still frozen in shock from How are you
-        #      different from Cao Zhirong?` —— 同一段提示词里于是出现了**第二处**
-        #      这句台词的文本，而且压在段尾。模型被往「把这句提前说」的方向拉：
-        #      两次独立渲染都是第二句 2~7s 就说了（剧本写 7.2~8.7s）、第一句被
-        #      挤到 6~12s（剧本写 1.2~6.0s），段 1 里还出现 2 个镜头头。
-        #
-        # 处置与 issue 里的原建议一致：「把那个镜头挪到下一段开头当新内容」。
-        # 下一段的 `_retime_line` 会把段外时间码 clamp 到段首（＝回放窗结束的
-        # 那一刻），所以搬过去正好落在回放窗**之后**，规范 §1.4 两头都满足，
-        # 而且一个字都不丢（下一段的桶里本来就没有这一行）。
-        # 两条护栏：被搬的部分含台词块就放弃（绝不静默吃掉台词）；末段没有
-        # 「下一段」可交，也留着不动。
-        #
-        # ★ 判据与校验器**共用同一套**（`_SHOT_HEAD_RE` / `_CUT_VERB_RE`，与
-        #   `_cut_times_in` 逐字一致）：镜头标题本身就是切点，此外还有散文写法
-        #   （``At 00:21.000 … cuts to``、``11.6 切 <Subject 1>``）。只用标题判据
-        #   会漏掉后者 —— 实测段 2 的尾窗里就有一个散文切点（最早 11.600s），
-        #   改完仍是 issue。共用判据之后，"修复动作"与"校验口径"天然同源：
-        #   搬完每个段尾窗与回放区都不再有任何切点。
-        if not is_last:
-            # 尾窗宽度 = 一个回放窗，取 ``grid_seconds``（= 1.625）与 ``replay_in``
-            # 同源；用名义 1.6 会让尾窗比真实回放窗短 1 帧，最后一个被回放的
-            # 帧里可能仍留着切点/台词 → 接缝处「重复语音」。
-            tail_start = b - grid_seconds(HANDOFF_SECONDS)
-            cut_at = None
-            for k in range(1, len(work_lines)):
-                line = work_lines[k]
-                if not (_SHOT_HEAD_RE.search(line) or _CUT_VERB_RE.search(line)):
-                    continue
-                codes = _timecodes(line)
-                if codes and codes[0] >= tail_start - 1e-6:
-                    cut_at = k
-                    break
-            if cut_at is not None and any("<d>" in x for x in work_lines[cut_at:]):
-                cut_at = None
-            if cut_at is not None:
-                carry = work_lines[cut_at:]
-                moved = len(carry)
-                work_lines = work_lines[:cut_at]
-                speaker_notes.append(
-                    "尾窗（%gs 之后）里的切点已挪给下一段（%d 行）：留在本段会让"
-                    "回放在接缝处重演一次切镜，而该镜正文里对上一句台词的引用会"
-                    "在同一段里造成第二处台词文本，把模型往「提前说这句」的方向拉"
-                    % (round(tail_start, 3), moved))
+        # ★ 2026-12-12（段数守恒）：这里原来还有两个**改分镜**的动作，已整体删除 ——
+        #   它们都是「边界滑动之后」才产生的并发症的补救：
+        #     · 段里没有镜头头时补一句 ``[Shot N] (continuing …)``：滑动把镜头标题
+        #       留在上一段才会发生；一镜一段以后段里第一行就是它自己的镜头头。
+        #     · 把尾窗（最后 1.625s）里的切点整块搬给下一段：滑动把下一镜的头拽进
+        #       本段尾窗才会发生。搬行 = 改分镜，节点不许做。
+        #   尾窗里**本来就有**切点（作者把切点写在段尾）是剧本问题：
+        #   ``validate_segment`` 与 ``director.cut_plan_preflight`` 各自报一条，
+        #   只报不改。
+        work_lines = list(seg_lines)
         detail = "\n".join(_retime_line(x, a, b, replay_in)
                            for x in _renumber_shots(work_lines, start_no)).strip()
         if replay_in > 0:
@@ -3344,9 +3363,18 @@ def parse_shot_script_blocks(text, fallback_lang=None, max_new=MAX_NEW_SECONDS):
         # non_diegetic_music 全链同一份 MUSIC block（SKILL §1.5 / §4），不按段切。
         # 风格词从全片配乐概述里取（"Music bed = Peking-opera percussion" →
         # "Peking-opera percussion"）。
-        music = build_music_block(
-            style=_music_style_from_text(
-                globals_fields.get("non_diegetic_music")))
+        #
+        # ★ 2026-12-09：**只有作者自己写了配乐内容时才在这里套 block**。
+        #   以前是无条件套 —— 于是一份写着 ``non_diegetic_music: N/A`` 的整段式
+        #   脚本，渲出来凭空多一条 ambient 配乐床，与 SKILL §1.5「N/A = 不启用」
+        #   正好相反。写 N/A 时留空，由 ``_auto_fix`` 按配乐判据决定要不要启用
+        #   （命中音乐词/拟音词/剧情需要 → 那时才换成 block）。
+        _music_src = str(globals_fields.get("non_diegetic_music") or "").strip()
+        _music_declared = bool(_music_src) and not re.search(
+            r"^\s*(?:N\s*/?\s*A|none|no\s+music|无配乐|无)\s*[.。]?\s*$",
+            _music_src, re.I)
+        music = (build_music_block(style=_music_style_from_text(_music_src))
+                 if _music_declared else "")
         soundscape = _split_music_lines(
             globals_fields.get("overall_soundscape"), a, b, replay_in)
         # 台词编号推断的留痕（见 _tag_speakers 的 notes 注释）：静默补全等于
@@ -3599,7 +3627,7 @@ def _build_segment(seg_id, dur_spec, lang, body, default_duration, is_first,
     #   （网格帧 − 回放帧）。这样「提示词时间轴 = shots.json = 实际生成帧数」
     #   三者同源；``_auto_fix`` 再把段末时间码延长到真实终点，模型于是拿到
     #   一段**被完整指定**的时间轴，没有空白可以即兴。
-    #   ``chain_seconds`` 与渲染层 ``common.chain_length`` 是同一算法（见其
+    #   ``chain_seconds`` 与渲染层 ``core.grid.chain_length`` 是同一算法（见其
     #   docstring），所以这里算出来的帧数与 ``_shot_plan`` 逐帧一致。
     #
     # ★ 2026-10-18：这里由 ``grid_seconds`` 换成 ``chain_seconds`` —— 段长要
@@ -3607,12 +3635,21 @@ def _build_segment(seg_id, dur_spec, lang, body, default_duration, is_first,
     #   8.3 ms 并逐段累积。代价是单段最多多 50 帧（2.08s，原为 16 帧），
     #   但这 50 帧是**同口径**算出来后写进时间码的，是被完整指定的时间，
     #   不是模型即兴的空白 —— 那才是"乱说话"的来源。
+    #
+    # ★ 吸附**之前**的 ``new`` 是段标题里作者写的那个数字（10.6 / 5.2 / 11…），
+    #   头部「Total duration」就是照着它加总的。吸附之后它和 ``new_seconds``
+    #   分家，所以这里留一份：``header_declared_drift`` 要比的是"作者的算术对不对"，
+    #   拿网格后的去比，每一个写法正确的 PACK 都会被判成长度不符（第 5 轮 F7）。
+    nominal_new = round(float(new), 3)
     gen = round(chain_seconds(gen), 3)
     new = round(gen - replay_in, 3)
     seg = {
         "id": seg_id,
         "lang": lang,
         "new_seconds": new,
+        # 段标题名义新增秒数（网格吸附前）。只给头部声明比对用，**不下发**：
+        # 前端拿到的是 ``new_seconds``，那才是成片真正贡献的时长。
+        "new_seconds_nominal": nominal_new,
         "handoff_seconds": handoff,
         "replay_in": replay_in,
         "gen_seconds": gen,
@@ -3658,6 +3695,255 @@ def _picture_slots(fields):
                      if isinstance(v, str))
     slots = {int(n) for n in _PIC_RE.findall(live)}
     return sorted(slots)
+
+
+_PIC_TOKEN_RE = re.compile(r"<\s*Picture\s*(\d+)\s*>", re.I)
+_SUBJ_TOKEN_RE = re.compile(r"<\s*Subject\s*(\d+)\s*>|Subject\s*(\d+)", re.I)
+# 与 ``_seg_retention`` 里 ``pic_meta`` 的判据**同一份**（都走 :func:`_picture_role`）：
+# 两处口径必须一致，否则「节点自己生成的保留声明」和「这里报给用户的角色表」会各说各话。
+_SCENE_ROLE_RE = re.compile(r"场景|背景|scene|background", re.I)
+# ★ 2026-12-13：真实剧本写场景声明时**常常不出现 scene/background 这两个词** ——
+#   「<Picture 3> is the reference image for the candlelit room of the old
+#   pleasure house.」按旧判据既不是人物也不是场景，于是：光/色对账
+#   （``colour_authority_notes``）对它静默、场景兜底句不生效、角色表报"未声明"。
+#   补的是**地点名词**，但必须同时满足三条才认：这一句是声明句（reference image /
+#   参考图）、句里没有 ``Subject N``、句里有地点名词 —— 人物声明句里出现
+#   "the man standing in the room" 不会因此被误判成场景（见 test_v63）。
+_SCENE_DECL_RE = re.compile(
+    r"reference\s+(?:image|picture|photo)|ref\s+image|参考图|参考图像", re.I)
+_SCENE_PLACE_RE = re.compile(
+    r"\b(?:room|bedroom|chamber|hall|corridor|hallway|street|alley|courtyard|"
+    r"kitchen|interior|exterior|environment|location|setting|backdrop|house|"
+    r"palace|temple|shop|market|tavern|inn|garden|forest|field|mountain|"
+    r"beach|river|lake|sea|city|town|village|office|hospital|school|classroom)\b"
+    r"|房间|卧室|内景|外景|环境|地点|场所|布景|房子|庭院|大殿|寺庙|店铺|集市|"
+    r"客栈|花园|森林|田野|海滩|河流|湖泊|城市|村庄|办公室|医院|学校|教室", re.I)
+
+
+def _picture_role(chunk):
+    """一句（或一行）里那张 ``<Picture N>`` 的角色 → ``(锁的 Subject 号, 是不是场景)``。
+
+    **唯一口径**：``picture_roles``（按句扫）与 ``_seg_retention`` 的 ``pic_meta``
+    （按行兜底）都调这里 —— 角色判据一旦有两份，就会出现「报告说它是场景、节点
+    却按人物处理」这种各说各话的账。
+    """
+    subject = _SUBJ_TOKEN_RE.search(chunk)
+    scene = bool(_SCENE_ROLE_RE.search(chunk)) or (
+        subject is None and bool(_SCENE_DECL_RE.search(chunk))
+        and bool(_SCENE_PLACE_RE.search(chunk)))
+    return ((subject.group(1) or subject.group(2)) if subject else None, scene)
+# 一句里出现多个 ``<Picture N>`` 就无法判断这句在描述哪一张（"…the one worn in
+# <Picture 2>… fastened the way <Picture 2> is fastened…"），直接跳过。真正的角色
+# 声明句每句只带一个编号。
+# 逗号也算句界：中文声明常写成「<Picture 3> 是场景参考图，<Picture 1> 是人物参考。」
+# 一整句里带两个编号，不切开就一条都认不出来。切开后的碎片只可能是"纯提及"，
+# 而纯提及（既无 Subject 也非场景）永远不会覆盖已有声明 —— 所以放宽句界是安全的。
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.。;；!?！？,，\n])")
+
+
+def picture_roles(text):
+    """``<Picture N>`` → 剧本给它声明的**角色**，用于和实际接进来的图对账。
+
+    返回 ``{N: {"subject": "1"|None, "scene": bool}}``；剧本里没声明的编号不出现。
+
+    ★ 为什么要单独抽出来（2026-12-04 实测，成片"模模糊糊 + 光线不稳定"排查）：
+      PACK 里白纸黑字写着
+
+          <Picture 1> is the reference image for Subject 1.
+          <Picture 3> is the reference image for the ancient bedroom scene.
+          <Picture 4> is the reference image for Subject 3.
+
+      而实际接线是「槽 3 = 白底人物四视图、槽 4 = 卧室场景」—— **3 和 4 接反了**。
+      后果是双向的：剧本那句 "all light and colour follow <Picture 3>" 让模型
+      去follow一张**纯白背景棚拍人物图**的光（成片光线不稳、忽明忽暗的直接来源），
+      同时唯一一张全分辨率的场景图被当成"路人甲的脸"。而节点此前**一个字都不报**：
+      ``reconcile`` 只对账"槽位接没接"，不对账"接的是不是剧本说的那张"；
+      ``ref_classify`` 的 ``mode:"auto"`` 是空实现（``slot_labels`` 只读
+      ``kind`` / ``name``，从不看 ``mode``）。
+
+    判据与 ``_seg_retention`` 里的 ``pic_meta`` 共用 :func:`_picture_role`（同一份
+    关键词 + 声明句判据），区别只在**粒度**：那边按行扫，这里按句扫 —— 因为本剧本
+    把四条声明写在了**同一行**里，按行扫只能认出第一条。
+
+    只读：不动 ``segments``、不动 ``meta``、不参与任何张量与缓存键。
+    """
+    roles = {}
+    if not text:
+        return roles
+    for chunk in _SENTENCE_SPLIT_RE.split(str(text)):
+        pics = _PIC_TOKEN_RE.findall(chunk)
+        if len(pics) != 1:
+            continue
+        num = pics[0]
+        subject, scene = _picture_role(chunk)
+        role = {"subject": subject, "scene": scene}
+        # 同一编号会在多处出现（声明句、保留声明、正文引用）。信息量大的那份赢：
+        # 「知道它锁哪个 Subject」或「知道它是场景」都强过「只知道它被提到过」。
+        # 纯提及（subject=None 且 scene=False）永远不覆盖已有记录。
+        known = roles.get(num)
+        if known is None:
+            roles[num] = role
+            continue
+        if (role["subject"] is not None or role["scene"]) and not (
+                known["subject"] is not None or known["scene"]):
+            roles[num] = role
+    return roles
+
+
+# ---------------------------------------------------------------------------
+# 光 / 色解释权对账（2026-12-12）
+# ---------------------------------------------------------------------------
+# 句界**不切逗号**：颜色词与它指向的 ``<Picture N>`` 常隔着两三个逗号
+# （"the room, its furniture, its candlelight and its colour are taken from
+#  <Picture 5> alone"）；按逗号切开就只剩最后那一片，反过来还会漏掉
+# "the light is warm, as in <Picture 5>"。
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[.。;；!?！？\n])")
+# 颜色词（这句在谈光/色）与授权动词（这句把光/色交给某张图）**必须同时命中**。
+# 只看颜色词会把本包自己的兜底句也报出来 —— "the colour grade of this picture
+# applies to the set only" 是**限制**而不是授权。
+_COLOUR_WORD_RE = re.compile(
+    r"\blight(?:ing)?\b|\blit\b|\billuminat\w*|\bcolou?r\w*|\bexposure\b|"
+    r"\bwhite\s+balance\b|\btint\w*|光线|光照|光位|色温|色彩|色调|调色|曝光|白平衡",
+    re.I)
+_COLOUR_DELEGATE_RE = re.compile(
+    r"\bfollow(?:s|ed|ing)?\b|\btaken\s+from\b|\bcomes?\s+from\b|"
+    r"\bderived\s+from\b|\bdriven\s+by\b|\bbased\s+on\b|\baccording\s+to\b|"
+    r"\bas\s+in\b|\bmatch(?:es|ed|ing)?\b|\bsame\s+as\b|"
+    r"跟随|跟着|取自|来自|依据|按照|参照|源自", re.I)
+_SKIN_WORD_RE = re.compile(r"\bskin\b|\bcomplexion\b|\bmake-?up\b|肤|妆", re.I)
+_FIRST_FRAME_RE = re.compile(
+    r"<\s*Picture\s*(\d+)\s*>\s*\([^)]*first\s+frame[^)]*\)", re.I)
+
+
+def _quote_clause(clause, anchor=None, limit=140):
+    """把命中的那句压成一行；给了 ``anchor`` 就以它为中心开窗。
+
+    句首 140 字里往往根本看不到"跟着 <Picture 5>"那半句 —— 授权动词在句尾，
+    证据必须落在引文里，否则报了也复核不了。
+    """
+    raw = str(clause or "")
+    if anchor is None or len(raw) <= limit:
+        flat = " ".join(raw.split())
+        return flat if len(flat) <= limit else flat[:limit - 1] + "…"
+    start = max(0, int(anchor) - limit // 2)
+    flat = " ".join(raw[start:start + limit].split())
+    return ("…" if start > 0 else "") + flat + (
+        "…" if start + limit < len(raw) else "")
+
+
+def colour_authority_notes(text, roles=None, canvas=None, picture_sizes=None):
+    """剧本把整镜的「光 / 色」解释权交给了某张参考图 → 报一条（**只读**）。
+
+    ★ 2026-12-12 实测（曹贼的性价比v7，成片「人物受环境严重影响、原肤色失真」）：
+      剧里有三处文字把整镜的光与色指向了**场景图** ``<Picture 5>``：
+
+      1. summary：    "…skin and cloth left as they are, all light and colour
+                       following <Picture 5>."
+      2. definitions："<Picture 5> is the reference image for the ancient bedroom
+                       scene, and the room, its furniture, its candlelight and
+                       its colour are taken from <Picture 5> alone."
+      3. **节点自己加的** ``([Shot 1] first frame)`` 标注 —— 等于告诉模型这张图
+         就是本镜首帧，整镜曝光与色彩都从它起算。
+
+      H3 的参考图注入是**平铺的**（``engine._reference_conditioning`` 把它们压成
+      ``ref_image_0..n``，没有角色、没有权重），所以"场景图说了算"这句在模型那里
+      没有对手。量出来（``<Picture 1>`` = 人物四视图 cell 0 vs 成片 6.5 s 那帧，
+      手挑同位置皮肤块）：R/G 1.52 → 1.76–1.80、G/B 1.35 → 1.44–1.56、Lab 色度
+      19.8–29.4 → 29.8–32.6，而 L 只掉 2–4 —— 肤色的色偏被拽向房间的琥珀色
+      （墙面 R/G 1.84）。**是调色被带走，不是变暗。**
+
+    本函数只报、不改：改剧本是作者的事（规范句式见 SKILL §6.7），节点不替作者
+    创作。返回可直接进导演节点 ``warnings`` 的中文文案列表；没有命中就返回 ``[]``。
+
+    ``roles`` 用 :func:`picture_roles` 的结果（导演节点从 PACK 的 ``ref_roles``
+    传进来）；不给就按本段文本现算一份。``canvas`` / ``picture_sizes``（都是
+    ``(宽, 高)``）只在核对「首帧标注与画布比例」时用，缺了就跳过那一条。
+    """
+    body = str(text or "")
+    if not body.strip():
+        return []
+    if not isinstance(roles, dict) or not roles:
+        roles = picture_roles(body)
+
+    notes, seen = [], set()
+    for clause in _CLAUSE_SPLIT_RE.split(body):
+        clause = clause.strip()
+        if not clause:
+            continue
+        pics = [(m.group(1), m.start()) for m in _PIC_TOKEN_RE.finditer(clause)]
+        if not pics:
+            continue
+        word = _COLOUR_WORD_RE.search(clause)
+        dele = _COLOUR_DELEGATE_RE.search(clause)
+        if not (word and dele):
+            continue
+        # 授权对象 = 离授权动词最近的那张图（一句里出现多张时靠这个判）。
+        num = min(pics, key=lambda p: abs(p[1] - dele.start()))[0]
+        role = roles.get(num)
+        if not isinstance(role, dict):
+            continue
+        is_scene = bool(role.get("scene"))
+        is_person = role.get("subject") is not None
+        if not (is_scene or is_person):
+            continue
+        key = ("colour", num, clause)
+        if key in seen:
+            continue
+        seen.add(key)
+        quote = _quote_clause(clause, anchor=dele.start())
+        if is_scene:
+            notes.append(
+                "剧本把整镜的「光/色」交给了场景图 <Picture %s>：「%s」。H3 的参考图"
+                "是平铺注入的（没有角色、没有权重），这句等于让整镜的曝光与色温从"
+                "这张场景图起算 —— 实测人物肤色会被染成场景色。改法：把这句限定成"
+                "「光位与场景色只管布景与空间，人物肤色、妆面与服装颜色只跟各自的"
+                "人物参考图」。" % (num, quote))
+        else:
+            notes.append(
+                "剧本把整镜的「光/色」交给了人物参考图 <Picture %s>：「%s」。定妆照的"
+                "光是棚拍光，整镜跟它会光线不稳、忽明忽暗。改法：光/色交给场景图，"
+                "这张只管人物外观（脸、肤质、服装）。" % (num, quote))
+        if _SKIN_WORD_RE.search(clause):
+            notes.append(
+                "上一条那句里同时写了肤色/妆面「保持原样」—— 与「光/色跟着 %s」直接"
+                "打架，实测模型按颜色那条走。两条必须合并成一句：光色只管布景，肤色"
+                "只跟人物参考图。" % ("<Picture %s>" % num))
+
+    sizes = {}
+    for key_, val in (picture_sizes or {}).items():
+        try:
+            sizes[int(key_)] = (int(val[0]), int(val[1]))
+        except (TypeError, ValueError, IndexError):
+            continue
+    for m in _FIRST_FRAME_RE.finditer(body):
+        num = m.group(1)
+        role = roles.get(num)
+        if not (isinstance(role, dict) and role.get("scene")):
+            continue
+        if ("first_frame", num) in seen:
+            continue
+        seen.add(("first_frame", num))
+        notes.append(
+            "场景图 <Picture %s> 被标成「first frame」：这等于告诉模型「这张图就是本"
+            "镜首帧」，整镜的曝光与色彩都从它起算，人物肤色会被带成场景色。这个标注"
+            "可能是本包按官方样例自动补的，也可能是你自己写的；不想让它压过人物参考"
+            "图，就把这一行改成 `<Picture %s> (scene reference): …`，节点会照用你的，"
+            "不再覆盖。" % (num, num))
+        size, box = sizes.get(int(num) if str(num).isdigit() else -1), canvas
+        if not size or not box:
+            continue
+        w, h = size
+        cw, ch = box
+        if w <= 0 or h <= 0 or cw <= 0 or ch <= 0:
+            continue
+        if abs((w / h) / (cw / ch) - 1.0) <= 0.08:
+            continue
+        notes.append(
+            "场景图 <Picture %s> 被标成首帧，但它实际是 %d×%d（%.2f:1），本镜画布是 "
+            "%d×%d（%.2f:1）—— 首帧是逐像素定死的，比例对不上时模型只能裁切或拉伸，"
+            "整镜的色彩与曝光更容易被这张图带走。给场景图换一张与画布同比例的图，或"
+            "按上一条去掉「首帧」标注。" % (num, w, h, w / h, cw, ch, cw / ch))
+    return notes
 
 
 def pack_header(meta, segments=None):
@@ -3711,6 +3997,91 @@ def pack_header(meta, segments=None):
     }
 
 
+def _declared_seconds(text):
+    """从头部的时长声明里取**第一个**时长写法，后面的括注一律忽略。
+
+    实测 PACK（本机那条真链）：
+        ``Total duration / 总时长 : 00:45 (sum of new content; 1.6s replay per
+        join is overlap, not counted)``
+    ``_parse_duration_text`` 是**整串**匹配（``^…$``），带括注就返回 None —— 于是
+    「头部声明 vs 段标题」这条判据对真实剧本完全失明：头部写了 45s，节点却连读都
+    读不出来，作者算错账时也一声不响。
+
+    ★ 为什么只改这里、不改 ``_parse_duration_text``：那个函数同时喂
+      ``pack_header["total_duration_s"]``。把它改成"能读括注"会让这个值从 None 变成
+      45.0，于是交付 PACK 文本与前端时间线都改按**声明值**画 —— 而片子的真实刻度
+      是段表那条。读得出声明 ≠ 拿声明当事实，两件事必须分开。
+    """
+    match = re.match(r"\s*(\d{1,2}:\d{2}(?:\.\d+)?|\d+(?:\.\d+)?)",
+                     str(text or ""))
+    return _parse_duration_text(match.group(1)) if match else None
+
+
+def header_declared_drift(meta, segments, tol=0.5):
+    """PACK 头部**声明**的总时长/段数与段标题写的时长对不上 → 报，不许静默。
+
+    为什么单独一条判据：头部那两行是给人看的承诺，段表才是机器执行的计划。
+    ``pack_header`` 在头部缺字段时会用段表**反推**（shot-script 布局全靠反推），
+    反推值天然自洽、查不出问题，所以这里只读 ``meta`` 里的**原始声明文本**。
+
+    ★ 比的是**名义值**（``new_seconds_nominal``，段标题里那个数字），不是网格吸附
+      后的 ``new_seconds``。第 5 轮实测把这条判据写成假阳性：本机真链那份稿子
+      头部 00:45 = 10.6+5.2+11+10.8+7.4，作者一个数都没算错，而吸附后的合计是
+      52.625s —— 于是每个**写法正确**的 PACK 都收到一条「改头部或调分镜」，用户
+      只能忽略它。吸附带来的零头不是作者的错，它已经写在解析报告
+      （「总时长 X（新增） / Y（生成）」）和 Director 的「合计 … 新增 … 成片 …」
+      里，那里才是说这句话的地方。
+
+    该报的形态是作者自己的账对不上：头部写一个数，逐段标题加起来是另一个数
+    （漏加一段、改完段长忘了改头部），或头部段数 6、实际只贴了 5 段。
+
+    ``tol`` 默认 0.5s（24fps 下 12 帧）：``x.x`` 写法与 ``00:NN`` 取整的零头不该
+    刷屏，真·对不上（秒级）才报。段数是整数比对，零容差。
+    """
+    meta = meta or {}
+    segs = list(segments or [])
+    if not segs:
+        return []
+    out = []
+
+    declared_raw = ""
+    for key in ("Total duration", "总时长", "总长", "Duration", "时长"):
+        if meta.get(key):
+            declared_raw = str(meta[key]).strip()
+            break
+    declared = _declared_seconds(declared_raw)
+    if declared is not None and declared > 0:
+        nominal = round(sum(
+            float(s["new_seconds_nominal"])
+            if s.get("new_seconds_nominal") is not None
+            else float(s.get("new_seconds") or 0.0) for s in segs), 3)
+        aligned = round(sum(float(s.get("new_seconds") or 0.0) for s in segs), 3)
+        if abs(nominal - declared) > tol:
+            extra = ("（吸附到 H3 网格后合计 %.3fs，多出的 %.3fs 是网格零头，"
+                     "不是段标题写的数）" % (aligned, aligned - nominal)
+                     if abs(aligned - nominal) > 0.001 else "")
+            out.append(issue(
+                "头部声明总时长 %s（%.3fs）与逐段标题合计 %.3fs 不一致，差 %+.3fs："
+                "成片按段表走，头部只是声明。要么改头部的 Total duration / "
+                "总时长，要么把分镜时长调回承诺值 —— 按头部排期（配乐、旁白）"
+                "会整条错开。%s" % (declared_raw, declared, nominal,
+                                    nominal - declared, extra),
+                code="header_total_drift"))
+
+    count_raw = ""
+    for key in ("Segments", "段数"):
+        if meta.get(key):
+            count_raw = str(meta[key]).strip()
+            break
+    m = re.match(r"^(\d+)", count_raw)
+    if m and int(m.group(1)) != len(segs):
+        out.append(issue(
+            "头部声明 %s 段，实际解析出 %d 段：段数与声明不符通常是 PACK 少贴了"
+            "一段，或某段标题写法节点认不出来（见上面逐段结论）。"
+            % (m.group(1), len(segs)), code="header_segments_drift"))
+    return out
+
+
 PACK_SEP = "=" * 58
 PACK_TITLE = "MiniMax H3 SHOT PROMPT PACK / H3 分镜提示词包"
 PACK_END = "END OF PACK / 文件结束"
@@ -3719,9 +4090,16 @@ PACK_EN_HEADING = "ENGLISH VERSION / 英文版（本文件唯一语言版本）"
 
 
 def _fmt_mmss(seconds):
-    """``00:40`` —— PACK 头部的 Total duration 写法（不带毫秒）。"""
-    value = float(seconds or 0.0)
-    return "%02d:%02d" % (int(value // 60), int(round(value % 60)))
+    """``00:40`` —— PACK 头部的 Total duration 写法（不带毫秒）。
+
+    ★ 先四舍五入到整秒**再**拆分/秒：旧写法 ``(value // 60, round(value % 60))``
+      在 59.5 ≤ 秒 < 60 时先取整分（0）再把秒进位成 60，写出 ``00:60`` —— 而
+      ``_fmt_clock``（同文件 :1593）有进位、这里没有，同一份剧本在 PACK 头部和
+      正文时间码上给出两个对不上的总时长。
+    """
+    value = max(0.0, float(seconds or 0.0))
+    total = int(round(value))
+    return "%02d:%02d" % (total // 60, total % 60)
 
 
 def pack_dur_spec(seg):
@@ -3980,6 +4358,212 @@ def build_music_block(text="", sfx_only=False, style=None):
     return MUSIC_BLOCK_TEMPLATE.format(style=style)
 
 
+# ★★ 2026-12-12（第 33 轮）：作者自带的配乐文本自相矛盾时，必须**删句**。
+#
+# 现场证据（曹贼的性价比v3，7/7 段的 ``non_diegetic_music`` 一字不差相同）::
+#
+#     "It ducks to clearly below the voice ... **and stays silent for the entire
+#      duration of every line**"          ← 同一句里既"压低"又"静音"
+#     "It **continues only through** the replayed **1.6-second** opening"
+#     "It **stops 1.6 seconds before** the end of each shot"
+#
+# 三条求交集 ⇒ 整段唯一允许有音乐的位置是段首 1.625 s，而那正是拼接时
+# ``resolve_join_points`` 在每一处接缝裁掉的回放窗（首段除外）。算术上也对得上：
+# 交付 54.75 s = 名义 64.5 s − 6 × 1.625 s，**片头之外一秒配乐都没进成片**。
+# 听感"没有节奏"同样量得出来：成片 onset 序列的自相关峰只有 0.058（判据 0.12），
+# 高于底噪 6 dB 的最长连续段 5.25 s / 54.75 s —— 打击乐的乐器提示（``one tap per
+# phrase`` / ``a da-luo landing on the second character``）写在同一个 prompt 里，
+# 却被上面这几句整片静音取消了。
+#
+# 为什么老的守卫没生效（:5507 之前那段）：它只看 duck 句**在不在**。作者的句子
+# 正好含 "ducks to clearly below"，于是守卫判"已合规"，既不补块也不记日志 ——
+# 整轮 7 段 0 条配乐 ``_auto_fix`` 记录。按 :427 记的实测结论「模型只会执行更强的
+# 那句」，**再补一块也压不住**：两条硬约束并存，模型照旧选静音。所以摘句子。
+_MUSIC_DUCK_OK_RE = re.compile(r"ducks to clearly below|压低到明显弱于人声")
+_MUSIC_CONFLICT_RES = (
+    # "silent" 一律算矛盾，除了口型纪律里的 "inside the silent gap"（那是留白，不是禁令）
+    (re.compile(r"\bsilent\b(?![^.;]{0,24}\bgap\b)|台词(?:期间|全程)[^。；]{0,12}静音"
+                r"|完全静音|全程静音", re.I), "台词期间静音"),
+    (re.compile(r"\bstops?\b.{0,14}?\bseconds?\b.{0,24}?\bbefore\b"
+                r"|停乐|音乐停止", re.I), "段尾停乐"),
+    (re.compile(r"\bcarry no (?:music|bgm|sound)|no music, no bgm", re.I), "底噪无乐"),
+    (re.compile(r"continues? only through|only[^.;]{0,30}\breplayed[^.;]{0,20}opening",
+                re.I), "回放窗独奏"),
+    # 旧的 1.6 s / ``00:01.600`` 口径本身就是矛盾源：规范权威值是 1.625 s / 39 帧
+    # ``1.6s`` 这种缩写要和长写法一起认，否则作者随手写的缩写既不报警也不重编。
+    (re.compile(r"\b1\.6[- ]seconds?\b|\b1\.6s\b|00:01\.600", re.I), "旧 1.6s 口径"),
+)
+
+
+def music_field_conflicts(text):
+    """这段配乐文本里命中了哪几条「与 duck-不停 口径互斥」的禁令（返回标签列表）。"""
+    raw = str(text or "")
+    return [label for rx, label in _MUSIC_CONFLICT_RES if rx.search(raw)]
+
+
+def strip_music_conflicts(field):
+    """按**句**摘掉自相矛盾的静音/停乐指令，其余原文一个字节不动。
+
+    整行没有矛盾时原样吐回（不做句子重排，配乐以外的字段绝不因这个函数变形）。
+    返回 ``(剩下的文本, [(被删的句子, [命中的标签…]), …])``；全被删光时剩下空串 ——
+    调用方直接只用规范块。
+    """
+    out, dropped = [], []
+    for line in str(field or "").splitlines():
+        if not music_field_conflicts(line):
+            out.append(line)
+            continue
+        keep = []
+        for sent in _sentences(line):
+            hits = music_field_conflicts(sent)
+            if hits:
+                dropped.append((sent, hits))
+            else:
+                keep.append(sent)
+        out.append(" ".join(keep).strip())
+    return "\n".join(ln for ln in out if ln.strip()), dropped
+
+
+# ---------------------------------------------------------------------------
+# 镜头正文里的「接缝停乐」—— ``non_diegetic_music`` 之外的第二个矛盾源
+# ---------------------------------------------------------------------------
+# 上面的守卫只看配乐字段。作者真正在每个接缝写停乐的地方是 ``detailed_description``
+# 里那句留白纪律，实测三种句式（同一个剧本里五段各一条）::
+#
+#     no spoken word, no music and no cut occur in the closing 1.6 seconds
+#     no spoken word, music or cut occurs in the closing 1.6 seconds
+#     The final 1.6 seconds (…) hold no spoken word, no music, no effect and no cut
+#
+# 枚举里只有 ``music`` 与规范块对冲（连续低频底噪、台词期压低 ≥12 dB 但**不停**、
+# 回放窗不断），``no spoken word`` / ``no cut`` 是要保留的口型与切点纪律 —— 所以这里
+# 按**项**摘，不像 ``strip_music_conflicts`` 那样整句删。
+# 单变量实测（曹贼的性价比 v3→v4，同种子只改配乐字段）：底噪占空比 48%→55%、
+# 深谷 1→0、最长断流 0.50→0.25 s —— 而这三句仍在正文里，正是压底仍只有 +0.1 dB 的
+# 另一半原因。
+#
+# 顺带把正文里名义 1.6 s 的窗号写成网格值（``grid_seconds(HANDOFF_SECONDS)`` =
+# 39 帧 = 1.625 s）：落在回放窗里的切点/声效会随接缝一并裁掉，成片里那一刀根本不存在。
+# 时间码形态由上面的「回放区镜头后移」负责，这里只补它够不着的散文写法。
+_BOUNDARY_MUSIC_STOP_RES = (
+    (re.compile(r"\bno spoken word, no music and no cut\b", re.I),
+     "no spoken word and no cut"),
+    (re.compile(r"\bno spoken word, music or cut\b", re.I),
+     "no spoken word or cut"),
+    (re.compile(r"\bno music, no effect and no cut\b", re.I),
+     "no effect and no cut"),
+    (re.compile(r",\s*no music\b(?=\s+(?:and|or)\s+)"), ""),
+    (re.compile(r"\bno music,\s*", re.I), ""),
+)
+# 「只剩环境声」的写法同样是在接缝处停乐，只是没出现 music 这个词 —— 实测真正在跑的那份
+# 剧本用的就是这套：``The closing 1.625 seconds hold room tone alone.`` ×2、
+# ``hold room tone and wicks alone`` / ``hold only the hollow room tone and the wicks`` /
+# ``only the room tone and her quiet breathing remain`` / ``…to the end of the segment,
+# room tone only``，六句，而同一份 PACK 的规范块要求 "carry ongoing beds and ambience
+# through … the closing handoff"。所以摘的是**排他词**（only / alone），不是内容词：
+# ``hold room tone alone`` → ``hold room tone``，底噪、呼吸、烛芯一个不删，也不新增字。
+# 判据要求"交接窗 + 环境声"同时命中。窗的判据必须是**窗短语**本身（``closing seconds``
+# / ``end of the segment`` / ``replayed opening`` / ``handoff``），不能只看有没有
+# ``closing`` 这个词 —— 实测踩过：``Only the bedroom ambience returns… as if closing
+# the curtain on this performance`` 是收尾的比喻，被误判成段尾窗后 ``Only`` 被摘掉，
+# 作者那句创作说明就此变了味。同理 ``the frame holds only the two hands`` 是画面独占。
+_TAIL_WINDOW_ANY_RE = re.compile(
+    r"\b(?:closing|final|tail|first|opening)\s+(?:[\d.]+[-\s])?seconds?\b"
+    r"|\b(?:closing|final|tail|first|opening)\s+[\d.]+s\b"
+    r"|\b(?:closing|handoff|tail)\s+(?:window|handoff)\b"
+    r"|\bhandoff\b|\breplay(?:ed|ing)?\b|\bend of the segment\b", re.I)
+_TAIL_SOLO_TONE_RE = re.compile(r"room\s+tone|ambience", re.I)
+_BOUNDARY_SOLO_RES = (
+    (re.compile(r"\b(?:hold|holds|holding|remain|remains|leave|leaves)\s+only\s+", re.I),
+     lambda m: m.group(0).split()[0] + " "),
+    (re.compile(r"\bonly\s+the\s+(?=room\s+tone|hollow|bedroom|ambience)", re.I), "the "),
+    (re.compile(r"\b(room\s+tone|ambience)((?:\s+and\s+[\w'’-]+)*)\s+alone\b", re.I), r"\1\2"),
+    (re.compile(r"\b(room\s+tone|ambience)\s+only\b", re.I), r"\1"),
+)
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?\n])(\s+)")
+_STALE_WINDOW_ANY_RE = re.compile(r"\b1\.6(?:-s(?:econd)?|s\b|[ -]seconds?\b)|00:01\.600",
+                                  re.I)
+
+
+def _stale_window_res():
+    """旧 1.6 s 窗号 → 网格值。每次调用现算，避免与 ``HANDOFF_SECONDS`` 分叉。"""
+    win = _fmt_handoff_seconds(grid_seconds(HANDOFF_SECONDS))
+    return (
+        (re.compile(r"\bclosing 1\.6 seconds\b", re.I), "closing %s seconds" % win),
+        (re.compile(r"\bfinal 1\.6 seconds\b", re.I), "final %s seconds" % win),
+        (re.compile(r"\b1\.6-second\b", re.I), "%s-second" % win),
+        (re.compile(r"\b1\.6s\b", re.I), "%ss" % win),
+        (re.compile(r"\b00:01\.600\b"), _fmt_clock(grid_seconds(HANDOFF_SECONDS))),
+    )
+
+
+def _strip_solo_tone(sentence):
+    """交接窗里那句「只剩环境声」：只摘排他词，环境声本身一个字不动。"""
+    if not (_TAIL_WINDOW_ANY_RE.search(sentence) and _TAIL_SOLO_TONE_RE.search(sentence)):
+        return sentence, 0
+    out, n = sentence, 0
+    for rx, rep in _BOUNDARY_SOLO_RES:
+        out, k = rx.subn(rep, out)
+        n += k
+    return out, n
+
+
+def _strip_music_stop(sentence):
+    """一句里只摘 ``music`` 这一项；没命中任何句式就原样返回，不猜写法。"""
+    out, n = sentence, 0
+    for rx, rep in _BOUNDARY_MUSIC_STOP_RES:
+        out, k = rx.subn(rep, out)
+        n += k
+    if not n:
+        return sentence, 0
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"[ \t]+([,.;:!?)\]])", r"\1", out)
+    out = re.sub(r"([(\[])[ \t]+", r"\1", out)
+    return out, n
+
+
+def strip_boundary_music_silence(text):
+    """按**项**摘掉接缝处的停乐指令，并把散文里的旧 1.6 s 窗号对齐到网格值。
+
+    覆盖两族写法：带 ``music`` 的三段式枚举（``no spoken word, music or cut``），以及
+    不带音乐词的排他句（``The closing 1.625 seconds hold room tone alone``）—— 后者摘掉
+    的是 ``only`` / ``alone``，环境声清单原样保留。返回 ``(新文本, 改掉的句子数,
+    改写的窗号处数)``。按句切是为了不越权：``Only the bedroom ambience returns…`` 这类
+    编曲叙事没有交接窗，一个字不动；``the frame holds only the two hands`` 是画面独占，
+    同样不动。``<d>…</d>`` 是角色说的话（"No music, no dancing tonight." 不该被改写），
+    台词块整段跳过。
+    """
+    body = str(text or "")
+    if not body:
+        return body, 0, 0
+    stale = _stale_window_res()
+    state = [0, 0]
+
+    def rewrite(chunk):
+        parts = _SENT_SPLIT_RE.split(chunk)
+        for i, part in enumerate(parts):
+            if not part.strip():
+                continue
+            new, k = _strip_music_stop(part)
+            if not k:
+                new, k = _strip_solo_tone(part)
+            if k:
+                parts[i] = re.sub(r"[ \t]{2,}", " ", new)
+                state[0] += 1
+            if _STALE_WINDOW_ANY_RE.search(parts[i]):
+                for rx, rep in stale:
+                    parts[i], k = rx.subn(rep, parts[i])
+                    state[1] += k
+        return "".join(parts)
+
+    out, last = [], 0
+    for m in _DIALOG_RE.finditer(body):
+        out.append(rewrite(body[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(rewrite(body[last:]))
+    return "".join(out), state[0], state[1]
+
+
 # ---------------------------------------------------------------------------
 # 校验（规范第 6 节）
 # ---------------------------------------------------------------------------
@@ -4207,13 +4791,41 @@ def _quoted_line_refs(raw_text):
     return ["\n".join(lines)]
 
 
-def validate_segment(seg, is_last=False, music_hit=()):
-    """返回本段的问题列表（字符串）。"""
+def _tail_window(seg):
+    """本段尾窗的秒数：**只有没写这个键**才退回网格值。
+
+    ★ 2026-12-05（第 7 轮）：原先三处都写 ``seg.get("handoff_seconds") or
+      grid_seconds(HANDOFF_SECONDS)``，而「回放衔接」滑块的 ``min`` 是 0.0 ——
+      用户填 0（段间不复放）会被 ``or`` 静默换成 1.625s。后果不是"少个功能"而是
+      **凭空多出一段窗口来报错**：体检据此喊「尾窗里有切点/有台词」，4950 那条
+      还会为了这个不存在的窗口去平移剧本时间码。判据要跟着用户的设置走。
+      缺键与填 0 是两回事：缺键 → 网格值；0 → 尾窗就是 0（下面两个判据自动不响）。
+    """
+    got = (seg or {}).get("handoff_seconds")
+    if got is None:
+        return float(grid_seconds(HANDOFF_SECONDS))
+    try:
+        return float(got)
+    except (TypeError, ValueError):
+        return float(grid_seconds(HANDOFF_SECONDS))
+
+
+def validate_segment(seg, is_last=False, music_hit=(), gen_limit=None):
+    """返回本段的问题列表（字符串）。
+
+    ``gen_limit`` 是本机单段生成上限（秒，调用方传 ``storyboard.gen_limit()``）；
+    不传就不做上限对账 —— 见 :func:`gen_ceiling` 为什么是注入。
+    """
     issues = []
     fields = seg["fields"]
     for name in FIELD_ORDER:
         if not (fields.get(name) or "").strip():
-            issues.append("缺少 %s 字段" % name)
+            # ★ 只有 `detailed_description` 算致命：它是真正进模型的那段正文，
+            #   缺了等于这一段没有画面描述（其余四个字段缺了仍出片，只是不规范）。
+            #   面板据此标红 —— 判据走 ``code``/``fatal``，不再靠文案子串（旧
+            #   ``H3_FATAL_ISSUE_RE`` 已删）。文案本身随便是怎么写的那句话。
+            issues.append(issue("缺少 %s 字段" % name, code="missing_field",
+                                fatal=(name == "detailed_description")))
 
     detail = (fields.get("detailed_description") or "").strip()
     if detail:
@@ -4370,20 +4982,24 @@ def validate_segment(seg, is_last=False, music_hit=()):
             #   值会让切点/台词被平移到「gen-1.6」，仍比真正的尾窗起点
             #   「gen-1.625」晚 0.025s ≈ 1 帧 —— 这一帧会被下一段原样回放成
             #   重复语音（"乱说话"在接缝处的经典表现）。
-            tail_start = seg["gen_seconds"] - float(
-                seg.get("handoff_seconds") or HANDOFF_SECONDS)
+            # ★ 2026-12-05：**兜底那一格也得是网格值**。缺 handoff_seconds 时原先
+            #   退回名义 1.6，等于把上面这段注释描述的 bug 又请回来一次（S01 实测
+            #   差 0.025s）。出口对齐的前提是"下游读到 1.625"，兜底不能自己破例。
+            tail_window = _tail_window(seg)
+            tail_start = seg["gen_seconds"] - tail_window
             in_tail = [t for t in cut_times if t > tail_start + 0.001]
             if in_tail:
                 issues.append(
-                    "尾窗（最后 %.1fs，即 %.3fs 之后）内有 %d 个切点（最早 "
-                    "%.3fs）：这 %.1fs 会被下一段原样回放，含切点会在接缝处重演"
+                    "尾窗（最后 %.3fs，即 %.3fs 之后）内有 %d 个切点（最早 "
+                    "%.3fs）：这 %.3fs 会被下一段原样回放，含切点会在接缝处重演"
                     "一次切镜 → 单帧闪跳。把该切镜提前到 %.3fs 之前，或把那个镜头"
                     "挪到下一段开头当新内容"
-                    % (HANDOFF_SECONDS, tail_start, len(in_tail), in_tail[0],
-                       HANDOFF_SECONDS, tail_start))
+                    % (tail_window, tail_start, len(in_tail), in_tail[0],
+                       tail_window, tail_start))
 
     if seg["new_seconds"] > MAX_NEW_SECONDS + GRID_SLACK_SECONDS + 0.001:
-        issues.append("新增时长 %.2fs 超过单段上限 %.0fs，建议拆段"
+        issues.append("新增时长 %.2fs 超过规范单段上限 %.0fs —— 节点不会替你拆段，"
+                      "要落在规范带里请在剧本里把这个镜头写成两段（切点你自己定）"
                       % (seg["new_seconds"], MAX_NEW_SECONDS))
     elif seg["new_seconds"] < MIN_NEW_SECONDS - 0.001:
         # 2026-09-19：给出可执行的具体数值 —— 切点往前挪多少秒、合并后多长。
@@ -4392,10 +5008,34 @@ def validate_segment(seg, is_last=False, music_hit=()):
         delta = merge_target - seg["new_seconds"]
         seg_total = float(seg.get("new_seconds") or 0.0)
         issues.append("新增时长 %.2fs 偏短（<%.0fs，H3 上容易退化成近乎静止"
-                      "镜头）；建议把这段切点前移 %.2fs 并入上一段，合并后约"
-                      " %.2fs（再短就该往前吃掉再前一段了）"
+                      "镜头）；请在**剧本里**把这段切点前移 %.2fs 并入上一段，合并后约"
+                      " %.2fs（节点只报不改，段界一律照抄脚本）"
                       % (seg_total, MIN_NEW_SECONDS, round(delta, 2),
                          round(seg_total + delta, 2)))
+
+    # ★ 2026-12-13：网格对齐后的生成时长超过**本机**单段上限 → 解析期就报。
+    #   上面那条规范带（11 s + 2.083 s 网格容差）对任何机器都成立，可它管不到
+    #   ``MARQUEE_MAX_GEN_SECONDS`` 把上限压低之后的情形：实测 12 s 上限下
+    #   「11s+1.6=12.6」的段被链网格抬到 14.375 s / 345 帧，解析层一个字不报，
+    #   用户排队之后导演节点才硬拦（白排一次队 + 白加载一次模型）。
+    #   只报不改：段界、时长、提示词一个字不动，出路仍然是作者自己压时长或拆段。
+    if gen_limit is not None:
+        limit, ceiling, ceiling_frames = gen_ceiling(gen_limit)
+        gen = float(seg.get("gen_seconds") or 0.0)
+        replay = float(seg.get("replay_in") or 0.0)
+        if gen > ceiling + 0.001:
+            nominal = seg.get("new_seconds_nominal")
+            wrote = ("段标题写新增 %g 秒，" % float(nominal)
+                     if nominal is not None else "")
+            issues.append(issue(
+                "%s按链网格对齐后要生成 %g 秒（新增 %g 秒 + 段首回放 %g 秒），超过本机"
+                "单段生成上限 %g 秒（链网格上最多 %g 秒 / %d 帧）——渲染会在这一段硬停，"
+                "节点不拆段也不截断。本机上限下这一段新增最多写 %g 秒，请把它压到这个数"
+                "以内或自己拆成两段"
+                % (wrote, gen, float(seg.get("new_seconds") or 0.0), replay,
+                   limit, ceiling, ceiling_frames,
+                   max(0.0, round(ceiling - replay, 3))),
+                code="gen_over_limit"))
 
     if seg.get("videos"):
         issues.append("提示词用了 <Video %s>，本节点没有接参考视频的口"
@@ -4425,8 +5065,10 @@ def validate_segment(seg, is_last=False, music_hit=()):
     if not is_last and not seg.get("hard_cut"):
         # ★ 同上：尾窗起点走本段 ``handoff_seconds``（17k+5 对齐的 1.625s），
         #   而非名义 1.6s，否则判据会晚 1 帧放行台词。
-        tail_start = seg["gen_seconds"] - float(
-            seg.get("handoff_seconds") or HANDOFF_SECONDS)
+        # ★ 兜底同样必须是网格值（2026-12-05）：缺键时退回 1.6 会让判据比真正的
+        #   尾窗晚 1 帧 —— 正好把"尾窗最后一帧有台词"放过去。
+        tail_window = _tail_window(seg)
+        tail_start = seg["gen_seconds"] - tail_window
         talk_codes = []
         for line in (fields.get("detailed_description") or "").splitlines():
             if "<d>" in line:
@@ -4434,10 +5076,10 @@ def validate_segment(seg, is_last=False, music_hit=()):
         if talk_codes and max(talk_codes) > tail_start:
             # 2026-09-19：把"具体怎么改"也写进 issue —— 把该台词的「必须于 X 前
             # 说完」收紧到 tail_start 之前，避免用户自己对着时间码算。
-            issues.append("最后 %.1fs 有台词（%.3fs），会被下一段回放成重复"
+            issues.append("最后 %.3fs 有台词（%.3fs），会被下一段回放成重复"
                           "语音；把该句的「必须于 ... 前说完」改到 %.3fs 之前、"
                           "或者把台词起点提前到 %.3fs 之前"
-                          % (HANDOFF_SECONDS, max(talk_codes), tail_start,
+                          % (tail_window, max(talk_codes), tail_start,
                              tail_start - (max(talk_codes) - tail_start)))
     return issues
 
@@ -4463,7 +5105,7 @@ def _shift_clocks_where(line, delta, below):
         moved = sec + delta
         return match.group(0) if moved < 0 else _fmt_clock(moved)
 
-    return _SHOT_CLOCK_RE.sub(_sub, line)
+    return _CLOCK_ANY_RE.sub(_sub, line)
 
 
 def _shift_line_clocks(line, delta):
@@ -4482,7 +5124,7 @@ def _shift_line_clocks(line, delta):
             return match.group(0)
         return _fmt_clock(sec)
 
-    return _SHOT_CLOCK_RE.sub(_sub, line)
+    return _CLOCK_ANY_RE.sub(_sub, line)
 
 
 def _strip_music_field(text):
@@ -4553,6 +5195,19 @@ def _extend_segment_end_clock(fields, gen_seconds, tail_seconds=0.0):
         tail = 0.0
 
     lines = body.splitlines()
+    # ★ 2026-12-12（第 13 轮）：段末声明的候选必须是**全文最后一个**时间码。
+    #   实测（queued_361 / S04）：定帧动作行的第二个事件码（台词区间内的插镜头
+    #   00:06.500）曾被"行内非首个最大码"启发式选中，改写成 gen=14.375 ——
+    #   插镜头凭空搬到段尾（落在末帧）；2026-12-12 起渲染层不再拆段，但错位的
+    #   插镜头照样会把"段末"这条声明本身写歪。
+    #   段末声明的语义是"此后再无任何事件"，所以候选必须 ≥ 全文最大时间码
+    #   （台词与镜头起点的码一并计入参照 —— 台词说到 9.600 的段，6.500 的
+    #   插镜头显然不是"段末"）。
+    cap = None
+    for line in lines:
+        for m in _SHOT_CLOCK_RE.finditer(line):
+            c = _clock_seconds(*m.groups())
+            cap = c if cap is None else max(cap, c)
     best = None                      # (秒, 行号, 文本)
     for i, line in enumerate(lines):
         if "<d>" in line:
@@ -4562,6 +5217,8 @@ def _extend_segment_end_clock(fields, gen_seconds, tail_seconds=0.0):
             if m.start() == marks[0].start():
                 continue             # 约束 2：行首 = 镜头起点，不动
             secs = _clock_seconds(*m.groups())
+            if cap is not None and secs < cap - 1e-6:
+                continue             # 约束 5：后面还有更晚的事件，这不是段末
             if best is None or secs > best[0]:
                 best = (secs, i, m.group(0))
     if best is None:
@@ -4643,6 +5300,23 @@ def _auto_fix(seg, music_hit=(), music_style=None, is_last=False):
             fields["detailed_description"] = detail
             fixed.append("已自动补 no-text 首句（SKILL §1.1 英文版句子）")
 
+    # ★ 2026-12-10 防字幕从下游 QC 挪回源头：台词块前补官方 §6 的言语动词锚点
+    #   ``(Sx) says: <d>…</d>``。判据不是"禁令写得不够狠"—— v6 seg_01 的 manifest
+    #   证明三道否定禁令全在位仍 3/3 连烧同一句（subtitle_qc=exhausted，51 分钟）；
+    #   缺的是把 `<d>` 声明成"要念出来的话"的**结构**信号（上屏文字在 H3 里走
+    #   caption 专用通道）。只补块**前**一截，`</d>` 之后的禁令/时间码窗位置契约
+    #   一个字不动。详见 ``_inject_dialogue_speech_verb``。
+    _verb_notes = []
+    _detail_now = fields.get("detailed_description") or ""
+    if "<d>" in _detail_now:
+        _with_verb = _inject_dialogue_speech_verb(_detail_now, _verb_notes)
+        if _verb_notes:
+            fields["detailed_description"] = _with_verb
+            fixed.append(
+                "台词块前补言语动词锚点 `%s`（%d 处，官方 §6 形态 "
+                "`(Sx) says: <d>…</d>`）" % (DIALOGUE_SPEECH_VERB_EN,
+                                          len(_verb_notes)))
+
     # 接续段：[Shot 1] 开头原样写回放句（插在 no-text 首句之后）。
     # 判据是「本段开头有没有回放上一段」，不是「本段尾部交不交给下一段」——
     # 用 handoff_seconds 会把首段也算进来，凭空多出一句它根本没有的回放。
@@ -4682,8 +5356,10 @@ def _auto_fix(seg, music_hit=(), music_style=None, is_last=False):
             # ★ 尾窗起点走本段 ``handoff_seconds``（17k+5 对齐的 1.625s），
             #   不用名义 1.6s：否则平移后台词/切点仍落在真正尾窗（gen-1.625）
             #   之内 0.025s ≈ 1 帧，会被下一段回放成重复语音。
-            tail_start = gen_seconds - float(
-                seg.get("handoff_seconds") or HANDOFF_SECONDS)
+            # ★ 兜底也走网格值（F8，2026-12-05）：``handoff_seconds`` 缺键时原先
+            #   退回 1.6，于是"自动平移"把台词挪到 gen-1.6 —— 距真正的尾窗起点
+            #   还差 1 帧，判据说已修好、成片仍重复一句。与 issue 侧同源。
+            tail_start = gen_seconds - _tail_window(seg)
             lines = body_now.split("\n")
             moved = []
             # 上一个**带时间码**的行的起始时间码。用来防止把台词挪到它所属镜头
@@ -4827,26 +5503,54 @@ def _auto_fix(seg, music_hit=(), music_style=None, is_last=False):
     # 配乐：命中判据就套 MUSIC block（规范 1.5 明确「不默认 N/A」）
     music_field = (fields.get("non_diegetic_music") or "").strip()
     if music_hit:
+        sfx_only = tuple(music_hit) == ("拟音/音效词",)
         if not music_field or "N/A" in music_field.upper():
             joined = "\n".join(fields.get(name) or "" for name in FIELD_ORDER)
             fields["non_diegetic_music"] = build_music_block(
-                joined, sfx_only=tuple(music_hit) == ("拟音/音效词",),
-                style=music_style)
+                joined, sfx_only=sfx_only, style=music_style)
             fixed.append("命中配乐判据（%s），已自动套 MUSIC block"
                          % "/".join(music_hit))
-        elif not re.search(r"ducks to clearly below|压低到明显弱于人声",
-                           music_field):
-            # 整段式脚本的配乐是**按段切**的（整份塞进每段等于告诉模型"这 6
-            # 秒里要演完 40 秒的音乐"）。但规范 4 要求 MUSIC block 全链一致 ——
-            # 把硬约束句补在切片后面：具体配乐按段走，静音窗 / duck 规则全片一致。
-            fields["non_diegetic_music"] = music_field + "\n" + build_music_block(
-                music_field, sfx_only=tuple(music_hit) == ("拟音/音效词",),
-                style=music_style)
-            fixed.append("已补 MUSIC block 硬约束（配乐切片保留，静音窗与 duck"
-                         " 规则全链一致）")
+        else:
+            conflicts = music_field_conflicts(music_field)
+            if conflicts:
+                kept, dropped = strip_music_conflicts(music_field)
+                block = build_music_block(music_field, sfx_only=sfx_only,
+                                          style=music_style)
+                fields["non_diegetic_music"] = ((kept + "\n") if kept else "") + block
+                labels = sorted({lbl for _s, hits in dropped for lbl in hits})
+                fixed.append("配乐文本自相矛盾（%s）：已按句删去 %d 句静音/停乐指令、"
+                             "改用包内规范 MUSIC block（压低 ≥12 dB 但不停、连续低频底噪，"
+                             "乐器清单保留）" % ("、".join(labels), len(dropped)))
+            elif not _MUSIC_DUCK_OK_RE.search(music_field):
+                # 整段式脚本的配乐是**按段切**的（整份塞进每段等于告诉模型"这 6
+                # 秒里要演完 40 秒的音乐"）。但规范 4 要求 MUSIC block 全链一致 ——
+                # 把硬约束句补在切片后面：具体配乐按段走，静音窗 / duck 规则全片一致。
+                fields["non_diegetic_music"] = music_field + "\n" + build_music_block(
+                    music_field, sfx_only=sfx_only, style=music_style)
+                fixed.append("已补 MUSIC block 硬约束（配乐切片保留，静音窗与 duck"
+                             " 规则全链一致）")
     elif not music_field:
         fields["non_diegetic_music"] = "N/A"
         fixed.append("non_diegetic_music 留空，已填 N/A")
+
+    # 接缝停乐（见 ``strip_boundary_music_silence``）：配乐字段修好之后，正文那句
+    # "no music … in the closing 1.6 seconds" 仍在与规范块对冲，摘的是同一项。
+    # **两个字段都要走**：实测真正写那句的是 ``overall_soundscape``（"The closing
+    # 1.625 seconds hold room tone alone."），只摘正文等于什么都没改 —— 2026-12-12
+    # 那一趟 v5 单段重渲，声场字段原样送进模型，实测压低仍是 +0.1 dB。
+    for fkey, flabel in (("detailed_description", "镜头正文"),
+                         ("overall_soundscape", "声场字段")):
+        raw = fields.get(fkey) or ""
+        if not isinstance(raw, str) or not raw:
+            continue
+        new, n_stop, n_num = strip_boundary_music_silence(raw)
+        if new == raw:
+            continue
+        fields[fkey] = new
+        fixed.append(
+            "%s的接缝留白里摘掉配乐禁令 %d 句、旧 1.6s 窗号对齐 %d 处——"
+            "MUSIC block 要求连续底噪、台词期只压低不停，%s却说每个接缝都停；"
+            "台词与切点的留白纪律一字未动" % (flabel, n_stop, n_num, flabel))
 
     # 全角标点 → ASCII。英文单版里 ``At 00:07.200，cut to …`` 这种「中文输入法
     # 残留的逗号」非常常见：它不是语言问题（§1.3 管的是汉字），但会让模型把
@@ -5107,8 +5811,32 @@ def validate_chain(segments):
 # 输出
 # ---------------------------------------------------------------------------
 def segment_prompt(fields):
-    """按官方顺序拼回六段正文（可直接投喂 H3）。"""
+    """按官方顺序拼回六段正文（可直接投喂 H3）。
+
+    ★ 2026-12-13（肤色失真主线）：这里是**两种稿式共用的唯一出口**
+      （``to_shots_json`` 的 ``shot["shot"]`` 由它拼），所以把肤色分界钉在
+      ``detailed_description`` 的**末尾**：
+
+      * SKILL 自己写着「书写顺序=演绎顺序」，后写且更具体的文字优先
+        （SKILL.md:376-381）。而锁定句原本只在 ``retention_analysis`` 里，位置在
+        正文**之前** —— 实测曹贼的性价比 v7 正文一句
+        "both reduced to warm silhouettes by the candle" / "his face held in
+        shadow" 就把它整个压过去（定妆图 R/G 1.52 → 成片 1.76~1.78，Lab 色度
+        19.8 → 29.8，L 只掉 2~4：是**调色被带走**，不是变暗）。
+      * 作者原话一个字不动，只做加法；**正文末尾已经锁过**的段不重复钉
+        （``_SKIN_LOCK_RE`` 要求肤色与参考图同句出现，且只看末 600 字符）——
+        SKILL §6.7 写到位又写在对的位置的稿子在这里是直通，重复拼装也幂等。
+      * 判据**不是**"全文提没提肤色"：实测本稿每段都写了 "The skin tone,
+        makeup and wardrobe colours of <Subject 1> are kept exactly as
+        <Picture 1> shows them"，可它在拼好的正文里位于 3404 字符处，而
+        "reduced to warm silhouettes by the candle" 位于 4392 字符处 —— 锁写在
+        带偏措辞**之前**，按 SKILL.md:376-381 的口径等于没写。
+    """
     parts = []
+    fields = fields or {}
+    detail = str(fields.get("detailed_description") or "").strip()
+    if detail and not _SKIN_LOCK_RE.search(detail[-600:]):
+        fields = dict(fields, detailed_description=detail + "\n" + _SKIN_TAIL_NOTE)
     for name in FIELD_ORDER:
         value = (fields.get(name) or "").strip()
         parts.append("%s:\n%s" % (name, value if value else "N/A"))
@@ -5179,11 +5907,24 @@ def to_shots_json(segments, session_name="", script_name="", include_task=True):
             #   无法对齐剧本的短促音节（ASR: "记事我 / 是觉"），而保留了标签的
             #   S01/S03 中文台词基本可辨。防字幕已由逐句 AUDIO-ONLY 禁令承担，
             #   不需要再牺牲语言标签。
-            "shot": _inject_dialogue_no_text(
-                segment_prompt(seg["fields"])
+            # ★★ 2026-12-10：同一处出口再幂等补一遍言语动词锚点 —— 与上面的
+            #   逐句禁令一样，即使 fields 来自旧版解析产物或 auto_fix=off，
+            #   喂给 Director 的每句台词也一定是 `(Sx) says: <d>…</d>`。
+            # ★★ 2026-12-13：这里曾再套一层 ``_voice_watermark_ban``（点名禁字幕组配音
+            #   水印人声），**当天撤回** —— 触发它的 QC 结论查出是切窗越界 + 解码器先验，
+            #   成片里那处命中实测 −36 ~ −65 LUFS（听不见）。理由与数字见本文件
+            #   ``_RETIRED_VOICE_WATERMARK_BAN_EN`` 上方；段尾仍只挂 SUBTITLE_BAN_EN 一句。
+            "shot": _inject_dialogue_speech_verb(
+                _inject_dialogue_no_text(segment_prompt(seg["fields"]))
             ) + "\n" + SUBTITLE_BAN_EN,
             "duration": round(float(seg["new_seconds"]), 3),
         }
+        # ★ 2026-12-13：段标题里作者写的那个新增秒数（网格吸附**之前**）。下游只读
+        #   不算；``director._oversize_guard`` 报错时用它把「作者写的 11 s」和
+        #   「链网格对齐后的 12.75 s」分开说 —— 只报后一个数，作者会以为脚本写错了。
+        if seg.get("new_seconds_nominal") is not None:
+            shot["new_seconds_nominal"] = round(
+                float(seg["new_seconds_nominal"]), 3)
         if seg.get("pictures"):
             shot["ref_images"] = list(seg["pictures"])
         replay_in, tail_out = segment_windows(segments, index)
@@ -5212,7 +5953,7 @@ LAYOUT_LABELS = {
     "pack-single": "带头部单版（早期形态）",
     "en-single": "英文单版（无头部）",
     "bilingual-pack": "双语 PACK（旧格式，只取英文侧）",
-    SHOT_SCRIPT_LAYOUT: "[Shot N] 分镜脚本（沿镜头边界自动拆段）",
+    SHOT_SCRIPT_LAYOUT: "[Shot N] 分镜脚本（一镜一段，段界照抄时间码）",
 }
 
 # 头部里这些键值得在报告里回显
@@ -5288,6 +6029,7 @@ def format_report(segments, meta, issues, music_hit=(), fixes=None):
 
     notes = _writing_notes(segments)
     notes.extend(_cutaway_notes(segments))
+    notes.extend(_shot_stamp_clash_notes(segments))
     if notes:
         out.append("")
         out.append("写作提示（不影响本次渲染，留给下一次改稿）：")
@@ -5388,4 +6130,90 @@ def _cutaway_notes(segments):
             "在 26–27s 触发了模型自发的 S1→S2 提前切换）。建议把切回往后推"
             "到 ≥ 1.6s，或合并这段反打让镜头持续停在主说话人。"
             % (seg["id"], len(tight), HANDOFF_SECONDS, sample))
+    return notes
+
+
+#: 两个切点标号之间至少隔多久，模型才可能**两刀都落地**（2026-12-05 实测口径）。
+#: 依据不是规范里的整数，而是当轮成片**逐帧**量出来的：H3 按 video token 网格生成，
+#: 12 token = 39 帧 @24fps = 1.625s，切点天然带 ±0.5s 量化（实测偏差 0.008--0.167s，
+#: 见 docs/selfcheck-2026-12-03-v26.md §20.3）。本轮两个反例：
+#:   · seg_01 ``[Shot 3] At 00:02.200`` 与 ``[Shot 4] At 00:02.200`` → 成片只落一刀；
+#:   · seg_03 ``00:10.600`` / ``00:11.000``（隔 0.40s）→ 也只落一刀，且比两个标号都晚
+#:     0.79s（帧 287 而不是 254/264）。
+#: 与 ``engine.CUT_PLAN_TOLERANCE_S`` **同值是有意的**：这边渲前提示、那边渲后核对，
+#: 口径一分家就会出现「解析报告说没问题、切点核对说有三刀没切」。
+SHOT_STAMP_MIN_GAP = 0.5
+
+
+def _shot_stamp_seconds(detail):
+    """按出现顺序返回 ``[(镜号, 秒), ...]`` —— 只认 ``[Shot N]`` 行首的第一个时间码。
+
+    ★ 必须走 ``_SHOT_HEAD_RE``（要求行首）而不是全文扫时间码：散文里的回指
+      （``不是 00:01.600 那枚浅笑``、``see [Shot 2]``）不是节拍，算进来必然误报。
+    ★ 段首 ``00:00.000`` 是**段锚**不是切点（``_cut_times_in`` 同一口径），丢掉；
+      留着它还会把紧随其后的真切点并掉 —— 与 ``_shot_boundaries`` 踩过的坑一致。
+    ★ 用宽容版 ``_CLOCK_ANY_RE``：``[Shot 2] At 00:12``（省小数）本来就该被看见，
+      严版 ``_SHOT_CLOCK_RE`` 只负责分段口径，这里不参与切分。
+    """
+    out = []
+    for head in _SHOT_HEAD_RE.finditer(str(detail or "")):
+        clock = _CLOCK_ANY_RE.search(head.group("rest") or "")
+        if not clock:
+            continue
+        second = _clock_seconds(*clock.groups())
+        if second <= 0.0:
+            continue
+        out.append((int(head.group("no")), second))
+    return out
+
+
+def _fmt_shot_clock(second):
+    """秒 → ``MM:SS.mmm``，让提示里的数字能在剧本里**原文搜到**。"""
+    return "%02d:%06.3f" % (int(second // 60), second % 60)
+
+
+def _shot_stamp_clash_notes(segments):
+    """切点标号同刻 / 挤进同一个量化格 —— 只报不拦。
+
+    为什么 ``validate_segment`` 那条「镜头顺序的时间码不是严格递增」放过它：
+    判据写的是 ``b < a``，同刻（``b == a``）不是倒退，而**行首时间码**还混着台词
+    窗的起点 —— 把 ``==`` 也判成错会误杀正常稿子。所以这里单独走一遍镜头行。
+
+    代价却是实打实的：同刻的两刀模型只能实现一刀，剧本后面所有镜号的时间轴都跟着
+    错位，而这件事**只有渲完逐帧量才看得见**（约 30 分钟显卡）。放在解析报告里，
+    用户在点「运行」之前就能看到。
+
+    ★ **必须逐段查**：本 PACK 的段内时间轴每段都从 00:00.000 重新起算，跨段合并会把
+      五段各自的 00:01.600 认成"五次撞车"（2026-12-05 探针就踩过这个，误报 1.6/2.2/3.2）。
+    """
+    notes = []
+    for seg in segments or ():
+        detail = (seg.get("fields") or {}).get("detailed_description") or ""
+        stamps = _shot_stamp_seconds(detail)
+        if len(stamps) < 2:
+            continue
+        tight = []
+        for (num_a, t_a), (num_b, t_b) in zip(stamps, stamps[1:]):
+            gap = t_b - t_a
+            if gap >= SHOT_STAMP_MIN_GAP - 1e-6:
+                continue
+            if gap <= 1e-6:
+                tight.append("[Shot %d]/[Shot %d] 同标 %s（间隔 0.00s）"
+                             % (num_a, num_b, _fmt_shot_clock(t_a)))
+            else:
+                tight.append("[Shot %d]%s → [Shot %d]%s（间隔 %.2fs）"
+                             % (num_a, _fmt_shot_clock(t_a),
+                                num_b, _fmt_shot_clock(t_b), gap))
+        if not tight:
+            continue
+        sample = "；".join(tight[:4])
+        if len(tight) > 4:
+            sample += "；…另有 %d 处" % (len(tight) - 4)
+        notes.append(
+            "%s 有 %d 处切点标号挤在 %.2fs 内：%s。模型按 video token 网格生成"
+            "（12 token = 39 帧 @24fps），切点本身就有 ±0.5s 量化，两刀写进同一个格子"
+            "成片只会落一刀，后面的镜号还会整体错位。下一次改稿把后一刀推到 ≥%.2fs，"
+            "或把这两镜并成一镜（用运镜代替切）。不影响本次渲染；渲完后「镜头切点核对」"
+            "会把没落地的那几刀逐条报出来。"
+            % (seg["id"], len(tight), SHOT_STAMP_MIN_GAP, sample, SHOT_STAMP_MIN_GAP))
     return notes

@@ -31,10 +31,10 @@ def main():
 
     import torch
     import comfy.nested_tensor
-    from marquee_director.common import (
+    from marquee_director.core.grid import (
         AUDIO_LATENT_FPS, FPS, audio_latent_frames, generation_length, guide_length,
-        video_latent_t,
     )
+    from marquee_director.h3.core_nodes import video_latent_t
     from marquee_director.engine import (
         anchor_frames, arrest_drift, latent_signature, latent_tail, picture_only,
     )
@@ -148,7 +148,7 @@ def main():
     if failures:
         print("%d FAILURE(S)" % len(failures))
         return 1
-    print("all latent-handoff self-checks passed")
+    print("all latent-handoff self-checks passed（全部通过，无失败）")
     return 0
 
 

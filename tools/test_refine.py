@@ -44,7 +44,7 @@ from ComfyUI_Marquee_Director.marquee_director import engine as E  # noqa: E402
 from ComfyUI_Marquee_Director.marquee_director import refine_nodes as R  # noqa: E402
 from ComfyUI_Marquee_Director.marquee_director import session as S  # noqa: E402
 from ComfyUI_Marquee_Director.marquee_director import wardrobe as W  # noqa: E402
-from ComfyUI_Marquee_Director.marquee_director.common import (  # noqa: E402
+from ComfyUI_Marquee_Director.marquee_director.core.refine_spec import (  # noqa: E402
     REFINE_SEED_FOLLOW,
     REFINE_SEED_INDEPENDENT,
     REFINE_SEED_OFFSET,
@@ -169,7 +169,14 @@ DIRECTOR_WIDGETS = ["global_prompt", "prompt_lines", "sensitivity",
                     "stabilize", "build_timeline", "export_segments",
                     "ref_image_size", "ref_classify", "repair_segment",
                     "run_segments", "source", "video_path", "seg_cache_codec",
-                    "width", "height"]
+                    # H.264 关键帧间隔 / B 帧：加在尾部，旧图的按位取值不受影响。
+                    "width", "height", "h264_gop", "h264_bframes",
+                    # 交付编码器 / AV1 preset / 多角度参考三件套：同样是尾部追加。
+                    # ★ 2026-12-12 补抄：这五个 widget 落地时没更新本清单，于是
+                    #   append-only 闸自己一直是红的 —— 红在闸上比红在代码上更糟，
+                    #   它让人学会忽略这条 FAIL。
+                    "out_codec", "av1_preset", "ref_multiview",
+                    "ref_view_budget", "ref_anchor"]
 check("Director widget order is append-only", names == DIRECTOR_WIDGETS,
       "got %s" % (names,))
 

@@ -164,18 +164,47 @@ try:
     check(SESS.script_of(legacy) == "", "script_of 单层应返回 ''")
 
     # ------------------------------------------------- ④ 归一化只有一套
-    import importlib
-    common = importlib.import_module(
-        "ComfyUI_Marquee_Director.marquee_director.common")
-    check(common.sanitize is SESS.sanitize,
-          "common.sanitize 不是 session.sanitize —— 又出现第二套归一化，"
+    # 门面删掉以后，这条测的是"**session 用的就是 core.naming 的本尊**"，
+    # 而不是"门面转发的还是不是本尊"。分叉的后果仍是渲染写 A 目录、面板查 B 目录。
+    # ★ 别名必须与上面 ``SESS`` 同一个前缀：sys.path 里 PKG 与它的父目录同时在，
+    #   ``marquee_director.core`` 和 ``ComfyUI_Marquee_Director.marquee_director.core``
+    #   是**两份不同的模块对象**，函数自然也不同一 —— 那样红的是 bootstrap，不是实现。
+    from ComfyUI_Marquee_Director.marquee_director.core import naming as NAMING
+    check(NAMING.sanitize is SESS.sanitize,
+          "core.naming.sanitize 不是 session.sanitize —— 又出现第二套归一化，"
           "面板/渲染会分叉成两个目录")
-    check(common.safe_session_name("", "  ", "曹贼 的 片名") == SESS.sanitize("曹贼 的 片名"),
+    check(NAMING.safe_session_name("", "  ", "曹贼 的 片名")
+          == SESS.sanitize("曹贼 的 片名"),
           "safe_session_name 兜底链不对")
-    check(common.safe_session_name("", "") == SESS.UNNAMED,
+    check(NAMING.safe_session_name("", "") == SESS.UNNAMED,
           "全空时必须落到全包唯一的兜底常量")
     check(SESS.sanitize("../../etc/passwd").find("..") < 0,
           "归一化必须拦住往上跳目录")
+
+    # ------------------------------------------------- ⑤ 存档下拉不把账本当剧本
+    # 会话目录里 storyboard.json 与 manifest.json 同住一处，而下拉按 mtime 倒序取
+    # 前 80 条：渲过的会话会把账本排在剧本前面，用户选中它只得到「没有 shots_info」。
+    # json_io_nodes 顶层 import comfy_api，离线进不来，所以把函数按源码抠出来跑。
+    import ast as _ast
+    _jpath = os.path.join(PKG, "marquee_director", "json_io_nodes.py")
+    _jsrc = open(_jpath, encoding="utf-8").read()
+    _body = [n for n in _ast.parse(_jsrc).body
+             if isinstance(n, _ast.FunctionDef) and n.name == "list_archives"]
+    _ns = {"os": os, "MANIFEST_NAME": SESS.MANIFEST_NAME, "MAX_OPTIONS": 80,
+           "NO_FILE": "(暂无 JSON)", "_store_root": lambda: store}
+    exec(compile(_ast.fix_missing_locations(
+        _ast.Module(body=_body, type_ignores=[])), _jpath, "exec"), _ns)
+    _dir = os.path.join(store, "步骤回归", "r1")
+    _touch_session(_dir)                   # manifest.json：账本
+    open(os.path.join(_dir, "storyboard.json"), "w", encoding="utf-8").write("{}")
+    _options = _ns["list_archives"]()
+    check(all(not o.endswith(SESS.MANIFEST_NAME) for o in _options),
+          "存档下拉把账本当成了剧本存档：%s" % (_options[:4],))
+    check(os.path.join("步骤回归", "r1", "storyboard.json").replace("\\", "/")
+          in _options, "存档下拉看不见刚写的剧本档：%s" % (_options[:4],))
+    # 名字只能有一份：json_io 引用 session 的常量，不许再抄字面量。
+    check("MANIFEST_NAME" in _jsrc and '"manifest.json"' not in _jsrc,
+          "json_io_nodes 里又出现一份写死的 manifest.json 字面量")
 
     print("\n两层目录回归: %s"
           % ("全部通过" if not FAIL else "%d 条失败" % len(FAIL)))

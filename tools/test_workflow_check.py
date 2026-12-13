@@ -5,7 +5,7 @@
 
 No ComfyUI server needed —— ``check_file`` 吃的是 schemas 字典，所以这里用**手搓的
 schema**（不是包里的真节点）。真节点的控件表一直在长，把它们写进断言就等于每周
-改一次测试；这里要钉住的是检查器自己的三条规矩：
+改一次测试；这里要钉住的是检查器自己的四条规矩：
 
 1. **旧 ID 只在"这是本包的图"时才报。** ``MinimaxH3LoadJson`` 同时也是
    ``Comfyui-MinimaxH3-Ref2VA-Auto-Video`` 的现役节点。图里一张本包节点都没有，
@@ -14,6 +14,9 @@ schema**（不是包里的真节点）。真节点的控件表一直在长，把
    追加会把插入点之后的全部值推移一格。
 3. **种子控件占两格**（值 + ``control_after_generate``），按"控件个数 == 数组长度"
    比对会假报移位。
+4. **强度 0 的 LoRA 只在"这一支真会执行"时报。** 上游 ``LazySwitch`` 没选中的那支
+   根本不跑（白占是假的）；开关认不出来时也闭嘴 —— 这条规则的信用比覆盖率重要。
+
 """
 
 import json
@@ -144,6 +147,104 @@ check("种子漏格会报出 disagrees，而不是假的 missing",
       any("control_after_generate disagrees" in p for p in problems), str(problems))
 os.remove(path)
 os.remove(path2)
+
+# --- 4. 强度 0 的 LoRA：白付提交内存，但只在"这一支真会跑"时报 ------------------
+print("--- 强度 0 的 LoRA ---")
+# 用真文件名：文案里那个 GB 数是 ``_model_gib`` 扫 models/ 得来的，假名字只能验到
+# "大小未查到"这一半。整个进程只扫一次（``_size_cache``），所以别换名字。
+LORA_FILE = "pika_h3_flex_ref2va_v1_bf16.safetensors"
+
+
+def lora(nid, strength=0.0, named=True):
+    vals = [LORA_FILE, strength]
+    return node(nid, "LoraLoaderModelOnly", vals,
+                {"lora_name": LORA_FILE, "strength_model": strength} if named else {},
+                outputs=[{"name": "MODEL", "links": [100]}])
+
+
+def sw(on, bool_link=None):
+    """LazySwitch：``on`` = 选中 true 那一支；``bool_link`` 给 switch 接上游线。"""
+    return node(21, "LazySwitchKJ", [on], {"switch": on},
+                inputs=[{"name": "switch", "link": bool_link, "type": "BOOLEAN"},
+                        {"name": "on_false", "link": 101, "type": "MODEL"},
+                        {"name": "on_true", "link": 100, "type": "MODEL"}],
+                outputs=[{"name": "MODEL", "links": [102]}])
+
+
+def graph(switch_node, loader=None, extra=()):
+    nodes = [node(22, "UNETLoader", ["m.safetensors"], {"unet_name": "m.safetensors"},
+                  outputs=[{"name": "MODEL", "links": [101]}]),
+             loader if loader is not None else lora(20),
+             switch_node,
+             node(23, "KSamplerSelect", [], {})]
+    nodes.extend(extra)
+    links = [[100, 20, 0, 21, 2, "MODEL"], [101, 22, 0, 21, 1, "MODEL"],
+             [102, 21, 0, 23, 0, "MODEL"]]
+    if switch_node.get("inputs") and \
+            switch_node["inputs"][0].get("link") is not None:
+        lid = switch_node["inputs"][0]["link"]
+        links.append([lid, 24, 0, 21, 0, "BOOLEAN"])
+    return {"nodes": nodes, "links": links}
+
+
+def probe(g):
+    """只回新规则的条目 —— 本节用的全是别家包的节点，别的检查天然不触发。"""
+    p = write(g)
+    try:
+        problems, _ = cw.check_file(p, SCHEMAS)
+        return [x for x in problems if "恒等" in x]
+    finally:
+        os.remove(p)
+
+
+hit = probe(graph(sw(True)))
+check("开关指向 LoRA 那支：报", len(hit) == 1, str(hit))
+check("文案带文件名，好让人知道占的是哪个", hit and LORA_FILE in hit[0], "")
+check("文案带真实 GB（不是'未查到'）", hit and "GB" in hit[0], str(hit))
+check("开关切到直连那一支：不报（LazySwitch 根本没跑 LoRA）",
+      not probe(graph(sw(False))), "")
+check("强度 0.85：不报", not probe(graph(sw(True), loader=lora(20, 0.85))), "")
+
+# 只有位置数组、没有命名副本：靠 ZERO_STRENGTH_LOADERS 里那份"从第 0 格起的序"对位。
+# 序少写一格的话 strength 会读到 widgets_values[0] = 文件名 → float 失败 → 漏报，
+# 所以这条同时钉住映射本身。
+check("缺命名副本时按位置序取到强度",
+      len(probe(graph(sw(True), loader=lora(20, named=False)))) == 1, "")
+
+# 开关由别的东西驱动（不是 BOOLConstant）：判不准 → 闭嘴，不拿猜测烦人。
+foreign = node(24, "ExpressionBool", [1], {"expr": "x"},
+               outputs=[{"name": "BOOLEAN", "links": [103]}])
+check("开关来源认不出：宁可不报",
+      not probe(graph(sw(True, bool_link=103), extra=[foreign])), "")
+
+# 认得出的 BOOLConstant 就照常判：true = 走 LoRA 那支 → 报。
+const = node(24, "BOOLConstant", [True], {"value": True},
+             outputs=[{"name": "BOOLEAN", "links": [103]}])
+check("BOOLConstant=true 驱动开关：照样报",
+      len(probe(graph(sw(True, bool_link=103), extra=[const]))) == 1, "")
+const_false = node(24, "BOOLConstant", [False], {"value": False},
+                   outputs=[{"name": "BOOLEAN", "links": [103]}])
+check("BOOLConstant=false 驱动开关：不报",
+      not probe(graph(sw(True, bool_link=103), extra=[const_false])), "")
+
+# 没开关、LoRA 直接怼下游：那就是铁定白付。
+bare = {"nodes": [lora(20), node(23, "KSamplerSelect", [], {})],
+        "links": [[100, 20, 0, 23, 0, "MODEL"]]}
+check("LoRA 直连下游（无开关）：报", len(probe(bare)) == 1, "")
+
+# --- 5. links 数组里的 null 空洞 ---------------------------------------------
+print("--- 摘线留下的 null ---")
+# 前端断开一根线时是把 ``links`` 那一格写成 null、**数组不缩短**（下标要留给别的线）。
+# 改前这里直接 ``len(link)`` 抛 TypeError，整张图判不了 —— 触发场景就是 10 步图
+# 摘掉 🎛→③-3 那根线之后跑 --fix 自检。
+p = write({"nodes": [good], "links": [None, None]})
+try:
+    problems, _ = cw.check_file(p, SCHEMAS)
+    check("null 槽不算故障（也不炸）", not problems, str(problems))
+except TypeError as exc:
+    check("null 槽不算故障（也不炸）", False, repr(exc))
+finally:
+    os.remove(p)
 
 print("\n%s" % ("ALL PASS" if not FAILS else "FAILED: %s" % ", ".join(FAILS)))
 raise SystemExit(1 if FAILS else 0)
