@@ -29,6 +29,13 @@
 - ``MARQUEE_SUBTITLE_QC``    重渲上限，默认 3（2026-09-30 由 2 校准上调）；
   ``0`` = 整个质检关闭。注意这是**重渲**次数，首渲之外最多再试 3 次。
 - ``MARQUEE_SUBTITLE_QC_STEP`` 取样步长（帧），默认 3（8Hz）。
+- ``MARQUEE_SUBTITLE_QC_COPY`` 默认 ``0``。设 ``1`` 后，一旦判定"烧出来的字就是本段
+  台词"（:func:`dialogue_copy` 重合度 >= ``_COPY_RATIO``），已重渲过 1 次就**止损**：
+  不再换种子重烧，manifest 记 ``subtitle_qc=copy``（第四态，见 :mod:`nodes`）。
+  来历（2026-12-24 v16）：段 3、段 4 各连烧 4 次用尽，按当时实测 150–350 秒/步，
+  每一刀 30–90 分钟；而这类烧字换种子只挪位置、不保证消掉。默认**关**的原因同样是
+  实测：段 2 同是台词复现，第 1 次重渲就干净了 —— 砍预算会把本可修好的段直接
+  交付成烧字段。所以这是止损旋钮，不是"更聪明"的默认值。
 """
 
 import os
@@ -50,6 +57,82 @@ _MIN_CONF = 0.70
 _MIN_LEN = 2
 _PERSIST_S = 0.6          # 同/近似文本须在该窗口内出现 >=2 个样本
 _BAND = 0.42              # 底部字幕带高度占比（真字幕在 y≈0.69-0.77，留余量）
+
+#: 判定"OCR 命中的就是本段台词"的重合度下限。定标依据是 12-24 现场：段 2 烧出的
+#: 「汝与曹贼何异」对台词行 ``<d>[Chinese] 汝与曹贼何异？</d>`` 是**逐字包含**
+#: （OCR 少读一个问号），重合度 1.0；留余量给 OCR 少读一两字与近义改写。
+_COPY_RATIO = 0.62
+
+#: 台词块。``<d>`` 里先是一段可选的 ``[语言]`` 标签（本包 PACK 契约要求带），
+#: 剩下的才是真要说的话。DOTALL：台词可以换行。
+_DIALOGUE_RE = re.compile(r"<d>(.*?)</d>", re.S)
+_LANG_TAG_RE = re.compile(r"^\s*\[[^\]]{0,24}\]\s*")
+#: 比对时一律丢掉的字符：标点、空白、括号、Markdown 痕迹（OCR 与提示词两边都丢）。
+_PUNCT_RE = re.compile(r"[\s\W_]+", re.U)
+
+
+def dialogue_copy(hits, prompt):
+    """命中的烧字里有几句是**本段台词的逐字/近似复现**。
+
+    为什么要单独判这一类：本包的模块头写着"H3 把 ``<d>`` 台词当字幕画进画面"，
+    而 12-24 那一趟给出了它的代价 —— 段 3 连烧 4 次（3 次重渲全用尽）、段 4 同样
+    用尽，按当时实测 150–350 秒/步，每一刀都是 30–90 分钟。烧出来的字符串就是
+    台词本身时，换种子只挪位置、**不保证消掉**（本包 12-13 对音频毛刺是同一条
+    实测结论），禁令阶梯也改不动它（``prompt_pack.py`` 记着两次升级都被证伪）。
+    所以这一类该**止损 + 改写法**，而不是继续重烧。
+
+    返回 ``[{'text','t','line','ratio'}]``；没有命中、没有台词、都不像 → ``[]``。
+    只做纯字符串比对，不碰 OCR、不碰渲染。
+    """
+    if not hits or not prompt:
+        return []
+    lines = [s for s in (_LANG_TAG_RE.sub("", m).strip()
+                         for m in _DIALOGUE_RE.findall(str(prompt))) if s]
+    if not lines:
+        return []
+    norms = [(_norm(l), l) for l in lines]
+    out = []
+    for h in hits or []:
+        txt = _norm(h.get("text") or "")
+        if len(txt) < _MIN_LEN:
+            continue
+        best, best_ratio = None, 0.0
+        for norm, raw in norms:
+            r = _overlap(txt, norm)
+            if r > best_ratio:
+                best, best_ratio = raw, r
+        if best is not None and best_ratio >= _COPY_RATIO:
+            out.append({"text": h.get("text"), "t": h.get("t"),
+                        "line": best, "ratio": round(best_ratio, 2)})
+    return out
+
+
+def _norm(text):
+    """比对用的归一化：丢掉标点/空白/下划线，大小写统一。
+
+    ★ 只用于比较，日志里给出的仍是原句 —— 诊断文案要能被人工复核（本包约定）。
+    """
+    return _PUNCT_RE.sub("", str(text)).lower()
+
+
+def _overlap(hit, line):
+    """**命中**有多大比例是这句台词抄来的（不是"两段有多像"）。
+
+    方向是承重的：问的是"画面里这几个字来自哪句台词"，所以分母是命中的长度。
+    写成对称的相似度会漏掉正要抓的那一类 —— 「汝与曹贼何异」(6 字) 对一句 40 字
+    的台词，Jaccard 类指标只有 0.15，而它恰恰是最确定的逐字复现。
+
+    * 命中整段落在台词里 → ``1.0``；
+    * 否则按"命中里有多少字符出现在这句里"计，再按长短悬殊打折，
+      免得三个字的画面字因为凑巧都是常用字被判成抄台词。
+    """
+    if not hit or not line:
+        return 0.0
+    if hit in line:
+        return 1.0
+    covered = sum(1 for ch in set(hit) if ch in line) / float(len(set(hit)))
+    lo, hi = sorted((len(hit), len(line)))
+    return covered * (lo / float(hi))
 
 
 def max_attempts():
@@ -124,7 +207,22 @@ def _ocr():
              "rapidocr-onnxruntime（可用 MARQUEE_SUBTITLE_QC=0 显式关闭质检）", e)
         return None
     try:
-        _OCR = RapidOCR()
+        # ★ 2026-12-24：默认 config.yaml 的 ``Det.limit_type: min`` / ``limit_side_len: 736``
+        #   会把 864×201 的底部字幕带**放大**到 736 高（≈3168×736，2.3 MP）再做检测 ——
+        #   字还小的时候放大没错，但字幕带是宽扁条，min 边被拉到 736 等于把整条带子
+        #   放大 3.7 倍，单帧 0.57 s、一段 294 帧 ≈ 56 s，把渲染主线程（prompt_worker）
+        #   堵在 CPU 上。改成 ``max`` / 736（缩到 736×171，0.13 MP）并关掉只判 0°/180°
+        #   的角度分类后实测 0.072 s/帧（约 8 倍）；把「汝与曹贼何异」按 18/22/26/32 px
+        #   字高合成到真实 864×480 底部带上，新旧配置检出同一行（conf 0.77–0.86 ≥
+        #   _MIN_CONF）。``det_model_path=""`` 是 RapidOCR 的 UpdateParameters 要求的
+        #   占位（传任何一个 ``det_*`` 键就必须带它，否则 KeyError；它自己按包内
+        #   config.yaml 补真路径）。旧版库不认这些参数时回退默认配置，质检功能不变。
+        _fast = dict(det_limit_type="max", det_limit_side_len=736,
+                     det_model_path="", use_angle_cls=False)
+        try:
+            _OCR = RapidOCR(**_fast)
+        except Exception:
+            _OCR = RapidOCR()
     except Exception as e:
         warn("subtitle QC: ⚠ RapidOCR 初始化失败（%s）—— 防字幕兜底**已失效**，"
              "本轮不扫描、也不会因烧字重渲", e)
@@ -151,6 +249,9 @@ def scan(path):
     只读不写、异常自吞（宁可放过不可误伤渲染）。取样默认 8Hz，
     单段 175-345 帧约 60-115 次 OCR ≈ 16-33s（2026-12-04 onnxruntime 1.32 CPU
     实测，五段分别 15.8 / 18.2 / 33.1 / 19.4 / 23.1s），相对 7-13 分钟的渲染可忽略。
+    ★ 2026-12-24：在 864×480 / 294 帧的段上实测默认配置已是 ~0.57 s/帧（受渲染
+    主线程争用影响整段可达 90–105 s），见 :func:`_ocr` 里把检测输入从 3168×736
+    改回 736×171 的说明；改后 ~0.07 s/帧、整段 ≈ 7–10 s。
 
     ★ 返回值三态（2026-12-05 第 7 轮修）：**列表 = 真扫过**（空表 = 干净），
       ``None`` = 压根没扫成。以前"没扫成"也返回空表，与"扫过且干净"在返回值上

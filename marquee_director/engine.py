@@ -27,6 +27,7 @@ Two ways to build that keyframe, and the difference is the point of ``handoff_mo
 
 import math
 import os
+import sys
 
 import comfy.model_management
 import node_helpers
@@ -47,6 +48,7 @@ from .core.grid import (
 from .h3.core_nodes import (
     FRAME_RESCALE,
     MiniMaxH3AddGuide,
+    MiniMaxH3LatentUpscaleWithModel,
     MiniMaxH3ReferenceToVideo,
     video_latent_t,
 )
@@ -64,6 +66,7 @@ from .h3.vram import (
     free_ram_bytes,
     headroom_bytes,
     memory_readout,
+    pin_bookkeeping,
     reclaim_ram,
 )
 from .core.env import env_float, env_int
@@ -75,6 +78,8 @@ from .h3.tensors import slice_audio
 from .face_refine import apply_face_refine  # noqa: E402  (见上)
 from . import teacache as teacache_mod  # noqa: E402  (TeaCache 时间步缓存)
 from . import stepclock as stepclock_mod  # noqa: E402  (段内去噪墙钟：每步真实秒数)
+from . import sparse_guard as sparse_guard_mod  # noqa: E402  (稠密判据去 GPU 同步)
+from . import session as session_mod  # noqa: E402  (digest for per-run ref VAE cache)
 # 只借它的**测量**函数（noise_bursts / noise_burst_note）做音频质检，不碰母带链。
 # video_io 本来就在模块层硬依赖 audio_master，这里不多引一个新依赖。
 from . import audio_master as audio_master_mod  # noqa: E402  (见上)
@@ -124,6 +129,345 @@ def _reference_conditioning(settings, segment):
     if aug is not None:
         positive = node_helpers.conditioning_set_values(
             positive, {"minimax_visual_cond_noise_aug": float(aug)})
+    aud_aug = settings.get("audio_cond_aug")
+    if aud_aug is not None:
+        positive = node_helpers.conditioning_set_values(
+            positive, {"minimax_audio_cond_noise_aug": float(aud_aug)})
+    return positive, latent
+
+
+def _env_audio_cond_aug():
+    """Read optional MARQUEE_AUDIO_COND_AUG in [0.0, 1.0]; empty/invalid -> None."""
+    raw = os.environ.get("MARQUEE_AUDIO_COND_AUG", "").strip()
+    if not raw:
+        return None
+    try:
+        return min(max(float(raw), 0.0), 1.0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _ensure_audio_feather_compat():
+    """Lazily enable installed ComfyUI-MiniMax-H3-Audio-Guide-Feather runtime hook."""
+    cached = sys.modules.get("marquee_ext_audio_guide_feather_compat")
+    if cached is not None:
+        fn = getattr(cached, "ensure_h3_audio_feather_compat", None)
+        if callable(fn):
+            fn()
+            return True
+    for mod_name, mod in list(sys.modules.items()):
+        if mod_name.endswith(".compat") and "Audio-Guide-Feather" in mod_name:
+            fn = getattr(mod, "ensure_h3_audio_feather_compat", None)
+            if callable(fn):
+                fn()
+                return True
+    try:
+        custom_root = os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        compat_path = os.path.join(
+            custom_root, "ComfyUI-MiniMax-H3-Audio-Guide-Feather", "compat.py")
+        if os.path.isfile(compat_path):
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "marquee_ext_audio_guide_feather_compat", compat_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["marquee_ext_audio_guide_feather_compat"] = mod
+                spec.loader.exec_module(mod)
+                fn = getattr(mod, "ensure_h3_audio_feather_compat", None)
+                if callable(fn):
+                    fn()
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _patcher_of(holder):
+    """返回 holder 对应的 ModelPatcher：CLIP/VAE 挂在 ``.patcher``，DiT 本身即 patcher。"""
+    if holder is None:
+        return None
+    if (callable(getattr(holder, "partially_unload_ram", None))
+            or callable(getattr(holder, "partially_unload", None))):
+        return holder
+    return getattr(holder, "patcher", None)
+
+
+def _release_patcher_ram(holder):
+    patcher = _patcher_of(holder)
+    fn = getattr(patcher, "partially_unload_ram", None)
+    if fn is None:
+        return 0
+    sync_fn = getattr(comfy.model_management, "sync_all_offload_streams", None)
+    if callable(sync_fn):
+        try:
+            sync_fn()
+        except Exception:
+            pass
+    return int(fn(1 << 40) or 0)
+
+
+def _release_patcher_vram(holder):
+    patcher = _patcher_of(holder)
+    fn = getattr(patcher, "partially_unload", None)
+    if fn is None:
+        return 0
+    load_dev = getattr(patcher, "load_device", None)
+    if load_dev is not None and getattr(load_dev, "type", None) == "cpu":
+        return 0
+    sync_fn = getattr(comfy.model_management, "sync_all_offload_streams", None)
+    if callable(sync_fn):
+        try:
+            sync_fn()
+        except Exception:
+            pass
+    offload = getattr(patcher, "offload_device", None)
+    return int(fn(offload, 1 << 40) or 0)
+
+
+def _clear_stream_cast_buffers():
+    """清理 ComfyUI v0.50 只增不减的 offload 流 cast 缓冲，不动 dynamic_pins。"""
+    mm = comfy.model_management
+    scb = getattr(mm, "STREAM_CAST_BUFFERS", None)
+    sacb = getattr(mm, "STREAM_AIMDO_CAST_BUFFERS", None)
+    if not isinstance(scb, dict) and not isinstance(sacb, dict):
+        return 0
+    streams = set()
+    if isinstance(scb, dict):
+        streams.update(scb.keys())
+    if isinstance(sacb, dict):
+        streams.update(sacb.keys())
+    if not streams:
+        return 0
+
+    for stream in streams:
+        if stream is not None and callable(getattr(stream, "synchronize", None)):
+            try:
+                stream.synchronize()
+            except Exception:
+                pass
+    sync_offload = getattr(mm, "sync_all_offload_streams", None)
+    if callable(sync_offload):
+        try:
+            sync_offload()
+        except Exception:
+            pass
+    sync_all = getattr(mm, "synchronize", None)
+    if callable(sync_all):
+        try:
+            sync_all()
+        except Exception:
+            pass
+
+    freed = 0
+    if isinstance(scb, dict):
+        for buf in scb.values():
+            try:
+                nb = getattr(buf, "nbytes", None)
+                if nb is not None:
+                    freed += max(0, int(nb))
+                else:
+                    freed += max(0, int(buf.numel() * buf.element_size()))
+            except Exception:
+                pass
+        scb.clear()
+    if isinstance(sacb, dict):
+        for buf in sacb.values():
+            try:
+                size_fn = getattr(buf, "size", None)
+                if callable(size_fn):
+                    freed += max(0, int(size_fn() or 0))
+            except Exception:
+                pass
+        sacb.clear()
+
+    if hasattr(mm, "LARGEST_CASTED_WEIGHT"):
+        mm.LARGEST_CASTED_WEIGHT = (None, 0)
+    if hasattr(mm, "LARGEST_AIMDO_CASTED_WEIGHT"):
+        mm.LARGEST_AIMDO_CASTED_WEIGHT = (None, 0)
+    return int(freed)
+
+
+def _release_stage_vram(holders, stage_label):
+    """阶段切换时释放指定动态模型的 GPU 显存残留与 offload 流缓冲。"""
+    if not env_int("MARQUEE_RELEASE_STAGE_VRAM", 1, 0, 1):
+        return 0
+    seen = set()
+    model_freed = 0
+    for holder in holders:
+        patcher = _patcher_of(holder)
+        if patcher is None:
+            continue
+        pid = id(patcher)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            model_freed += max(0, _release_patcher_vram(patcher))
+        except Exception as exc:
+            log("⚠ 显存清场（%s）失败（%s: %s）", stage_label, type(exc).__name__, exc)
+    cast_freed = 0
+    try:
+        cast_freed = max(0, int(_clear_stream_cast_buffers() or 0))
+    except Exception as exc:
+        log("⚠ 流缓冲清场（%s）失败（%s: %s）", stage_label, type(exc).__name__, exc)
+    total = model_freed + cast_freed
+    if total > 0:
+        try:
+            comfy.model_management.soft_empty_cache()
+        except Exception:
+            pass
+        if model_freed > 0 and cast_freed > 0:
+            log("显存清场（%s）：释放残留显存 %.0f MB（模型 %.0f + 流缓冲 %.0f；MARQUEE_RELEASE_STAGE_VRAM=0 可关）",
+                stage_label, total / 2 ** 20, model_freed / 2 ** 20, cast_freed / 2 ** 20)
+        else:
+            log("显存清场（%s）：释放残留显存 %.0f MB（MARQUEE_RELEASE_STAGE_VRAM=0 可关）",
+                stage_label, total / 2 ** 20)
+    return total
+
+
+def _release_dit_pin_before_te(settings):
+    """在 TE（15 GB）上场前，按内存/pin 压力释放常驻 DiT 的 pinned RAM。
+
+    第 2 段起 ``unload_every=0`` 会让 DiT 仍占满 12.7 GB pinned 预算；此时 TE
+    进来会把 DiT 的注册页卸载却留着 hostbuf 物理页，同时把可用物理内存压到 4~5 GB，
+    导致 DiT 后续单步从 46s 退化到 124s（慢 2.7 倍）。这里只释放 pinned RAM，
+    绝不调 ``unload_all_models()`` 或 ``cleanup_models()``，模型对象与 LoRA 补丁原样保留。
+    """
+    raw_mode = str(os.environ.get("MARQUEE_RELEASE_DIT_PIN_BEFORE_TE", "auto")).strip().lower()
+    if raw_mode in ("0", "off", "false", "no"):
+        return 0
+    model = (settings or {}).get("model")
+    patcher = _patcher_of(model)
+    if patcher is None:
+        return 0
+    dit_ram = 0
+    for attr in ("pinned_memory_size", "loaded_ram_size"):
+        fn = getattr(patcher, attr, None)
+        if callable(fn):
+            try:
+                dit_ram = max(dit_ram, int(fn() or 0))
+            except Exception:
+                pass
+    if dit_ram <= 0:
+        return 0
+    if raw_mode not in ("1", "on", "true", "yes"):
+        avail_phys = free_ram_bytes()
+        low_phys = avail_phys is not None and avail_phys < 18 * 2 ** 30
+        pb = pin_bookkeeping()
+        max_pin = pb.get("max_pin")
+        total_pinned = pb.get("total_pinned")
+        high_pin = (isinstance(max_pin, (int, float)) and max_pin > 0
+                    and isinstance(total_pinned, (int, float))
+                    and total_pinned >= 0.7 * max_pin)
+        if not (low_phys or high_pin):
+            return 0
+    try:
+        freed = _release_patcher_ram(model)
+    except Exception as exc:
+        log("⚠ 文本编码前释放 DiT pinned 内存失败（%s: %s）",
+            type(exc).__name__, exc)
+        return 0
+    if freed > 0:
+        log("文本编码前：先放掉常驻 DiT 的 %.1f GB pinned 主机内存"
+            "（为 TE 腾出预算，避免第 2 段起争抢换页；"
+            "MARQUEE_RELEASE_DIT_PIN_BEFORE_TE=0 可关）；%s",
+            freed / 2 ** 30, memory_readout() or "内存读数取不到")
+    return freed
+
+
+def _cached_reference_conditioning(settings, segment):
+    """Per-run ref image VAE encode cache wrapper around ``_reference_conditioning``.
+
+    The cache dict lives only on ``settings["_ref_vae_cache"]`` for a single
+    ``H3Director.execute`` call and is cleared once the segment loop finishes.
+    """
+    if settings.get("audio_cond_aug") is None:
+        env_aud_aug = _env_audio_cond_aug()
+        if env_aud_aug is not None:
+            settings = dict(settings, audio_cond_aug=env_aud_aug)
+    cache = settings.get("_ref_vae_cache")
+    images = segment.get("images") or []
+    vae = settings.get("vae")
+    if (not env_int("MARQUEE_CACHE_REF_VAE", 1, 0, 1)
+            or not isinstance(cache, dict)
+            or not images
+            or bool(segment.get("videos"))
+            or vae is None
+            or not callable(getattr(vae, "encode", None))):
+        return _reference_conditioning(settings, segment)
+
+    try:
+        from comfy_extras.nodes_minimax_h3 import (
+            CANVAS_MULTIPLE,
+            REF_IMAGE_SHORT_EDGE,
+            _resize,
+        )
+    except Exception:
+        return _reference_conditioning(settings, segment)
+
+    width, height = int(settings["width"]), int(settings["height"])
+    ref_size = settings.get("ref_image_size", "match")
+    image_blocks = []
+    hits = 0
+    misses = 0
+
+    for img in images:
+        if not torch.is_tensor(img) or img.ndim < 3:
+            return _reference_conditioning(settings, segment)
+        h, w = int(img.shape[1]), int(img.shape[2])
+        if h <= 0 or w <= 0:
+            return _reference_conditioning(settings, segment)
+        if ref_size == "match":
+            scale = min(1.0, math.sqrt((width * height) / (w * h)))
+        else:
+            scale = min(1.0, REF_IMAGE_SHORT_EDGE / min(w, h))
+        tw = max(CANVAS_MULTIPLE, round(w * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+        th = max(CANVAS_MULTIPLE, round(h * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+        ckey = (id(vae), width, height, ref_size, tuple(img.shape),
+                session_mod.digest(img[:1]))
+        if ckey in cache:
+            z = cache[ckey]
+            hits += 1
+        else:
+            resized = _resize(img[:1], tw, th, "disabled")
+            z = vae.encode(resized)
+            if len(cache) >= 32:
+                cache.pop(next(iter(cache)))
+            cache[ckey] = z
+            misses += 1
+        image_blocks.append({
+            "kind": "image",
+            "latent_h": th // 16,
+            "latent_w": tw // 16,
+            "latent": z,
+        })
+
+    if hits > 0:
+        log("参考图 VAE 缓存：复用 %d 张、新编 %d 张（跳过重复 VideoVAE 挂载）",
+            hits, misses)
+
+    # 分离 DiT VAE 高清参考与 Qwen3-VL 语义参考分辨率：
+    # comfy/text_encoders/minimax.py 默认 max_pixels=12845056，大图直喂 32B VLM 会让
+    # 每段 TE 预填充从 ~1 分钟暴涨到 8.5~9 分钟；DiT 已经拿到上方按 ref_size 独立编码
+    # 的高清 minimax_refs VAE latent，TE 默认走 "match" 即可显著提速且不损画质。
+    te_mode = str(os.environ.get("MARQUEE_TE_REF_SIZE", "match")).strip().lower()
+    te_settings = dict(settings, vae=None)
+    if te_mode == "match" and ref_size != "match":
+        te_settings["ref_image_size"] = "match"
+        log("参考图语义编码：TE 走 match（避免 32B VLM 大图预填充耗时 8+ 分钟），"
+            "DiT VAE 仍保持 %s 高清（MARQUEE_TE_REF_SIZE=same 可切回同尺寸）", ref_size)
+    elif te_mode in ("max",):
+        te_settings["ref_image_size"] = "max"
+
+    positive, latent = _reference_conditioning(te_settings, segment)
+    existing = (
+        list(positive[0][1].get("minimax_refs", []))
+        if (positive and len(positive[0]) > 1 and isinstance(positive[0][1], dict))
+        else []
+    )
+    positive = node_helpers.conditioning_set_values(
+        positive, {"minimax_refs": image_blocks + existing})
     return positive, latent
 
 
@@ -189,7 +533,13 @@ def audio_latent_report(samples, label="", watch=AUDIO_LATENT_WATCH):
 
 
 def _sampler_label(settings):
-    """返回实际一采配置（采样器 + 真实 forward 步数），供事前/事后诊断共用。"""
+    """返回实际一采配置（采样器 + 真实 forward 步数），供事前/事后诊断共用。
+
+    ★ 这个函数必须**自足**：包里有几个离线测试按 AST 把 `_sampler_label` 单独抠出来
+      执行（``tests/test_v03_teacache_steps.py`` 等），它一旦去调别的模块级函数，
+      那些测试就会变成 NameError 而不是断言失败。采样器名字的取法因此留在本函数
+      内部，需要单独拿到名字时走 :func:`_sampler_name`（从本函数的输出里取）。
+    """
     sampler = (settings or {}).get("sampler")
     fn = getattr(sampler, "sampler_function", None)
     implementation = fn if fn is not None else type(sampler)
@@ -212,6 +562,14 @@ def _sampler_label(settings):
     except (TypeError, ValueError):
         _tc = 0.0
     label += (" · TeaCache 关" if _tc <= 0.0 else " · TeaCache %.2f" % _tc)
+    # ★ 低噪补步（``H3SigmaRefine``）把表变长：读数必须先报**实跑**的 forward 次数，
+    #   再补一句标称 —— 「写 8 步实跑 10 步」那类标题与实际值不一致的账是 12-05 记的。
+    #   只用 getattr：本函数要被离线测试单独 AST 抠出来执行（见上面的 ★）。
+    _sig = (settings or {}).get("sigmas")
+    _nom = getattr(_sig, "h3_sigma_nominal_steps", None)
+    _add = getattr(_sig, "h3_sigma_extra_steps", None)
+    if _nom and _add:
+        label += " · 标称 %d 步 + 低噪补 %d 点" % (int(_nom), int(_add))
     return label
 
 
@@ -220,7 +578,16 @@ def _sampler_risk_note(settings):
     label = _sampler_label(settings)
     # 比**采样器那半截**：第 8 轮起 label 尾巴上还挂着 TeaCache 状态，拿整条
     # 字符串相等去判"是不是 euler + 8 步"会在看不见的地方失灵。
-    if label.split(" · ")[0] == "euler + 8 步":
+    name = str(label).split(" + ", 1)[0]
+    # ★ 步数那半截要按**标称**比：低噪补步（H3SigmaRefine）把表变长但不换轨迹，
+    #   NaN 那笔账记的是 euler 跑 TurboFusion w6a8 那条链，补几步都还在同一条链上。
+    #   直接比 label 里的实跑步数，补一步这条护栏就静默消失 —— 丢的是护栏不是噪音。
+    #   标称取不到（没接补步节点，或张量属性被 ``.to()`` 磨掉）就退回实跑步数，
+    #   与补步前的行为一致。
+    sig = (settings or {}).get("sigmas")
+    steps = teacache_mod._steps_of(sig)
+    nominal = int(getattr(sig, "h3_sigma_nominal_steps", 0) or 0) or steps
+    if name == "euler" and nominal == 8:
         return ("当前一采是 %s。TurboFusion w6a8 在这条组合上已有整段 NaN/Inf "
                 "实测；建议开工前改成 res_multistep + simple。若坚持本次配置，"
                 "数值与花屏守卫仍会拦截坏片，不会把通过解码当成通过质检。" % label)
@@ -229,9 +596,9 @@ def _sampler_risk_note(settings):
     #   只写「res_multistep + 10 步」，而同一行下面 3 分钟后的实测是**真实 5 步 +
     #   复用 5 步**（log 421）—— 一半的去噪预算没了，而成片观感就是"隔了层玻璃"。
     #   TeaCache 打开时这条极限必须事前可见（上界，真实值见采样结束后的 teacache 行）。
-    #   步数口径走 ``teacache._steps_of`` 而不是这里的 ``len()-1``：它对 str/bytes
-    #   给 0，本函数自己数会把 "not-a-schedule" 数成 13 步、凭空报一条警告。
-    steps = teacache_mod._steps_of((settings or {}).get("sigmas"))
+    #   步数口径走 ``teacache._steps_of``（上面已经按它数过一次 ``steps``）而不是
+    #   ``len()-1``：它对 str/bytes 给 0，本函数自己数会把 "not-a-schedule" 数成
+    #   13 步、凭空报一条警告。
     try:
         thresh = float((settings or {}).get("teacache_thresh") or 0.0)
     except (TypeError, ValueError):
@@ -253,6 +620,231 @@ def _sampler_risk_note(settings):
     return ""
 
 
+# ---------------------------------------------------------------------------
+# 采样配方核对：底板 / 蒸馏 LoRA 各自的官方配方
+# ---------------------------------------------------------------------------
+#
+# ComfyUI 自己就带着 H3 的官方工作流模板（``comfyui_workflow_templates_json/
+# templates/video_minimax_h3_*.json`` 与 ``video_pika_h3_flex_*.json``），模板
+# 里写死了每个底板 / LoRA 该配哪个采样器、哪条 sigma 表。本包交付的每条链都
+# 跑在这些模板之上，所以**那些数字是发布方的规格，不是本包的经验值**。
+#
+# ★ 为什么要在渲染前核对：蒸馏出来的权重只在它自己那条采样轨迹上是对的。
+#   ``pika_h3_flex_*`` 是蒸馏 LoRA，官方给的是 LCM 采样器 + 一条固定的 6 步
+#   sigma 表；拿底板的 ``res_multistep`` + ``simple`` 调度去跑它，跑的是另一条
+#   轨迹 —— 结构还在、质感不在，而**渲染日志里一个字都没有**：步数写着 10 或 20、
+#   采样器写着 res_multistep、TeaCache 关着，一切看着都正常。
+#
+# 数字逐位取自官方模板的 ``ManualSigmas`` 控件值（``KSamplerSelect`` = 'lcm'）。
+
+OFFICIAL_SAMPLER_RECIPES = {
+    "flex_lcm": {
+        "label": "pika_h3_flex 蒸馏 LoRA",
+        "sampler": "lcm",
+        "sigmas": (1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0),
+    },
+}
+
+#: 认出 LoRA 家族的判据。**这些是从本机真实 LoRA 文件里读出来的**（2026-12-21
+#: 实测 ``D:\\models\\loras``），不是猜的：
+#:
+#:   ``pika_h3_flex_ref2va_v1_bf16.safetensors``
+#:     ``converted_layout = comfyui_minimax_h3``、``baked_scale = 1.0``、
+#:     ``conversion = "qkv block-diag fused ...; alpha folded into lora_B"``、
+#:     ``base_model = MiniMaxAI/MiniMax-H3``
+#:
+#:   ``minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors``
+#:     ``source_format = "Diffusers PEFT LoRA"``、``training_rank`` /
+#:     ``training_alpha``、``swi_glu_mapping``
+#:
+#: ★ **两个文件的 metadata 里都没有自己的文件名**（没有 ``ss_output_name`` 这类
+#:   键），也没有 "flex" / "pika" 这类字样 —— 早期版本按"文件名里带 flex"来匹配，
+#:   在本机**永远不会开口**。所以判据必须落在真正存在的键上。
+LORA_FAMILY_BY_METADATA = (
+    # (family, key, value fragment; the key must be present)
+    ("flex_lcm", "converted_layout", "comfyui_minimax_h3"),
+    ("flex_lcm", "baked_scale", ""),
+)
+
+#: 名字里带这些片段的 LoRA（万一将来有一个把名字写进了 metadata）也按对应配方核对。
+RECIPE_BY_LORA_MARKER = (
+    ("flex", "flex_lcm"),
+)
+
+#: sigma 表比对的容差。官方表是十进制字面量，本地调度节点重算出来的值会有
+#: 末位差；1e-4 足以分开"同一条表"与"另一条表"。
+SIGMA_TABLE_TOLERANCE = 1e-4
+
+
+def _sampler_name(settings):
+    """The sampler's own name, without the step count the label carries.
+
+    Derived from :func:`_sampler_label` rather than re-extracted here: the
+    sampler's name is decided in one place, and that place has to stay
+    self-contained for the AST-extracted offline tests (see its docstring).
+    """
+    label = _sampler_label(settings or {})
+    return str(label).split(" + ", 1)[0].strip()
+
+
+def _lora_metadata(settings):
+    """The loaded LoRA's safetensors metadata, if the core told us.
+
+    ComfyUI's ``LoraLoader`` hangs it on the model patcher
+    (``comfy/sd.py:129`` -- ``set_attachments("lora_metadata", ...)``), and
+    ``ModelPatcher.clone`` copies the attachments along (``model_patcher.py:
+    463-469``), so it survives every node in the chain between the LoRA loader
+    and the settings node. Only the **last** LoRA loaded survives: a chain of
+    LoRA loaders overwrites the attachment each time.
+
+    No metadata means no answer. That is not the same as "there is no LoRA" --
+    it just means this package has nothing to check against, so it says
+    nothing.
+    """
+    model = (settings or {}).get("model")
+    getter = getattr(model, "get_attachment", None)
+    if getter is None:
+        return None
+    try:
+        meta = getter("lora_metadata")
+    except Exception:
+        return None
+    return meta if isinstance(meta, dict) else None
+
+
+def _lora_family(settings):
+    """Which published recipe family this LoRA belongs to, or ``None``.
+
+    ``None`` means "I don't know what this is" -- a base checkpoint, an
+    unrelated LoRA, or a metadata block this package has no rule for. All
+    three stay silent.
+    """
+    meta = _lora_metadata(settings)
+    if not meta:
+        return None
+    for family, key, fragment in LORA_FAMILY_BY_METADATA:
+        if key not in meta:
+            continue
+        value = meta.get(key)
+        if fragment and fragment not in str(value):
+            continue
+        return family
+    blob = " ".join(str(v) for v in meta.values()).lower()
+    for marker, family in RECIPE_BY_LORA_MARKER:
+        if marker in blob:
+            return family
+    return None
+
+
+def _sigmas_match(actual, expected):
+    """Do two sigma tables describe the same schedule?"""
+    actual = [float(v) for v in (actual or ())]
+    expected = [float(v) for v in (expected or ())]
+    if len(actual) != len(expected):
+        return False
+    return all(abs(a - b) <= SIGMA_TABLE_TOLERANCE
+               for a, b in zip(actual, expected))
+
+
+def _sigma_low_noise_refine(actual, expected):
+    """Is `actual` the official table with **only its low-noise tail re-spaced**?
+
+    Exactly the shape ``sigma_refine.refine_sigma_values`` produces, and every
+    part of it is a measured fact about the two tables:
+
+    * same starting sigma and same ending sigma;
+    * a head preserved point-for-point within ``SIGMA_TABLE_TOLERANCE``, covering
+      at least half of the official points (the whole point of the node is that
+      the high-noise region stays untouched);
+    * strictly more points than the official table (补步只会加长);
+    * monotone non-increasing after the head (a schedule, not noise).
+
+    Used by :func:`sampler_recipe_note` so the low-noise supplement -- a
+    deliberate P0 feature -- is not diagnosed as "user changed the recipe", and
+    so the advice never tells anyone to delete the extra steps.  A different
+    sampler schedule, a hand-made table, or a threshold so high that the whole
+    table got re-spaced still get reported, because their head does not survive.
+    """
+    actual = [float(v) for v in (actual or ())]
+    expected = [float(v) for v in (expected or ())]
+    if len(actual) < 3 or len(expected) < 3:
+        return False
+    if len(actual) <= len(expected):
+        return False
+    if abs(actual[0] - expected[0]) > SIGMA_TABLE_TOLERANCE:
+        return False
+    if abs(actual[-1] - expected[-1]) > SIGMA_TABLE_TOLERANCE:
+        return False
+    head = 0
+    while head < len(expected) and head < len(actual) and \
+            abs(actual[head] - expected[head]) <= SIGMA_TABLE_TOLERANCE:
+        head += 1
+    if head < max(2, (len(expected) + 1) // 2):
+        return False
+    tail = actual[head - 1:]
+    return all(tail[i] >= tail[i + 1] - SIGMA_TABLE_TOLERANCE
+               for i in range(len(tail) - 1))
+
+
+def sampler_recipe_note(settings):
+    """Compare the live sampling recipe against the official one for this LoRA.
+
+    Speaks only when it can be certain: the LoRA family is recognisable, and
+    the sampler or the sigma table differs from the published recipe for it.
+    A base checkpoint, a missing metadata block, or a matching recipe all stay
+    silent.
+
+    The wording stays on the facts: what the published recipe is, and what
+    this run is using. Whether the mismatch is what made the footage look
+    flat is a separate question -- that one needs an A/B on the same seed.
+
+    ★ 低噪补步（``H3SigmaRefine``）是唯一被**豁免**的表差异：它按设计只重排官方表
+      的低噪尾段。把这种表报成"换配方"、再建议用户"sigma 表接成官方那条"，等于让
+      用户把刚装的 P0 功能退回 -- 12-23 第一版就是这么误报的。豁免只认
+      :func:`_sigma_low_noise_refine` 能量出来的形状，高噪区一旦动过照旧开口。
+    """
+    recipe_id = _lora_family(settings)
+    if recipe_id is None:
+        return ""
+    recipe = OFFICIAL_SAMPLER_RECIPES[recipe_id]
+    expected = tuple(recipe["sigmas"])
+
+    actual = _schedule_values((settings or {}).get("sigmas"))
+    sampler = _sampler_name(settings)
+    table_ok = _sigmas_match(actual, expected)
+    sampler_ok = (sampler == recipe["sampler"])
+    refined_tail = (not table_ok) and _sigma_low_noise_refine(actual, expected)
+    if table_ok and sampler_ok:
+        return ""
+    if refined_tail and sampler_ok:
+        return ""
+
+    problems = []
+    if not sampler_ok:
+        problems.append("采样器是 %s，官方给的是 %s" % (sampler, recipe["sampler"]))
+    if not table_ok and not refined_tail:
+        problems.append("sigma 表是 %d 步 %s，官方给的是 %d 步 %s"
+                        % (max(0, len(actual) - 1),
+                           _fmt_sigmas(actual),
+                           len(expected) - 1,
+                           _fmt_sigmas(expected)))
+    fix = ("这一族是蒸馏 LoRA，只在它自己那条采样轨迹上是对的；换配方即可改，"
+           "不必换底板或换种子。要改就把采样器接成 %s" % recipe["sampler"])
+    if not table_ok and not refined_tail:
+        fix += "、sigma 表接成 %s" % _fmt_sigmas(expected)
+    fix += "（官方工作流模板 video_pika_h3_flex_ref2va.json 就是这么给的）。"
+    return "⚠ 采样配方与官方规格不一致（%s）：%s。%s" % (
+        recipe["label"], "，".join(problems), fix)
+
+
+def _fmt_sigmas(values):
+    """A short, readable rendering of a sigma table."""
+    values = [float(v) for v in (values or ())]
+    if not values:
+        return "(空)"
+    return "/".join(("%g" % v) for v in values)
+
+
 def _latent_retry_message(segment, settings, retry_exc):
     """三次重采仍未通过质检后的可执行结论；不要误导成纯随机坏种子。
 
@@ -263,10 +855,17 @@ def _latent_retry_message(segment, settings, retry_exc):
     """
     first_seed = int(segment.get("resolved_seed") or 0)
     label = _sampler_label(settings)
-    if label.split(" · ")[0].endswith("8 步"):
+    # 「是不是那条 8 步 Turbo 链」按**标称**判，理由同 ``_sampler_risk_note``：
+    # 低噪补步把 label 里的实跑步数抬到 9/10，比 endswith("8 步") 等于把这条最有用的
+    # 建议一起删掉。取不到标称就退回 label 原样，与补步前一致。
+    _nom = int(getattr((settings or {}).get("sigmas"),
+                        "h3_sigma_nominal_steps", 0) or 0)
+    if _nom == 8 or (not _nom and label.split(" · ")[0].endswith("8 步")):
         advice = ("不要再盲目换种子：TurboFusion w6a8 的 8 步链请改成 "
                   "res_multistep + simple，然后只重渲失败段；若仍失败，"
-                  "再降低或暂时关闭 LoRA。")
+                  "再降低或暂时关闭 LoRA。"
+                  + ("（读数里步数比 8 大是低噪补步加的，标称仍是这条 8 步链）"
+                     if _nom else ""))
     else:
         advice = ("这不是 8 步 Turbo 链的已知病灶（本次实际是 %s），别再换种子：\n"
                   "  ① 先按上面留证图确认到底是画面坏了还是判据误报；\n"
@@ -649,6 +1248,10 @@ def _pin_latent(positive, latent, anchor, frame_idx=0):
                 audio_latent = audio_latent[..., :max_rt]
             keyframe["audio_latent"] = audio_latent.to(
                 device=target_audio.device, dtype=target_audio.dtype)
+            feather_ticks = env_int("MARQUEE_AUDIO_GUIDE_FEATHER", 0, lo=0, hi=256)
+            if feather_ticks > 0:
+                keyframe["audio_feather_ticks"] = feather_ticks
+                _ensure_audio_feather_compat()
 
     keyframes = list(positive[0][1].get("minimax_keyframes", []))
     keyframes.append(keyframe)
@@ -717,6 +1320,11 @@ HANDOFF_PROFILE = "release"
 # 贴着接缝那个 token 的 mask。采样器那边是 out = out*m + latent_image*(1-m)，所以
 # 0.80 仍然带 20% 的锚，而窗尾到自由区只剩 0.20 的跳变（legacy 是 0.90）。
 REPLAY_EXIT_MASK = 0.80
+
+#: 接缝端释放量的可调下限 / 上限。0 = 窗尾也完全钉死（整窗保持上一段的画面），
+#: 0.95 = 几乎完全交给模型重写。
+SEAM_RELEASE_FLOOR = 0.0
+SEAM_RELEASE_CEIL = 0.95
 # drift 修正沿窗内 T 从 0 抬到 1：修正只落在贴接缝的一侧，窗头保持原值。
 DRIFT_RAMP = True
 
@@ -726,6 +1334,7 @@ DRIFT_RAMP = True
 # seam 值要在 render_segment 里照着公式重算一遍，那就是两处真相。
 PREFIX_STEPS_KEY = "_marquee_continue_prefix_steps"
 CONTINUE_SEAM_KEY = "_marquee_continue_seam_min"
+CONTINUE_RELEASE_KEY = "_marquee_continue_seam_release"
 
 
 def clamp_seam_min_mask(value):
@@ -739,8 +1348,26 @@ def clamp_seam_min_mask(value):
     return max(SEAM_MIN_FLOOR, min(SEAM_MIN_CEIL, n))
 
 
+def clamp_seam_release_mask(value):
+    """User-facing「接缝端释放」. Higher = the frames right before the join are
+    handed back to the model sooner, so the join is softer but less faithful.
+
+    The window is trimmed away at stitch time, so what survives is the first
+    free frame after it. Releasing it earlier gives the model more freedom to
+    keep moving (less of a freeze at the join); releasing it later keeps the
+    last replayed frames closer to the previous take (a tighter join).
+    """
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return REPLAY_EXIT_MASK
+    if not math.isfinite(n):
+        return REPLAY_EXIT_MASK
+    return max(SEAM_RELEASE_FLOOR, min(SEAM_RELEASE_CEIL, n))
+
+
 def prefix_token_weights(prefix_steps, taper_steps=SEAM_TAPER_TOKENS, seam_min=None,
-                         profile=None):
+                         profile=None, release=None):
     """Per-token handoff mask: deepest hold far from the seam, releasing toward it.
 
     The curve is keyed on distance from the window edge, which is what ComfyUI's own
@@ -784,6 +1411,15 @@ def prefix_token_weights(prefix_steps, taper_steps=SEAM_TAPER_TOKENS, seam_min=N
 
     ``seam_min`` is now the far-end hold (it stays "how little of the handoff gets
     redrawn"), ``taper_steps`` only matters for ``profile="legacy"``.
+
+    ``release`` is the mask value at the end of the window -- the frame right
+    before the join. It was a hard-coded constant (``REPLAY_EXIT_MASK``) until
+    2026-12-21, which left the seam strength un-A/B-able from the panel: the
+    window is trimmed at stitch time, so what the audience sees is decided by
+    how much freedom the last replayed frame gets. Lower holds the window
+    closer to the previous take; higher lets the model keep moving into the
+    join. The measurements above were taken at 0.80; other values have not
+    been measured on this machine.
     """
     n = int(prefix_steps)
     if n < 1:
@@ -798,7 +1434,8 @@ def prefix_token_weights(prefix_steps, taper_steps=SEAM_TAPER_TOKENS, seam_min=N
         return tuple(weights)
     # Monotone non-decreasing toward the seam even if the user pushes the hold above
     # the exit value; the exit stays below 1.0 so the boundary step never reopens.
-    exit_ = min(SEAM_MIN_CEIL, max(floor, REPLAY_EXIT_MASK))
+    exit_ = min(SEAM_MIN_CEIL, max(floor, clamp_seam_release_mask(
+        REPLAY_EXIT_MASK if release is None else release)))
     if n == 1:
         return (exit_,)
     last = float(n - 1)
@@ -868,7 +1505,7 @@ def _soft_audio_mask(like, pin_t, release=AUDIO_SOFT_RELEASE_TICKS):
     return mask
 
 
-def apply_latent_continue(latent, anchor, seam_min_mask=None):
+def apply_latent_continue(latent, anchor, seam_min_mask=None, seam_release=None):
     """Copy ``anchor``'s tail into ``latent`` samples and mask it against redraw.
 
     Returns ``(latent, video_tokens, audio_ticks)``.
@@ -917,7 +1554,9 @@ def apply_latent_continue(latent, anchor, seam_min_mask=None):
     out["samples"] = _nested(patched_video, patched_audio, samples)
 
     seam = clamp_seam_min_mask(SEAM_MIN_MASK if seam_min_mask is None else seam_min_mask)
-    weights = prefix_token_weights(t_tail, seam_min=seam)
+    release = clamp_seam_release_mask(
+        REPLAY_EXIT_MASK if seam_release is None else seam_release)
+    weights = prefix_token_weights(t_tail, seam_min=seam, release=release)
     video_mask = _spatial_video_mask(
         int(patched_video.shape[2]),
         t_tail,
@@ -931,6 +1570,7 @@ def apply_latent_continue(latent, anchor, seam_min_mask=None):
     out["noise_mask"] = _nested(video_mask, audio_mask, samples)
     out[PREFIX_STEPS_KEY] = int(t_tail)
     out[CONTINUE_SEAM_KEY] = float(seam)
+    out[CONTINUE_RELEASE_KEY] = float(release)
     # ★ 钉住的这几帧在**稀疏注意力**下得不到特殊待遇（2026-12-11 查上游 + 查本机图）。
     #   社区里针对这件事的做法叫 "sparse hold"（ComfyUI-H3-Motion-Context：接缝附近
     #   carried head + 之后 24 帧保持 dense）。core 0.48.1 的 BlockSparseAttention
@@ -992,7 +1632,7 @@ def next_sigma_ratio(current, sigmas):
 
 
 def live_prefix_weights(prefix_steps, ratio, seam_min=None,
-                        taper_steps=SEAM_TAPER_TOKENS, lift=1.0):
+                        taper_steps=SEAM_TAPER_TOKENS, lift=1.0, release=None):
     """Per-step prefix weights: the static curve plus extra freedom early.
 
     Under ``profile="release"`` the step scaling is applied *above* the static curve
@@ -1011,7 +1651,8 @@ def live_prefix_weights(prefix_steps, ratio, seam_min=None,
     lift = max(0.0, min(1.0, float(lift)))
     legacy = str(HANDOFF_PROFILE).strip().lower() == "legacy"
     out = []
-    for base in prefix_token_weights(prefix_steps, taper_steps, seam_min=floor):
+    for base in prefix_token_weights(prefix_steps, taper_steps, seam_min=floor,
+                                     release=release):
         base = max(0.0, min(1.0, float(base)))
         if legacy:
             value = base * ratio
@@ -1042,11 +1683,13 @@ class _PrefixRemask:
     corrupted frame.
     """
 
-    def __init__(self, prefix_steps, sigmas, video_shape, seam_min=None):
+    def __init__(self, prefix_steps, sigmas, video_shape, seam_min=None, release=None):
         self.prefix_steps = max(0, int(prefix_steps))
         self.sigmas = _schedule_values(sigmas)
         self.video_shape = tuple(int(x) for x in video_shape)
         self.seam_min = clamp_seam_min_mask(SEAM_MIN_MASK if seam_min is None else seam_min)
+        self.release = clamp_seam_release_mask(
+            REPLAY_EXIT_MASK if release is None else release)
         self.steps_seen = 0
 
     def _weights(self, sigma, extra_options=None):
@@ -1054,7 +1697,8 @@ class _PrefixRemask:
             (extra_options or {}).get("sigmas", ()))
         ratio = next_sigma_ratio(sigma, schedule)
         return torch.tensor(
-            live_prefix_weights(self.prefix_steps, ratio, self.seam_min),
+            live_prefix_weights(self.prefix_steps, ratio, self.seam_min,
+                                release=self.release),
             dtype=torch.float32)
 
     def _write(self, mask, weights):
@@ -1103,7 +1747,8 @@ class _PrefixRemask:
             return denoise_mask
 
 
-def install_prefix_remask(model, prefix_steps, sigmas, video_shape, seam_min=None):
+def install_prefix_remask(model, prefix_steps, sigmas, video_shape, seam_min=None,
+                          release=None):
     """Return ``(model_with_hook_or_the_original, state_or_None)``.
 
     The model is *cloned*: a denoise-mask hook is per-render state, and writing
@@ -1118,11 +1763,13 @@ def install_prefix_remask(model, prefix_steps, sigmas, video_shape, seam_min=Non
         patched = model.clone()
         if not callable(getattr(patched, "set_model_denoise_mask_function", None)):
             return model, None
-        state = _PrefixRemask(prefix_steps, sigmas, video_shape, seam_min=seam_min)
+        state = _PrefixRemask(prefix_steps, sigmas, video_shape, seam_min=seam_min,
+                              release=release)
         patched.set_model_denoise_mask_function(state.denoise_mask_function)
         setattr(patched, "_marquee_prefix_remask", state)
-        log("seam remask: 已安装逐 step 掩码（前缀 %d token，seam_min %.2f）",
-            state.prefix_steps, state.seam_min)
+        log("seam remask: 已安装逐 step 掩码（前缀 %d token，seam_min %.2f，"
+            "接缝端释放 %.2f）",
+            state.prefix_steps, state.seam_min, state.release)
         return patched, state
     except Exception as exc:
         log("seam remask: 安装失败，本次用静态掩码（%s）", exc)
@@ -1173,8 +1820,52 @@ def _refine_sampler(settings, pack):
     return comfy.samplers.sampler_object(name)
 
 
+def _video_spatial(samples):
+    """Return ``(latent_h, latent_w)`` for a video tensor or H3 AV NestedTensor."""
+    if samples is None:
+        return None
+    video = samples.unbind()[0] if getattr(samples, "is_nested", False) else samples
+    if not torch.is_tensor(video) or video.ndim < 4:
+        return None
+    return (int(video.shape[-2]), int(video.shape[-1]))
+
+
+def _upscale_av_latent(upscale_model, samples, width, height):
+    """Upscale an H3 video or AV latent using ComfyUI v0.50 native 3D upscaler."""
+    if MiniMaxH3LatentUpscaleWithModel is None:
+        raise RuntimeError(
+            "3D 潜空间放大需要 ComfyUI v0.50+ 的 MiniMaxH3LatentUpscaleWithModel 节点。")
+    out = MiniMaxH3LatentUpscaleWithModel.execute(
+        model=upscale_model,
+        samples={"samples": samples},
+        width=int(width),
+        height=int(height),
+    )[0]
+    return out["samples"]
+
+
+def _upscale_positive_keyframes(upscale_model, positive, width, height):
+    """Clone ``positive`` and upscale any ``minimax_keyframes`` video latents to ``width x height``."""
+    target = (int(height) // 16, int(width) // 16)
+    updated = []
+    for cond_tensor, meta in positive:
+        new_meta = dict(meta) if isinstance(meta, dict) else meta
+        kfs = new_meta.get("minimax_keyframes") if isinstance(new_meta, dict) else None
+        if kfs:
+            new_kfs = []
+            for kf in kfs:
+                nkf = dict(kf)
+                kf_lat = nkf.get("latent")
+                if kf_lat is not None and _video_spatial(kf_lat) != target:
+                    nkf["latent"] = _upscale_av_latent(upscale_model, kf_lat, width, height)
+                new_kfs.append(nkf)
+            new_meta["minimax_keyframes"] = new_kfs
+        updated.append([cond_tensor, new_meta])
+    return updated
+
+
 def refine_samples(settings, samples, positive, seed):
-    """Optional second sample pass over a segment's AV latent.
+    """Optional second sample pass (and/or v0.50 native 3D latent upscale).
 
     Returns ``(samples, note)`` — ``note`` is empty when refine is off, which is
     the case that has to stay byte-identical to the old behaviour.
@@ -1190,15 +1881,14 @@ def refine_samples(settings, samples, positive, seed):
     if not isinstance(pack, dict):
         return samples, ""
     sigmas = pack.get("sigmas")
-    if sigmas is None:
-        # Wired but no schedule: treat as off rather than sampling with pass 1's
-        # sigma table, which would be a full re-generation at denoise=1.
+    upscale_model = pack.get("latent_upscale_model")
+    up_w = int(pack.get("upscale_width") or 0)
+    up_h = int(pack.get("upscale_height") or 0)
+    do_upscale = upscale_model is not None and up_w > 0 and up_h > 0
+    if sigmas is None and not do_upscale:
+        # Wired but no schedule and no upscale: treat as off rather than sampling
+        # with pass 1's sigma table, which would be a full re-generation at denoise=1.
         return samples, ""
-
-    passes = max(1, int(pack.get("passes") or 1))
-    base_model = pack.get("model") or settings["model"]
-    sampler = _refine_sampler(settings, pack)
-    refine_seed = _refine_seed(pack, seed)
 
     # ★ 二采前清显存（可选，默认关；借鉴 AIMixer/ComfyUI_MiniMaxH3_Director
     #   的 clear_vram_before_refine）。同一段里一采的 UNET 还驻留着，二采紧接着
@@ -1210,6 +1900,30 @@ def refine_samples(settings, samples, positive, seed):
         free_between_segments(unload_models=True)
         vram_note = "二采前已卸载模型"
         log("refine: 二采前卸载模型（clear_vram）")
+
+    upscale_note = ""
+    if do_upscale:
+        samples = _upscale_av_latent(upscale_model, samples, up_w, up_h)
+        if sigmas is not None and positive:
+            positive = _upscale_positive_keyframes(upscale_model, positive, up_w, up_h)
+        if env_int("MARQUEE_RELEASE_TE_RAM", 1, 0, 1):
+            try:
+                _release_patcher_ram(upscale_model)
+            except Exception:
+                pass
+            try:
+                comfy.model_management.soft_empty_cache()
+            except Exception:
+                pass
+        upscale_note = "3D latent upscale → %dx%d" % (up_w, up_h)
+        log("refine: %s", upscale_note)
+        if sigmas is None:
+            return samples, (upscale_note + ("；" + vram_note if vram_note else ""))
+
+    passes = max(1, int(pack.get("passes") or 1))
+    base_model = pack.get("model") or settings["model"]
+    sampler = _refine_sampler(settings, pack)
+    refine_seed = _refine_seed(pack, seed)
 
     notes = []
     # ★ 2026-12-01：TeaCache 的步数守卫必须按**这一趟的** sigmas 推导。
@@ -1242,7 +1956,8 @@ def refine_samples(settings, samples, positive, seed):
             samples = out["samples"]
             del out
         finally:
-            del guider
+            del guider, model
+            teacache_mod.release(tc_state)
             note = teacache_mod.counts_note(tc_state)
             if note:
                 notes.append("pass %d：%s" % (i + 1, note))
@@ -1253,6 +1968,7 @@ def refine_samples(settings, samples, positive, seed):
                 notes.append("pass %d 真实去噪 %d/%d（低于一半）" % (
                     i + 1, tc_state.real_count, tc_state.step_idx))
                 log("⚠ refine teacache: pass %d %s", i + 1, warn)
+            tc_state = None
 
     if hasattr(sigmas, "shape"):
         shape = "x".join(str(int(s)) for s in sigmas.shape)
@@ -1264,6 +1980,8 @@ def refine_samples(settings, samples, positive, seed):
     note = "%d pass(es), sigmas %s, %s" % (
         passes, shape,
         "跟随一采模型" if pack.get("model") is None else "二采模型")
+    if upscale_note:
+        note = upscale_note + "；" + note
     if vram_note:
         note += "；" + vram_note
     if notes:
@@ -1274,6 +1992,84 @@ def refine_samples(settings, samples, positive, seed):
 def _gb(value):
     """给日志用的字节读数；``None`` 必须说成"未知"，不许印成 0。"""
     return "未知" if value is None else "%.1f GB" % (value / 2 ** 30)
+
+
+#: 与 "illegal memory access" 同族的另外**五个**签名（2026-12-21 实测）。
+#:   * ``cuDNN_STATUS_EXECUTION_FAILED`` —— 14:28 那次**第一个**异常就是它，
+#:     紧接着在清理阶段（节点包外面）的第一次 CUDA 同步上才浮出 illegal access；
+#:   * ``CUSOLVER_STATUS_EXECUTION_FAILED`` —— 14:52 那次**第一个**异常：一次
+#:     线性代数（特征分解）调用失败，随后浮出 device-side assert；
+#:   * ``device-side assert`` —— 同族，措辞里带这个短语；
+#:   * ``hostbuf_file_reader_read failed`` / ``HostBuffer.truncate failed`` ——
+#:     aimdo 权重搬运层**自己**的返回值检查（16:23 / 12-20 15:24 各实测一次）。
+#: 只认这五个，不把别的 CUDA 错误套进来。
+#:
+#: ★ 下面这个元组必须**保持成纯字面量**：``tests/test_director_flow_v21.py`` 的
+#:   抽取 harness 只会把「可 literal_eval 的模块级常量」自动搬进命名空间，元组里
+#:   一旦引用别的名字就搬不动 —— 那个 harness 正好会拦下来提醒，但那是别人的
+#:   报错，不是这里该留的坑。同名的两个常量与元组里的字面量必须一致，
+#:   ``tests/test_v71_seam_release_audio_qc.py`` 钉住了这一条。
+_CUDA_ALIAS_CUSOLVER = "cusolver"
+_CUDA_ALIAS_DEVICE_ASSERT = "cuda error: device-side assert"
+#: ★ 2026-12-21 16:23 补的第四族：aimdo 自己**报名字**的搬运失败。
+#:   前一版只认三个签名，于是这一趟本包**全程没开口**（日志里没有 ``[x]`` 那行），
+#:   用户拿到的是 ComfyUI 的通用文案「请更新 GPU 驱动程序」—— 正是最该说话的一次。
+_CUDA_ALIAS_HOSTBUF_READ = "hostbuf_file_reader_read failed"
+_CUDA_ALIAS_HOSTBUF_TRUNCATE = "hostbuffer.truncate failed"
+_CUDA_FATAL_ALIASES = (
+    "cudnn_status_execution_failed",
+    "cusolver",
+    "cuda error: device-side assert",
+    "hostbuf_file_reader_read failed",
+    "hostbuffer.truncate failed",
+)
+
+
+def _exception_chain_text(exc, depth=6):
+    """The messages of ``exc`` and everything it was raised from.
+
+    Python keeps the "during handling of the above exception" chain in
+    ``__context__`` / ``__cause__``. A sticky CUDA error often only shows up
+    **later** in that chain than the message the caller sees, so a diagnostic
+    that reads one string misses it.
+    """
+    out = []
+    seen = set()
+    node = exc
+    while node is not None and depth > 0 and id(node) not in seen:
+        seen.add(id(node))
+        try:
+            out.append(str(node).lower())
+        except Exception:                                     # noqa: BLE001
+            pass
+        node = node.__cause__ or node.__context__
+        depth -= 1
+    return "\n".join(out)
+
+
+def _exc_frame_markers(exc, depth=6):
+    """沿异常链把栈帧的**函数名与文件名**收成一个小写集合。
+
+    消息文本分不出"崩在流水线的哪一站"：12:44 / 14:28 / 15:54 三趟的
+    ``illegal memory access`` 一字不差，而站点分别是文本编码器、VAE conv3d、
+    VAE ``blend`` —— 只有帧里写着。只读 ``__traceback__``，不格式化、不打印，
+    摸不到就返回空集（诊断退回通用那一档，绝不瞎猜站点）。
+    """
+    names = set()
+    node = exc
+    while node is not None and depth > 0:
+        tb = getattr(node, "__traceback__", None)
+        while tb is not None:
+            try:
+                code = tb.tb_frame.f_code
+                names.add(code.co_name.lower())
+                names.add(os.path.basename(code.co_filename).lower())
+            except Exception:                                     # noqa: BLE001
+                pass
+            tb = tb.tb_next
+        node = node.__cause__ or node.__context__
+        depth -= 1
+    return names
 
 
 def _is_oom(exc):
@@ -1314,6 +2110,371 @@ def _is_oom(exc):
     return False
 
 
+def _cuda_illegal_access_message(exc):
+    """CUDA 非法访存的一句**可执行的**诊断；不是这类崩溃 → 空串。
+
+    ★ 这条诊断**只报观测到的事实，不下根因结论**（2026-12-21）。
+
+    本机 2026-12-21 同一族崩过**十二次**（11:59 / 12:01 / 12:44 / 14:28 / 15:24 /
+    15:54 / 16:23 / 17:08 / 17:31 / 17:52 / 17:53 / 18:02），除 17:31 那趟报的是 ``an illegal
+    instruction``，其余全是 ``CUDA error: an illegal memory access`` 收场，都落在
+    **模型前向**里，但站点与报错帧五花八门（14:28 与 18:02 都落在视频 VAE 的 conv3d 上）、
+    模型两个、量化布局两种、稀疏两种、注意力后端两种：
+
+    * 11:59：Krea2 扩散模型采样第 5/8 步（``comfy/ldm/krea2/model.py:219`` 的
+      注意力前向），``NUM_STREAMS=2``，报错帧是 ``prefetch_queue_pop → core()``
+      里的 block forward；
+    * 12:01：H3 文本编码器前向（``comfy/text_encoders/llama.py:1169``），
+      ``NUM_STREAMS=2``，报错帧是 ``prefetch_queue_pop → pin_modules →
+      sync_stream → wait_stream → record_event``；
+    * 12:44：H3 文本编码器前向，``NUM_STREAMS=0``（启动参数已带
+      ``--disable-async-offload``），报错帧是 TE 前向**已经返回之后**
+      ``sd1_clip.py:69`` 的那次 D2H 拷贝。
+    * 14:28：第一个异常是 cuDNN 执行失败，落在**参考图条件化**的
+      ``minimax_h3.py:328 vae.encode``；illegal access 在包外的清理路径
+      （``execution.py:577 reset_cast_buffers``）才浮出 —— 见下面 cuDNN 那一档。
+    * 15:24：**稀疏已退回 Sol-Attn** 的一趟（v5 工作流）。前两步跑完
+      （第 1 步 dense 45.6s、第 2 步 sparse producer 65.4s），第 3 步跑了 22 秒崩，
+      报错帧停在 ``nodes_sparse_attention.py:101 float(sigmas[0])`` —— 那是一次
+      CPU 侧读张量，同样只是同步点。**这一趟把"退回 Sol 就不崩"证伪了。**
+    * 15:54：**Spark-Attn** + 拆分 off 的一趟（本包新加的开工检查行当场把它读出来了，
+      所以这一趟不是 v5/v6）。崩在 ``minimax/vae.py:713`` ``blend`` 里那句
+      ``torch.arange``，**整趟只跑了 4.23 秒、一个采样步都没开始** ⇒ 这一站稀疏
+      注意力压根没上场，走的是上面**单独一档**措辞。
+    * 16:23：包看到的**第一个**异常不是 illegal access，而是 aimdo 自己抛的
+      ``RuntimeError: hostbuf_file_reader_read failed``（``comfy_aimdo/host_buffer.py:78``，
+      在 DiT MLP 权重的流式搬运上）；illegal access 要等到包外
+      ``execution.py:577 reset_cast_buffers`` 的同步才浮出 —— 与 14:28 同形。
+      旧元组只认三个签名，于是这一趟本包**全程没开口**。★ 关键对照细节：
+      它 ``min_tokens=20000`` 而序列是 38889 tokens，``sparse producer path``
+      照样打了一次 ⇒ 这一趟**不是** dense 对照，稀疏真的上场了。步时行「一采：3 次去噪
+      调用，最快 32.6 / 中位 45.7 / 最慢 55.6 秒，累计 2.2 分钟」⇒ **前 3 步跑完、第 4 步
+      崩**（不是此前记的"第 3 步"；15:24 才是 2 步崩在第 3 步）。这趟在 Desktop 后端上。
+    * 17:08：与 16:57 那一趟**同一段、同一颗种子、同一条路径** —— 都是
+      ``repairing segment 1 of 'v1' (ending pinned)``、seed 349836402982245、
+      43075 tokens、``ref_multiview=replace``，只差 ``min_tokens``（那边 1048576、
+      这边 20000）。死相是 ``0/6 [00:28]``：第 1 步的 dense 窗里，
+      ``sigma 1 outside the start/end window`` 之后**一条** ``sparse producer path``
+      都没打，报错帧还是 ``nodes_sparse_attention.py:101 float(sigmas[0])``。
+      ⇒ 这一趟既没定罪稀疏、也没定罪参考图；它打破的是另一条旧账 ——
+      "崩的都是本进程第 1 个 job"（这是 16:48 重启后同进程的**第 2 个** job）。
+      正因如此包现在把"本进程第 N 次执行"打进开工检查里。
+    * 17:31：**唯一一颗字面不同的** —— ``CUDA error: an illegal instruction was
+      encountered``（不是 illegal memory access）。这趟与 Run C 只差
+      ``ModelAttentionBackend``（kitchen INT8 → ``pytorch attention``），其余逐字相同。
+      死相在**一采末尾**：进度条 ``1/6 [01:38, 98.10s/it]`` 走到 ``5/6 [04:32]`` 就断、
+      ``6/6`` 那格没出现（Run C 用同样的重定向方式打过），而包自己的步时行却记到
+      **6 次去噪调用**（最快 3.4 / 中位 49.6 / 最慢 98.1 秒，累计 5.1 分钟）——
+      这两样**对不齐，我没解释掉**；能确定的只有崩在 ``audio latent`` 体检**之前**。
+      按步时行看，它与 kitchen 那两趟的累计**同为
+      5.1 分钟**（Run A 49.3/50.3/53.0，Run C 47.0/49.2/65.3），差别只在步型：
+      第一格 98.1 s 对 kitchen 的 51.65 / ~52 s，被后面的快步补平；``sparse producer
+      path: 43075 tokens`` 照旧上场（稀疏没被这颗旋钮压掉）。之后包先看到的
+      是 aimdo 的 ``hostbuf_file_reader_read failed``，清理同步上才浮出上面那句 ——
+      站点与 14:28 / 16:23 同形。
+      ⇒ ★ 这颗旋钮**已经落过一刀，落点是「没有任何可观测收益」**：只读第一格进度条
+      会误判成「慢近一倍」，按包自己的一采累计看它没变慢，也没跑完、也没 OOM
+      （各 n=1）。它既没被定罪也没洗清，别再把它当「还没试的止血开关」。
+    * 17:52 / 17:53 / 18:02：**Desktop 托管后端**上的三趟（三个进程，各自「本进程第 1
+      次执行」；pid 16364 / 25268 / 20532），同一份工作流：5 段、``segment 1: 294
+      frames (12.25s)``、lcm + 6 步、TeaCache 关、``unload_every=0``、``NUM_STREAMS=0``、
+      那批 38885／38889 tokens 的参考图、**同一个 checkpoint**
+      （``minimax_h3_ref2va_pruned_int8_convrot.safetensors`` —— 与本会话 16:57 / 17:08 /
+      17:10 / 17:31 四趟逐字相同，所以模型不是这几趟的混杂因素）。三趟的可见差别只有
+      拆分档与稀疏方法：
+      * 17:52 = 拆分 **replace** + **spark-attn**（keep_percent=20 min_tokens=20000）⇒
+        死在**参考图条件化**，``0/6`` 一个采样步都没开始，包先看到的是 illegal access
+        本身（不是 hostbuf）。最内层帧在视频 VAE 编码的 conv3d 上（``comfy/ldm/minimax/
+        vae.py:676 _adaptive_encode → :745 tiled_encode → :649 _encode_moments → :108 →
+        comfy/ops.py:704 _conv_forward``）—— 与 14:28 同一 op 族。
+        ★ 这一趟是「拆分=replace 的都过了这一站」这条相关的**第一个反例**（见下）。
+      * 17:53 = 拆分 **replace** + **sol-attn**（tau=1.0 extra_tokens=256 min_tokens=20000）
+        ⇒ 过了这一站，``sparse producer path: 38889 tokens`` 在 ``1/6 [00:46, 46.12s/it]``
+        之后打了一次，包自己的步时行「一采：2 次去噪调用，最快 21.9 秒、中位 46.1 秒、
+        累计 1.1 分钟；视频 token 30450」⇒ **前 2 步跑完、第 3 步崩**（与 15:24 同步，
+        比 16:23 早一步；包先看到的是 aimdo ``hostbuf_file_reader_read failed``，站点在
+        稀疏 producer 的 ``qkv_proj`` 搬运上 —— 见上面 hostbuf 那一档）。
+      * 18:02 = 拆分 **off** + **spark-attn** ⇒ 又死在**参考图条件化**（``0/6``），
+        最内层帧仍是 ``minimax/vae.py`` 的 conv3d 那一族。⇒ 它把 off 那一侧补成 4/4。
+      ★ **归属要说清楚**：这三趟（以及 15:24 / 15:30 / 16:23）都在 Desktop 的后端上，
+      本会话 16:57 之后那四趟（16:57 / 17:08 / 17:10 / 17:31）在**自己起的命令行后端**上
+      （日志重定向是 GBK，UTF-8 grep 抓不到中文行 —— 别再据此判"没有步时行"）。
+      ⇒ 于是「哪批参考图」「哪个后端进程」「单段还是 5 段」这几件事在今天的样本里
+      **完全绑在一起**，谁按的 Queue 也无法从日志分辨。
+
+    ★ **同一条对照线的三趟（16:57 / 17:08 / 17:10，全部本机日志实证）**：
+      A ``min_tokens=1048576`` 每步留在 dense（日志两条 dense 通知、零条
+      ``sparse producer path``）6/6 走完 5:01、整趟 510s 成功；C 换新进程重跑
+      ``min_tokens=20000``，``sparse producer path: 43075 tokens, sinks
+      (0, 198)/(181, 198)`` 真的上场，6/6 走完 5:21、整趟 785s 成功；
+      B 夹在中间死在第 1 步。⇒ **稀疏 / dense 这一刀没把成败切开**：两种设置
+      在"各自进程第一个 job"上都跑完过 6/6。★ 这三趟用的是**替位参考图**
+      （原图已不在 ``D:/input``），所以只能回答采样层跑不跑得完，
+      **不能**拿来判画面、拼缝、声音的质量。
+
+    从这十二条能确定的只有一件事：**报错帧不是出错点**，它是 sticky error 的
+    第一个同步点。**越界的确切位置没有定论** —— 旧版本把这条诊断写成
+    "DynamicVRAM 的异步权重搬运（cast_modules_with_vbar）"，那是照着 11:59/12:01
+    那两个报错帧猜的：12:44 那一跑把异步搬运流整个关掉（``NUM_STREAMS=0``）
+    照样崩在同一个位置，把那个猜测证伪了。所以这里不再点名任何根因 ——
+    报了就是把人往一条没验证的路上引。同理也不再推任何开关：``--disable-async-offload``
+    本机带着崩过、去掉也崩过；页面文件那条本机实测从未成为瓶颈。
+
+    ★ 相关性**出现了第一个反例**（不再是 3 对 4+2，17:52）：多视图拆分 **off** 的四趟
+      （12:44 / 14:28 / 15:54 / 18:02）都死在参考图条件化；拆分 **replace** 的十趟里，
+      此前八趟（14:52 / 15:24 / 15:30 / 16:23 / 17:08 / 17:31 死进采样，16:57 dense /
+      17:10 sparse 整段跑完）都**过了**这一站 —— 但 **17:52 那趟 replace 也死在参考图条件化**
+      （spark-attn、``0/6`` 一步没采）。⇒ 这一站的计数从「off 4/4 死、replace 0/6 死」
+      变成「off 4/4 死、replace 1/10 死」。拆开拼贴板在多数趟里把死亡点往后推了一步，
+      但"打开 replace 就过得了这一站"本机已证伪一次 —— 别再写成确定结论。
+
+    ★ **不重试**：CUDA 上下文一旦 illegal access 就已经损坏（sticky），同进程
+      里后续任何 CUDA 调用都会继续报错 —— 本机日志里连 ``reset_cast_buffers``
+      的 ``offload_stream.synchronize()`` 都跟着抛，最后 ``Fatal Python error:
+      Aborted``，整个进程没的。所以这里只给诊断、原样抛给上层，绝不再跑一次。
+
+    命中条件刻意收窄到"illegal memory access"这几个字（torch 抛的是
+    ``torch.AcceleratorError``，``RuntimeError`` 的子类，但 ``_is_oom`` 那套关键
+    字不认它）—— 别把无关的 CUDA 错误都套成这个结论。
+
+    ★ 2026-12-21 14:28 补了一族签名：**第一个**异常有时**不是** illegal access，
+      而是 ``RuntimeError: cuDNN error: CUDNN_STATUS_EXECUTION_FAILED`` ——
+      紧接着在清理路径的第一次 CUDA 同步（``execution.py`` 的
+      ``reset_cast_buffers()``）上才浮出 illegal memory access。那条清理路径在
+      节点包的**外面**，所以包里这一层只看得到 cuDNN 那一句，照旧按"非法访存"
+      的措辞判就会漏判，用户拿到的是 ComfyUI 的通用文案「请更新 GPU 驱动」。
+      所以这里多认一族，并**沿异常链**（``__cause__`` / ``__context__``）一起看。
+    """
+    text = str(exc).lower()
+    chain = _exception_chain_text(exc)
+    # ★ 17:31 实测到同族的**第二种字面**：``CUDA error: an illegal instruction was
+    #   encountered``（那趟把 ``ModelAttentionBackend`` 换成 pytorch，步时行记到 6 次去噪调用之后
+    #   包先看到的是 aimdo 的 hostbuf 失败）。上下文一样已经损坏，所以两样都认。
+    if any(k in chain for k in (
+            "illegal memory access", "cudaerrorillegaladdress",
+            "illegal instruction", "cudaerrorillegalinstruction")):
+        # 17:31 实测：同族有两种字面。别把 illegal instruction 说成"非法访存" ——
+        # 那是把一条没出现过的错误名报给用户。
+        label = ("CUDA 非法指令" if ("illegal instruction" in chain
+                 and "illegal memory access" not in chain
+                 and "cudaerrorillegaladdress" not in chain)
+                 else "CUDA 非法访存")
+        if "_reference_conditioning" in _exc_frame_markers(exc):
+            return (
+                label + "：这一趟**一个采样步都没开始** —— 栈里带着 "
+                "``_reference_conditioning``，也就是崩在参考图条件化（文本编码器 /"
+                " 视频 VAE 编码）里，还没进采样器。\n"
+                "★ 稀疏注意力在这一站**根本没上场**：它挂在 DiT 的 attention 块上，"
+                "参考图条件化只跑文本编码器与 VAE。所以这一趟既不能算 dense 对照"
+                "（v6）失败，也**不能**拿来给稀疏洗清 —— 判对照成不成立的前提是它"
+                "先过了这一站、日志里出现 ``step N/6``。\n"
+                "本机死在这一站的趟数：拆分 = **off** 的四趟全死在这儿（12:44 在 TE 前向"
+                "返回后的 D2H 拷贝、14:28 在 ``minimax/vae.py`` 的 conv3d、15:54 在 "
+                "``minimax/vae.py:713`` ``blend`` 里一句 ``torch.arange``、18:02 又在 "
+                "``minimax/vae.py:676 _adaptive_encode → :745 tiled_encode → :649 "
+                "_encode_moments → :108 → comfy/ops.py:704 _conv_forward``）—— 消息一模一样、"
+                "帧四样，这正是**报错帧只是同步点**的现场证据。拆分 = **replace** 的十趟里"
+                "九趟过了这一站（14:52 / 15:24 / 15:30 / 16:23 / 17:08 / 17:31 死进采样，"
+                "16:57 dense / 17:10 sparse 整段跑完），**17:52 那趟是反例**：带 replace 仍死"
+                "在这一站（spark-attn、一步没采）。⇒ 计数是 off 4/4 对 replace 1/10，"
+                "**相关性，不是因果**，而且反例已经出现。\n"
+                "也不是显存不够：15:54 报错时 VRAM 还剩 7.41 / 8.59 GB，"
+                "距 ``MiniMaxH3VideoVAE prepared for dynamic VRAM loading`` 那行 0.9 秒；"
+                "17:52 / 18:02 两趟同样在模型刚 staged 完就崩。\n"
+                "★ 已经落过、**没换到结果**的三刀：**(a)** 拆分换 replace —— 16:57 / 17:10 "
+                "带着它整段跑完，但 17:52 带着同一档仍死在这一站；**(b)** 17:31 把注意力后端"
+                "换成 pytorch —— 那一趟过了这一站、死在一采末尾；**(c)** 17:52↔17:53 换过 "
+                "Sol-Attn↔Spark-Attn —— spark 那趟死在这一站、sol 那趟过了这一站死在第 3 步，"
+                "但这一站**根本不跑稀疏**（上面第一段），所以这个先后顺序没有机理，"
+                "别把它读成「换回 sol 就能过」。三刀都别再当「接下来该试的开关」。\n"
+                "★ 这一站之后对得最齐的相关是**序列长度 / 参考图那批**（38885／38889 零跑通 "
+                "对 43075 四趟两跑通），但它**不能读成因果**：今天的样本把「哪批参考图」「哪个"
+                "后端进程」「单段还是 5 段」「谁按的 Queue」四件事**完全绑在一起**，"
+                "没有一趟拆开过。⇒ 最省的一刀是"
+                "在同一个后端、同一份工作流上**只换参考图**（``D:/input`` 里现成的 "
+                "``Qwen_four_view__00054/00069/00056.png`` + ``Krea2_base_00097_.png``）。"
+                "v6 与 15:24 只差 ``min_tokens`` 一项 —— 别拿 15:54 当基准，"
+                "它俩差了站点和两个控件。\n"
+                "CUDA 上下文已经损坏，同进程重试无效 —— 请重启 ComfyUI 后再跑。"
+            )
+        return (
+            label + "：崩在模型前向里。报错那一帧只是**第一个同步点**、"
+            "不是出错的地方（sticky error 在这里才被抛出）—— "
+            "越界的确切位置**目前没有定论**。\n"
+            "本机 2026-12-21 这一族崩过十二趟，**站点并不相同**（11:59 在 Krea2 采样第 "
+            "5/8 步、12:01 与 12:44 在 H3 文本编码器前向、14:28 / 15:54 / 18:02 在参考图"
+            "条件化的视频 VAE、15:24 在 H3 采样 3/6 步；16:23 在第 4 步（步时行 3 次调用），"
+            "但那趟包先看到的是 aimdo 的 hostbuf 失败、走上面另一档；17:08 死在第 1 步的 "
+            "dense 窗里；17:31 崩在一采末尾（步时行记到 6 次调用）、字面是 illegal "
+            "instruction；17:53 又在第 3 步、同样是 hostbuf 那一档）："
+            "两种量化布局、NUM_STREAMS 取 2 与 0 各有、稀疏注意力 Sol-Attn 与 Spark-Attn "
+            "各有、注意力后端 kitchen-INT8 与 pytorch 各有 —— "
+            "15:24 那一趟**已经退回 Sol-Attn**，cusolver 没再出现，但仍在 "
+            "3/6 步崩掉，报错帧换了个地方。所以别把希望寄托在\"换个开关/调参数\"上，"
+            "那类路本机都排除过了。\n"
+            "还能收窄范围的一步（跑一次就够，崩在段首几分钟内）：\n"
+            "  ① 带 CUDA_LAUNCH_BLOCKING=1 再跑 —— 它会指出出错的确切 kernel；\n"
+            "★ 已经落过的两刀，都没换到能判读的结果：**(a)** 17:31 把 "
+            "``ModelAttentionBackend`` 从 ``comfy kitchen attention``（核心 tooltip 原文："
+            "quantized INT8 attention）换成 ``pytorch attention`` —— 那一趟**一采计到 6 次去噪调用**"
+            "（包自己的步时行：最快 3.4 / 中位 49.6 / 最慢 98.1 秒，累计 5.1 分钟，"
+            "与 kitchen 两趟的累计 5.1 分钟同级，只是第一格 98.1 s 对 kitchen 的 "
+            "51.65 s）之后**崩在同一处 aimdo hostbuf 站点**（先 ``hostbuf_file_reader_read "
+            "failed``，清理同步上浮出 ``an illegal instruction``，站点与 14:28／16:23 同形）"
+            "⇒ 没提速、没跑完、也没 OOM，各 n=1，所以这颗旋钮**既没定罪也没洗清**，"
+            "只是确认它不是待做的对照；**(b)** 关不关稀疏（16:57~17:19）**没把成败切开** —— 见下条。\n"
+            "★ 「关不关稀疏」这一刀本机已经落过，答案是**没区分开**（16:57~17:19 实测）："
+            "同一段、同一颗种子、同走 repairing 路径、各自进程的第一个 job —— "
+            "``min_tokens=1048576``（每步 dense）6/6 走完（5:01，整趟 510s 成功）；"
+            "``min_tokens=20000``（``sparse producer path: 43075 tokens`` "
+            "真的上场）也 6/6 走完（5:21，整趟 785s 成功，音频 absmax 2.140）。"
+            "⇒ **别把 v6 那份当止血档**，"
+            "它排除的是「稀疏 vs dense」这条假设，不是崩溃本身。n=1 每档，"
+            "510s／785s 的差只说明这一趟，不构成速度结论。\n"
+            "★ 对照的坑留着：min_tokens=20000 看着像\"拉满了\"，实际拦不住 38889／43075 "
+            "tokens 的序列，稀疏照样上场；要当 dense 对照就得比整条序列还大。\n"
+            "★ 于是 15:24 崩在第 3 步、16:23 崩在第 4 步这件事**还没有解释**。剩下没对上的"
+            "差异有三样，而且今天的样本把它们**绑在一起没法拆开**：参考图那批（38885／38889 "
+            "对 43075）、后端进程（Desktop 托管 对 本会话命令行起的）、段数（5 段 对 单段 "
+            "repairing）。最省的一刀是只动**其中一样**：在 Desktop 那份 5 段工作流上把四个 "
+            "LoadImage 换成 ``D:/input`` 现成的 ``Qwen_four_view__00054/00069/00056.png`` + "
+            "``Krea2_base_00097_.png``（就是跑通过两趟的那批 43075）。还崩 ⇒ 与图无关；"
+            "跑通 ⇒ 才轮到图。\n"
+            "CUDA 上下文已经损坏，同进程重试无效 —— 请重启 ComfyUI 后再跑。"
+        )
+    alias = ""
+    for candidate in _CUDA_FATAL_ALIASES:
+        if candidate in text:
+            alias = candidate
+            break
+    if not alias:
+        return ""
+    if alias == _CUDA_ALIAS_CUSOLVER:
+        return (
+            "数学库 kernel 失败（cusolver / CUSOLVER_STATUS_EXECUTION_FAILED）。\n"
+            "这不是显存不够、也不是 OOM —— 它发生在一次**线性代数**调用上。\n"
+            "★ 本机 2026-12-21 复现**两次**（14:52 / 15:30），同一条路："
+            "Sparse-Attn 的 key 相似度分组 comfy_kitchen ``sol_attn_chunked`` → "
+            "``_key_order_from_carriers`` → ``_group_rows`` → ``torch.linalg.eigh``"
+            "（批量对称特征分解）失败，随后 CUDA 上下文损坏、在下一处同步上"
+            "浮出 device-side assert。\n"
+            "★ **走到这一条 = 面板上选的是 Spark-Attn**，这是代码级判据不是猜："
+            "``_group_rows`` 只在 ``reorder`` 为真时被调，而 ComfyUI 的 H3 路径从不传 "
+            "``order``，``key_order_from`` 的三处赋值全在 ``if patch.spark_attn`` 分支里"
+            "（nodes_sparse_attention.py:268 / 345 / 439）。所以本包日志里"
+            "「退回 Sol-Attn」这句方向是对的 —— 但它只消掉 cusolver 这一族。\n"
+            "★ 两条出路：① 把稀疏注意力退回 Sol-Attn（本机 15:24 带 Sol 跑，cusolver "
+            "确实没再出现）；② 或把 min_tokens 拉到上限（本包样例 v6）—— "
+            "``dense_reason`` 的闸门排在选块**之前**，两种方法都被它掐成 dense。\n"
+            "★ 报错原文自己还给了一条本机**未验**的：PyTorch 建议用 "
+            "``torch.backends.cuda.preferred_linalg_library()`` 换 linalg 后端试试；"
+            "这只是厂商提示，不是本机的实测结论。\n"
+            "★ 这一类**库级**失败，CUDA_LAUNCH_BLOCKING=1 帮不上忙 —— 它不是 kernel "
+            "启动参数错，是库自己算不出来。\n"
+            "★ 但上面两条出路只消掉 cusolver 这一族：本机 15:24 带着 Sol-Attn 跑，"
+            "cusolver 确实没再出现，却在 3/6 步崩成了 illegal memory access。"
+            "所以\"退回 Sol\"是绕开一次具体失败，不等于修好稀疏注意力。\n"
+            "CUDA 上下文一旦损坏，同进程重试无效 —— 请重启 ComfyUI 后再跑。"
+        )
+    if alias in (_CUDA_ALIAS_HOSTBUF_READ, _CUDA_ALIAS_HOSTBUF_TRUNCATE):
+        shown = ("hostbuf_file_reader_read failed"
+                 if alias == _CUDA_ALIAS_HOSTBUF_READ else "HostBuffer.truncate failed")
+        return (
+            "CUDA 崩在 **aimdo 的权重搬运层**：aimdo 自己的返回值检查抛了 "
+            "``%s``（磁盘 → pinned 主机环 → 显存 的流式搬运失败）。\n"
+            "★ 本机 2026-12-21 见到这一族**三回**（16:23 / 17:31 / 17:53）：包能拿到的第一个"
+            "异常是搬运层自己点名抛的；更早那几趟，包看到的都是底层库的状态"
+            "（cuDNN / cusolver / "
+            "illegal access），那只是 sticky error 的第一个同步点。这一趟的 CUDA "
+            "状态字（``illegal memory access`` 或 17:31 那种 "
+            "``illegal instruction``）同样在**包外**才浮出（``execution.py:577 reset_cast_"
+            "buffers``），跟 14:28 一个形状。但**仍不能据此定根因**：上下文若已被"
+            "更早的异步越界毒掉，这里的读盘/拷贝同样会失败；12-20 就见过 aimdo 的"
+            "二次错误顶掉主异常（``malloc_graph.py:16`` 的 abort 报成 "
+            "``aimdo memory compile error``）。\n"
+            "★ 报错那一帧在搬**哪一层权重，三回不一样**，别把它读成固定站点："
+            "16:23 / 17:31 走 kjnodes ``minimax_nodes.py:31`` 的 fc2 → "
+            "``comfy/ops.py:1186 linear_input_act`` → ``cast_bias_weight``；"
+            "**17:53 那趟是从稀疏注意力里面出来的** —— "
+            "``nodes_sparse_attention.py:361 h3_sparse_attention`` → ``:85 sol_attn_"
+            "chunked`` → kitchen ``sol_attn_chunked:3729 produce`` → ``:350 chunks`` 里的 "
+            "``attn.qkv_proj`` → ``ops.py:1675 MixedPrecisionOp.forward`` → "
+            "``cast_bias_weight`` → ``handle_pin`` → ``cast_maybe_lowvram_patch`` → "
+            "``comfy/lora.py:572 prefetch_prepared_value``（LoRA 预取那一层）→ "
+            "``cast_to_gathered`` → ``read_tensor_file_slice_into``。"
+            "⇒ 这一趟**不能再说「站点在注意力之外」**：搬运调用发生在稀疏 producer 的"
+            "分块回调里，搬的是 ``qkv_proj`` 权重。能确定的只有一件：失败点在**权重"
+            "流式读取**（aimdo hostbuf），它会被不同层的调用触发。所以这一趟"
+            "既不能给稀疏定罪，也不能给它洗清（上下文一坏，谁先同步谁背锅）；"
+            "但它是本机第一次「失败点的**调用方**在稀疏 producer 里面」——"
+            "这条只记成待查的形状，不算证据。\n"
+            "★ 16:23 实测形状：拆分=replace、稀疏=sol-attn 且**真的上场了**"
+            "（``sparse producer path: 38889 tokens``，min_tokens=20000 拦不住它 —— "
+            "这正是样例 **v5** 的原样配置；v6 那一刀把 min_tokens 拉到 1048576 才是 "
+            "dense 对照）、``NUM_STREAMS=0``（启动参数带 --disable-async-offload）、"
+            "**前 3 步跑完、第 4 步崩**（步时行「一采：3 次去噪调用，最快 32.6 / 中位 "
+            "45.7 / 最慢 55.6 秒，累计 2.2 分钟」）—— 比 15:24 多走一步，**不是**同一形状。"
+            "★ 这一趟跑在 **Desktop 托管的后端**上（日志在 ``Comfy Desktop/logs``），5 段那份"
+            "工作流；本机后来把归因写成「命令行投的」是错的 —— 见下面「四个变量绑在一起」。\n"
+            "★ 17:31 第二回的形状**只差一颗旋钮**：与 17:10 那趟（整趟跑完 785s）逐字"
+            "相同，只把 ``ModelAttentionBackend`` 换成 ``pytorch attention`` ⇒ 一采的步时"
+            "行记到 6 次去噪调用（累计 5.1 分钟，与 kitchen 两趟同级；第一格 98.1 s 对 "
+            "kitchen 51.65 s）之后崩在这里 —— 进度条却停在 ``5/6``，这两样对不齐"
+            "**我没解释掉**。⇒ 换的是注意力后端、崩的是权重搬运，这一条 17:53 又复现一次"
+            "（但调用方换成稀疏 producer，见下条），样本各只有 1 趟。\n"
+            "★ 17:53 第三回也在 **Desktop 托管的后端**上、同样是 5 段那份工作流"
+            "（拆分=replace、sol-attn 真上场、``sparse producer path: 38889 tokens``、"
+            "``NUM_STREAMS=0``），步时行记「一采：2 次去噪调用，最快 21.9 秒、中位 46.1 秒、"
+            "累计 1.1 分钟」⇒ **前 2 步跑完、第 3 步崩** —— 站点与 15:24 同形、与 16:23 差一步。"
+            "★ 按**序列长度**分组，这是目前对得最齐的一条相关：**38885／38889 这批（Desktop "
+            "后端、5 段、那批参考图）到 18:03 为止零跑通**（15:24 / 16:23 / 17:52 / 17:53 / "
+            "18:02 全崩）；**43075 那批（本会话命令行后端、单段 repairing）四趟跑通两趟**"
+            "（16:57 dense / 17:10 sparse 成功，17:08 / 17:31 崩）。\n"
+            "★ 但这条相关**不能读成「是参考图害的」**：今天的样本里四件事完全绑在一起 —— "
+            "**哪批参考图 / 哪个后端进程 / 单段还是 5 段 / 谁按的 Queue**。⇒ 要把它拆开，"
+            "最省的一刀是在**同一个 Desktop 后端、同一份 5 段工作流**上只换参考图：把四个 "
+            "LoadImage 换成 ``D:/input`` 里现成的 ``Qwen_four_view__00054/00069/00056.png`` + "
+            "``Krea2_base_00097_.png``（就是 43075 那批，跑通过两趟）。换了还崩 ⇒ 与图无关，"
+            "嫌疑落在 5 段链或 Desktop 进程；换了就跑通 ⇒ 才是那批图（或它们的 token 数）。\n"
+            "★ 这一层的两个 hostbuf 站点，``--disable-pinned-memory`` 只堵得上一个："
+            "12-20 实测 pin=None 时 ``handle_pin`` 仍走 ``cast_maybe_lowvram_patch → "
+            "read_file_to_device``，照样以这一句崩。只有 ``--disable-dynamic-vram`` "
+            "同时关掉两个，但 8 GB 卡上 H3 有约 20 GB 权重（本机日志："
+            "``Model MiniMaxH3 prepared for dynamic VRAM loading. 19995MB Staged``），"
+            "关动态显存要么极慢要么直接 OOM —— 它是**判层用的对照**，不是日常档。\n"
+            "能降故障面的方向：减少同屏常驻模型数、减小每段流式体积"
+            "（``unload_every``、参考图尺寸、段长）；**别调大** pinned／cache-ram 上限，"
+            "上游 issue 里调大反而更早崩。\n"
+            "CUDA 上下文已经损坏，同进程重试无效 —— 请重启 ComfyUI 后再跑。"
+        ) % shown
+    if alias == _CUDA_ALIAS_DEVICE_ASSERT:
+        return (
+            "CUDA device-side assert。\n"
+            "这不是显存不够、也不是 OOM —— assert 是 kernel 里检查到了越界的索引。\n"
+            "★ 本机 2026-12-21 两次实测（14:52 / 15:30）：它**不是**第一个异常，前一个"
+            "异常都是 cusolver 的批量特征分解失败（见 cusolver 那一档）；assert 是"
+            "上下文损坏后在下一处同步上浮出来的，不是出错点 —— 所以别照这一条去找"
+            "越界索引，那是清理路径上的假信号。\n"
+            "★ 同一次失败里 CUDA_LAUNCH_BLOCKING=1 也不会指出更有用的位置"
+            "（第一个异常已经是库级失败，不是 kernel 参数错）。\n"
+            "CUDA 上下文已经损坏，同进程重试无效 —— 请重启 ComfyUI 后再跑。"
+        )
+    return (
+        "cuDNN 内核执行失败（CUDNN_STATUS_EXECUTION_FAILED）。\n"
+        "这不是显存不够 —— 崩溃时的显存读数还有富余；也不是 OOM。\n"
+        "★ 这句话**不是**越界的确切位置：这类失败之后，CUDA 上下文通常已经损坏，"
+        "真正露出来的 illegal memory access 通常出现在稍后**第一次 CUDA 同步**上"
+        "（ComfyUI 清理路径的 ``reset_cast_buffers()``），那是 sticky error 的第一个"
+        "同步点，不是出错点。越界的确切位置**目前没有定论**。\n"
+        "本机 2026-12-21 实测：同一天在这个包的**参考图条件化**这一步上崩过两次"
+        "（12:44 崩在 H3 文本编码器、14:28 崩在 H3 视频 VAE 编码器），两次的共同"
+        "变量是**接进来的参考图本身**。\n"
+        "唯一能把范围收窄的一步：用 CUDA_LAUNCH_BLOCKING=1 再跑一次，"
+        "它会指出出错的确切 kernel（崩在段首 30 秒内，一次就够）。\n"
+        "CUDA 上下文一旦损坏，同进程重试无效 —— 请重启 ComfyUI 后再跑。"
+    )
+
+
 def render_segment(settings, segment, start_anchor=None, end_anchor=None):
     """Render one segment. Returns ``(images, audio, samples)``.
 
@@ -1347,6 +2508,9 @@ def render_segment(settings, segment, start_anchor=None, end_anchor=None):
     sampler_risk = _sampler_risk_note(settings)
     if sampler_risk:
         log("⚠ %s", sampler_risk)
+    recipe_note = sampler_recipe_note(settings)
+    if recipe_note:
+        log("%s", recipe_note)
     evict_dead_loaded_models()
     clear_prefetch_queues()
     comfy.model_management.soft_empty_cache()
@@ -1378,17 +2542,28 @@ def render_segment(settings, segment, start_anchor=None, end_anchor=None):
             return out
         raise exc
     except (RuntimeError, OSError, MemoryError) as exc:
+        # ★ 2026-12-21：非法访存先给可执行诊断再抛。不能走下面的 OOM 重试 ——
+        #   CUDA 上下文已损坏（sticky），重试只会再崩一次并以 Fatal Aborted 收场。
+        cast_hint = _cuda_illegal_access_message(exc)
+        if cast_hint:
+            log("✗ %s", cast_hint)
+            raise RuntimeError(cast_hint) from exc
         if not _is_oom(exc):
             raise
         # ★ 这里以前只 unload_all_models()（= 只退显存），主机内存/提交额度一点没动，
         #   所以"重试一次"在提交额度耗尽时必然原地再崩一次。现在走 reclaim_ram，
         #   它才会真的把 pinned host buffer 放掉。
-        report = reclaim_ram()
+        # ★ 2026-12-21：OOM/非法访存重试前加 reset_cast_buffers —— 上游 v0.49.x
+        #   这一步同步所有异步权重搬运流、清掉 aimdo 的 16 GB cast buffer 预留
+        #   与跨段状态；不清它，重试很可能踩着上一段还在飞的搬运原地再崩一次。
+        #   这里反正要整段重来，放掉 patches 的代价已经付过了。
+        report = reclaim_ram(reset_casts=True)
         clear_prefetch_queues()
         log("内存/显存耗尽：%s —— 已强制释放（pinned 权重 %s、缓存输出 %s、"
-            "死槽 %d 个），余量 %s → %s，原样重试一次。",
+            "死槽 %d 个，异步搬运流 %s），余量 %s → %s，原样重试一次。",
             str(exc).strip().splitlines()[0][:160], _gb(report["pins"]),
             _gb(report["cached"]), report["evicted"],
+            "已同步" if report["casts_reset"] else "核心无此接口",
             _gb(report["before"]), _gb(report["after"]))
         hint = memory_readout()
         if hint:
@@ -1598,17 +2773,23 @@ def tonal_range(images, max_frames=48):
     n = int(images.shape[0])
     stride = max(1, n // max(1, int(max_frames)))
     idx = list(range(0, n, stride))[:max_frames]
+    is_fp = images.is_floating_point()
+    q_levels = torch.tensor([0.01, 0.25, 0.5, 0.75, 0.99], dtype=torch.float32)
     rows = []
-    for i in idx:
-        frame = images[i, :, :, :3].detach().float()
+    for start in range(0, len(idx), 16):
+        chunk = idx[start:start + 16]
+        frame = images[chunk, :, :, :3].detach().float()
         # 与 decoder_color_noise 同一套归一化：整数张量一律按 0--255 解释。
-        if not images.is_floating_point() or float(frame.max()) > 1.5:
+        if not is_fp:
             frame = frame / 255.0
+        else:
+            per_max = frame.amax(dim=(1, 2, 3), keepdim=True)
+            frame = torch.where(per_max > 1.5, frame / 255.0, frame)
         frame = frame.clamp(0.0, 1.0)
         y = (0.299 * frame[..., 0] + 0.587 * frame[..., 1]
-             + 0.114 * frame[..., 2]).reshape(-1)
-        q = torch.quantile(y, torch.tensor([0.01, 0.25, 0.5, 0.75, 0.99])).tolist()
-        rows.append([v * 255.0 for v in q])
+             + 0.114 * frame[..., 2]).reshape(len(chunk), -1)
+        q = torch.quantile(y, q_levels.to(y.device), dim=1).transpose(0, 1) * 255.0
+        rows.extend(q.tolist())
     order = sorted(range(len(rows)), key=lambda k: rows[k][2])
     rep = rows[order[len(rows) // 2]]        # 中位亮度那一帧，不是中位序号
     p1, p25, p50, p75, p99 = rep
@@ -2140,23 +3321,27 @@ def lighting_stability(images, fps=FPS, replay_frames=0):
         y = (0.299 * red + 0.587 * green + 0.114 * blue_channel) * 255.0
         laplacian = torch.nn.functional.conv2d(
             y, kernel.view(1, 1, 3, 3).to(y.device))
-        for i in range(int(y.shape[0])):
-            frame_y = y[i, 0]
-            green_mean = float(green[i, 0].mean()) or 1e-6
-            luma.append(float(frame_y.mean()))
-            sharp.append(float(laplacian[i, 0].var()))
-            tint.append(float(red[i, 0].mean()) / green_mean)
-            blue.append(float(blue_channel[i, 0].mean()) / green_mean)
-            mean_abs.append(0.0 if previous is None
-                            else float((frame_y - previous).abs().mean()))
-            # ★ 频闪归因用的 8×8 块均值。整幅曝光在抖时这 64 个数**同比例**缩放，
-            #   运镜/换机位时各变各的 —— 只有块级信息能把"光线闪"和"镜头动"分开，
-            #   全图均值做不到。留在 python 列表里（帧数 ×64 个 float），不复制像素。
-            grid_blocks.append(torch.nn.functional.adaptive_avg_pool2d(
-                frame_y.unsqueeze(0).unsqueeze(0),
-                LIGHTING_GAIN_GRID).flatten().tolist())
-            previous = frame_y.clone()      # 不 clone 会把整批像素钉在显存上
-        del source, batch, red, green, blue_channel, y, laplacian
+        y2d = y[:, 0]
+        luma.extend(y2d.mean(dim=(1, 2)).tolist())
+        sharp.extend(laplacian[:, 0].var(dim=(1, 2)).tolist())
+        r_means = red[:, 0].mean(dim=(1, 2)).tolist()
+        g_means = green[:, 0].mean(dim=(1, 2)).tolist()
+        b_means = blue_channel[:, 0].mean(dim=(1, 2)).tolist()
+        for r_m, g_m, b_m in zip(r_means, g_means, b_means):
+            gm = g_m or 1e-6
+            tint.append(r_m / gm)
+            blue.append(b_m / gm)
+        if previous is None:
+            mean_abs.append(0.0)
+        else:
+            mean_abs.append(float((y2d[0] - previous).abs().mean()))
+        if int(y2d.shape[0]) > 1:
+            mean_abs.extend((y2d[1:] - y2d[:-1]).abs().mean(dim=(1, 2)).tolist())
+        # 频闪归因用的 8×8 块均值：一次批算替代逐帧调用。
+        grid_blocks.extend(torch.nn.functional.adaptive_avg_pool2d(
+            y, LIGHTING_GAIN_GRID).flatten(1).tolist())
+        previous = y2d[-1].clone()      # 仅保留批末帧，避免把整批像素钉在显存上
+        del source, batch, red, green, blue_channel, y, y2d, laplacian
 
     # 后面全是逐帧标量序列上的统计，用纯 python 就够（最多 ~360 帧），
     # 这样本函数不依赖 numpy，离线 AST 测试抽出来也能直接跑。
@@ -3564,14 +4749,29 @@ def _decode_video_consensus(vae, latent):
     if original is None or DECODE_PASSES < 3 or len(DECODE_TILE_SIZES) < 3:
         return _decode_with_attention(vae, latent)
 
-    passes = []
+    p0 = lo = hi = None
+    seen = 0
     try:
-        for size in DECODE_TILE_SIZES[:DECODE_PASSES]:
+        for index, size in enumerate(DECODE_TILE_SIZES[:DECODE_PASSES]):
             model.tile_size = int(size)
             part = _decode_with_attention(vae, latent)
             if not torch.is_tensor(part):
                 part = torch.as_tensor(part)
-            passes.append(part.to(dtype=torch.float16))
+            part = part.to(dtype=torch.float16)
+            seen = index + 1
+            # 边解边归并：内存中最多同时保留 2 份整段视频（原实现需 3 份），省 33% 峰值 RAM。
+            if index == 0:
+                p0 = part
+            elif index == 1:
+                lo = torch.minimum(p0, part)
+                hi = torch.maximum(p0, part)
+                del p0
+                p0 = None
+            else:
+                torch.minimum(hi, part, out=hi)
+                torch.maximum(lo, hi, out=lo)
+                del hi
+                hi = None
             del part
             try:
                 comfy.model_management.soft_empty_cache()
@@ -3580,15 +4780,8 @@ def _decode_video_consensus(vae, latent):
     finally:
         model.tile_size = original
 
-    if len(passes) < 3:
-        return passes[0].float()
-    a, b, c = passes
-    lo = torch.minimum(a, b)
-    hi = torch.maximum(a, b)
-    del a, b, passes
-    torch.minimum(hi, c, out=hi)
-    torch.maximum(lo, hi, out=lo)
-    del hi, c
+    if seen < 3:
+        return (p0 if p0 is not None else lo).float()
     log("video VAE: %d 路 tile 几何中值解码（tile %s px）",
         len(DECODE_TILE_SIZES), "/".join(str(s) for s in DECODE_TILE_SIZES))
     return lo.float()
@@ -3668,7 +4861,9 @@ def repair_decoder_patches(images):
 
 
 def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
-    positive, latent = _reference_conditioning(settings, segment)
+    _release_dit_pin_before_te(settings)
+    _release_stage_vram((settings.get("model"),), "进 TE 前")
+    positive, latent = _cached_reference_conditioning(settings, segment)
 
     # ★ 2026-12-10：文本编码器到这里已经用完，它那 15 GB pinned host buffer 必须在
     #   采样器请求 DiT **之前**放掉 —— 没人会替我们放：ComfyUI 的 ``free_memory`` 对
@@ -3678,25 +4873,43 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
     #   cuBLAS 建 handle 要 pinned 主机内存 → ``cuBLAS handle creation error: 1``，
     #   随后 aimdo 的 malloc_graph_abort 失败把进程带进 ``Fatal Python error:
     #   Aborted``，服务整个挂掉。放掉 TE 之后峰值降到 ~22.7 GB。
-    #   只点名 TE，**不碰 DiT** —— unload_every=0 的常驻是本包的设计。
+    #   只点名 TE 与 VideoVAE，**不碰 DiT** —— unload_every=0 的常驻是本包的设计。
     #   旋钮 ``MARQUEE_RELEASE_TE_RAM``（默认开），关掉即回到 2026-12-10 之前的行为。
     if env_int("MARQUEE_RELEASE_TE_RAM", 1, 0, 1):
-        # 直接调 TE 自己的 partially_unload_ram，**不**走 h3.vram.release_staged_ram：
-        # 那里的 _iter_patchers 除了点名对象还会遍历 mm.current_loaded_models，
-        # 等于把 unload_every=0 常驻的 DiT 也一起放掉，每段白读 20 GB 磁盘。
-        _fn = getattr(getattr(settings.get("clip"), "patcher", None),
-                      "partially_unload_ram", None)
-        if _fn is not None:
-            try:
-                _freed = int(_fn(1 << 40) or 0)
-            except Exception as exc:
-                # 静默失效等于每段都踩回 37.6 GB 的坑（核心换签名时尤其）。
-                _freed = 0
-                log("⚠ 放掉文本编码器主机内存失败（%s: %s）—— 本段峰值仍是 "
-                    "TE+DiT+VAE 全驻留", type(exc).__name__, exc)
-            if _freed:
+        # 直接调 TE 与 VideoVAE 自己的 partially_unload_ram，**不**走
+        # h3.vram.release_staged_ram：那里的 _iter_patchers 除了点名对象还会遍历
+        # mm.current_loaded_models，等于把 unload_every=0 常驻的 DiT 也一起放掉，
+        # 每段白读 20 GB 磁盘。
+        _te_freed = 0
+        try:
+            _te_freed = _release_patcher_ram(settings.get("clip"))
+        except Exception as exc:
+            # 静默失效等于每段都踩回 37.6 GB 的坑（核心换签名时尤其）。
+            log("⚠ 放掉文本编码器主机内存失败（%s: %s）—— 本段峰值仍是 "
+                "TE+DiT+VAE 全驻留", type(exc).__name__, exc)
+        _vae_freed = 0
+        try:
+            _vae_freed = _release_patcher_ram(settings.get("vae"))
+        except Exception as exc:
+            log("⚠ 放掉 VideoVAE 主机内存失败（%s: %s）—— 采样期间 VAE 仍占驻留",
+                type(exc).__name__, exc)
+        _total_freed = _te_freed + _vae_freed
+        if _total_freed > 0:
+            if _total_freed < 100 * 2 ** 20:
+                log("文本编码器用完 —— 放掉 %.1f MB pinned 主机内存；%s",
+                    _total_freed / 2 ** 20, memory_readout() or "内存读数取不到")
+            elif _vae_freed > 0:
+                log("文本编码器用完 —— 放掉 %.1f GB pinned 主机内存（TE %.1f + VAE %.1f）；%s",
+                    _total_freed / 2 ** 30,
+                    _te_freed / 2 ** 30, _vae_freed / 2 ** 30,
+                    memory_readout() or "内存读数取不到")
+            else:
                 log("文本编码器用完 —— 放掉 %.1f GB pinned 主机内存；%s",
-                    _freed / 2 ** 30, memory_readout() or "内存读数取不到")
+                    _te_freed / 2 ** 30, memory_readout() or "内存读数取不到")
+
+    _release_stage_vram(
+        (settings.get("clip"), settings.get("vae"), settings.get("audio_vae")),
+        "进 DiT 前")
 
     remask_model = None
     if start_anchor is not None:
@@ -3718,7 +4931,8 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
             if seam is None:
                 seam = settings.get("seam_min_mask")      # 旧名兼容
             latent, _pinned_tokens, _pinned_ticks = apply_latent_continue(
-                latent, start_anchor, seam_min_mask=seam)
+                latent, start_anchor, seam_min_mask=seam,
+                seam_release=settings.get("seam_release"))
             # 逐 step 掩码是**可选**的（H3 链路设置 的 seam_remask）。
             # 默认关：它改变的是成片本身，开着会让既有会话的段全部重渲，
             # 而这不该由一次升级替用户决定。参数从 latent 上读（不是重算），
@@ -3729,7 +4943,8 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
                     settings["model"],
                     int(latent.get(PREFIX_STEPS_KEY) or 0),
                     settings["sigmas"], tuple(_video_stream.shape),
-                    seam_min=latent.get(CONTINUE_SEAM_KEY))
+                    seam_min=latent.get(CONTINUE_SEAM_KEY),
+                    release=latent.get(CONTINUE_RELEASE_KEY))
 
     if end_anchor is not None:
         positive = _pin(settings, positive, latent, end_anchor,
@@ -3742,6 +4957,11 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
     # 原样返回上面那个 model，一个 clone 都不做。
     # ★ 挂在 remask clone 的**下游**（包着它），这样两个钩子同时生效时
     #   TeaCache 的复用判断看到的是已经打过 remask 钩子的模型的输出。
+    # BlockSparseAttention 的 dense_reason 在核心默认实现里先对 CUDA sigmas 做
+    # float(sigmas[0])（每次调都全流同步），再查纯 CPU 的 min_tokens。KJNodes
+    # head_chunks 与 h3_eligible 叠加后每块要同步好几次；在实例上换成等价的无同步版。
+    if sparse_guard_mod.install(settings["model"], logger=log):
+        log("稀疏注意力稠密判据：已切到无逐块 GPU 同步版（MARQUEE_SPARSE_DENSE_NOSYNC=1）")
     model, tc_state = teacache_mod.wrap(remask_model or settings["model"],
                                         settings)
     # ★ 2026-12-11：步时钟挂在 TeaCache **外层**，因为
@@ -3769,6 +4989,8 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
         # 活到下一次 gc，等于每段往内存里留一份模型。
         uninstall_prefix_remask(remask_model)
         remask_model = None
+        guider = None
+        model = None
         # 末步的耗时只有在采样返回之后才闭合得上，所以小结放在 finally：
         # 采样抛异常时这行照样出，"跑到第几步炸的"从此看得见。
         stepclock_mod.close(clock_state)
@@ -3776,6 +4998,7 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
         if _clock_note:
             log("%s", _clock_note)
         clock_state = None
+        teacache_mod.release(tc_state)
         tc_note = teacache_mod.counts_note(tc_state)
         tc_warn = teacache_mod.reuse_warning(tc_state)
         tc_state = None
@@ -3809,6 +5032,7 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
     #   下一段开头钉的就是一采画质的帧，而成片里前一段是二采画质 —— 接缝处
     #   会出现一记画质跳变，正好毁掉这个包存在的理由。
     #   放在解码之前，尾巴 / 漂移签名 / 成片三者天然同源，不需要额外对齐。
+    pre_refine = samples
     samples, refine_note = refine_samples(
         settings, samples, positive, segment["resolved_seed"])
     if refine_note:
@@ -3817,11 +5041,17 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
     if spike_note:
         log("video latent: %s", spike_note)
     _assert_finite_latent(samples, "二采后")
-    audio_note = audio_latent_report(samples, "二采后")
+    # ★ 二采没跑就别说"二采后测过"：``refine_samples`` 关闭时原样返回同一个对象，
+    #   再报一次等于把同一份 latent 量两遍，读日志的人会以为两条通道都过了体检。
+    #   17:05 实测过这个形状：dense 对照那趟 refine 是关的，"一采后"与"二采后"
+    #   两行的 absmax 逐字相同（2.334 / 31360 元素）—— 那就是同一次测量。
+    audio_note = ("" if samples is pre_refine
+                  else audio_latent_report(samples, "二采后"))
     if audio_note:
         # ★ 「正常」只覆盖 latent 层。爆音实测出在解码之后的波形里（latent 完全干净），
         #   所以这行不能读成「音频没问题」—— 真正的波形口径在下面的「⚠ 音频质检」。
         log("audio latent: %s（仅 latent，不代表解码后无爆音）", audio_note)
+    _release_stage_vram((settings.get("model"),), "进 VAE 解码前")
     video_latent = samples.unbind()[0] if samples.is_nested else samples
     images = _decode_video(settings["vae"], video_latent)
     if images.ndim == 5:
@@ -3985,12 +5215,19 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
     #   以前它是渲染路径里唯一一行音频质检，读起来像全面放行 —— 这里补上解码之后
     #   的真实波形口径。声音侧同样没有可恢复的「原声」：带通衰减、邻段插值、拷贝
     #   对侧声道都是伪造声音，所以只点名，不修、也不拒片。
-    try:
-        _waveform = audio.get("waveform") if isinstance(audio, dict) else None
-        _rate = int(audio.get("sample_rate") or 0) if isinstance(audio, dict) else 0
-        if _waveform is not None and _rate > 0:
+    _waveform = audio.get("waveform") if isinstance(audio, dict) else None
+    _rate = int(audio.get("sample_rate") or 0) if isinstance(audio, dict) else 0
+    _wav = None
+    if _waveform is not None and _rate > 0:
+        try:
             _wav = (_waveform.detach().cpu().numpy()
                     if torch.is_tensor(_waveform) else _waveform)
+        except Exception as _wav_exc:
+            log("音频质检跳过（波形转换失败：%s: %s）",
+                type(_wav_exc).__name__, _wav_exc)
+
+    try:
+        if _wav is not None:
             # 声道数从形状拿：AUDIO 是 (B,C,N)，(C,N) 也收。noise_bursts 现在逐声道
             # 跑判据（先混音会把单侧毛刺压低 6 dB 直接漏检），这里把腿数告诉措辞，
             # 才能分清「两条腿一起响（声源）」和「只有一条腿响（我们写入坏了）」。
@@ -4025,16 +5262,8 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
 
     # ★ 2026-12-08：低频独大 / 谐波带缺失，**只测量、只报告**，与上面那条同口径
     #   （母带前、vae_decode_audio 的原稿）。
-    #   动因是用户报「除了台词人声，背景乐拟音崩了」。母带链确实会把它压得更低，
-    #   但 v2 那次原稿就已经是「20~150 Hz 占 41~72 %、600~3000 Hz 只占 0.2~1.6 %、
-    #   主峰钉在 67 Hz」—— 模型压根没吐出音乐与拟音的谐波。母带前的日志里以前
-    #   只有噪声爆一行，读起来像全面放行，所以这里补一行，让退化在落盘前就可见。
     try:
-        _waveform = audio.get("waveform") if isinstance(audio, dict) else None
-        _rate = int(audio.get("sample_rate") or 0) if isinstance(audio, dict) else 0
-        if _waveform is not None and _rate > 0:
-            _wav = (_waveform.detach().cpu().numpy()
-                    if torch.is_tensor(_waveform) else _waveform)
+        if _wav is not None:
             _collapse = audio_master_mod.spectrum_collapse(_wav, _rate)
             if _collapse is None:
                 log("音频质检（母带前）：⚠ 低频/谐波判据**没测成**（波形形状 / "
@@ -4051,8 +5280,50 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
         log("音频质检（低频/谐波）跳过（%s: %s）",
             type(_collapse_exc).__name__, _collapse_exc)
 
+    if env_int("MARQUEE_RELEASE_TE_RAM", 1, 0, 1):
+        try:
+            _vae_tail_freed = _release_patcher_ram(settings.get("vae"))
+        except Exception:
+            _vae_tail_freed = 0
+        try:
+            _avae_tail_freed = _release_patcher_ram(settings.get("audio_vae"))
+        except Exception:
+            _avae_tail_freed = 0
+        if _vae_tail_freed + _avae_tail_freed > 0:
+            if _avae_tail_freed > 0:
+                log("视频解码用完 —— 放掉 %.1f GB VAE pinned 主机内存（视频 %.1f + 音频 %.1f）",
+                    (_vae_tail_freed + _avae_tail_freed) / 2 ** 30,
+                    _vae_tail_freed / 2 ** 30, _avae_tail_freed / 2 ** 30)
+            else:
+                log("视频解码用完 —— 放掉 %.1f GB VAE pinned 主机内存",
+                    _vae_tail_freed / 2 ** 30)
+
+    _release_stage_vram(
+        (settings.get("vae"), settings.get("audio_vae")),
+        "解码后")
+
+    # 若启用了 3D latent upscale，成片解码用放大后的 samples，但交给下一段一采的
+    # 交接锚点必须维持一采分辨率（否则 apply_latent_continue 会因尺寸不匹配报错）。
+    handoff_samples = samples
+    _pre_spatial = _video_spatial(pre_refine)
+    _ref_spatial = _video_spatial(samples)
+    if _pre_spatial and _ref_spatial and _pre_spatial != _ref_spatial:
+        if (getattr(pre_refine, "is_nested", False)
+                and getattr(samples, "is_nested", False)):
+            _pre_vid, _pre_aud = _av_streams(pre_refine)
+            _, _ref_aud = _av_streams(samples)
+            if _pre_aud is not None and _ref_aud is not None and _pre_aud.shape == _ref_aud.shape:
+                handoff_samples = _nested(_pre_vid, _ref_aud, pre_refine)
+            else:
+                handoff_samples = pre_refine
+        else:
+            handoff_samples = pre_refine
+        log("latent upscale: 交接锚点保持一采分辨率 %dx%d（成片解码用放大后的 %dx%d）",
+            _pre_spatial[1] * 16, _pre_spatial[0] * 16,
+            _ref_spatial[1] * 16, _ref_spatial[0] * 16)
+
     del sampled, video_latent, positive, latent, guider
-    return images, audio, samples
+    return images, audio, handoff_samples
 
 
 def take_tail(images, audio, handoff, fps=FPS):
@@ -4156,7 +5427,9 @@ def free_between_segments(unload_models=False):
         # "内存均已释放（约 X GB 权重）" —— 日志在说一件没发生的事，用户据此以为
         # 下一段会从磁盘重载、其实权重一直钉在 pinned host buffer 里。现在走
         # reclaim_ram（销毁 pinned + 让 RAM 压力缓存丢输出），并按**实测**余量报账。
-        report = reclaim_ram()
+        # 这里已经决定整段重载（"下一段将从磁盘重载"），所以顺带把上游
+        # v0.49.x 的异步搬运流同步掉、cast buffer 预留清掉。
+        report = reclaim_ram(reset_casts=True)
         mm.cleanup_models()
         for _ in range(3):
             gc.collect()

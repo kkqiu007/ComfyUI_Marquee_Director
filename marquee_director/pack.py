@@ -283,7 +283,8 @@ def extract_pack_zip(zip_path, dest: Path) -> None:
                 if not _is_safe_rel(name):
                     raise PackError("包内路径不合法：%r" % name[:80])
                 continue
-            total += _validate_entry(name, info, total)
+            size = _validate_entry(name, info, total)
+            total += size
             target = dest / name
             # 双保险：解析后的真实路径必须仍在 dest 内
             try:
@@ -292,8 +293,31 @@ def extract_pack_zip(zip_path, dest: Path) -> None:
                 raise PackError("包内路径越界：%r" % name[:80])
             # zip 常没有显式目录条目（writestr 直接写 refs/PictureN.png）
             target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src, open(target, "wb") as out:
-                shutil.copyfileobj(src, out, 1024 * 1024)
+            written = 0
+            try:
+                with zf.open(info, "r") as src, open(target, "wb") as out:
+                    while True:
+                        chunk = src.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > MAX_SINGLE_FILE:
+                            raise PackError(
+                                "包内单文件实际解压大小超过上限（%.1f MB）：%s"
+                                % (MAX_SINGLE_FILE / 1e6, name[:80]))
+                        if (total - size) + written > MAX_UNCOMPRESSED:
+                            raise PackError(
+                                "实际解压总容量超过上限（%.1f GB）：%s"
+                                % (MAX_UNCOMPRESSED / 2 ** 30, name[:80]))
+                        out.write(chunk)
+            except BaseException:
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            # 以实际写入字节数为准更新累计值，防止伪造 header file_size。
+            total = (total - size) + written
 
 
 def import_pack(zip_path) -> dict:
@@ -386,9 +410,16 @@ def _assemble_pack(root: Path) -> dict:
         os.makedirs(directory, exist_ok=True)
         target = os.path.join(directory, STORYBOARD_NAME)
         tmp = target + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            handle.write(storyboard)
-        os.replace(tmp, target)
+        try:
+            with open(tmp, "w", encoding="utf-8") as handle:
+                handle.write(storyboard)
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
         storyboard_path = target
     except Exception as exc:                                     # pragma: no cover
         storyboard_path = "（写入会话目录失败：%s）" % exc

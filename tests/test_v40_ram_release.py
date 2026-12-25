@@ -215,7 +215,13 @@ def test_reclaim_ram_destroys_pins_before_unload():
                     report = vram.reclaim_ram()
     assert order == ["pins", "unload"], order
     assert report["pins"] == 7 << 30, report
-    assert set(report) == {"before", "after", "pins", "cached", "evicted"}, report
+    # ★ 语义锁"报告里必须带哪几个量"，不是锁键集逐字相等（2026-12-21）：
+    #   v70 给 reclaim_ram 的报告加了 casts_reset（上游到底有没有 reset_cast_buffers），
+    #   精确键集断言会把这个新增量当成"多余的键"而误报 —— 那是测法在锁拼写，
+    #   不是被测行为变了。
+    for key in ("before", "after", "pins", "cached", "evicted", "casts_reset"):
+        assert key in report, (key, report)
+    assert isinstance(report["casts_reset"], bool), report
     print("PASS ② reclaim_ram 先销毁 pins 再退显存（顺序是承重的）")
 
 
@@ -347,7 +353,7 @@ def test_storyboard_save_refuses_non_json():
 
     with mock.patch.object(J, "write_storyboard") as w:
         try:
-            J.H3StoryboardSave.execute(json.dumps({"shots": []}) + " <<<截断")
+            J.save_storyboard_json(json.dumps({"shots": []}) + " <<<截断")
         except ValueError as exc:
             assert "不是合法的 JSON" in str(exc), exc
         else:
@@ -355,20 +361,20 @@ def test_storyboard_save_refuses_non_json():
         assert w.call_count == 0, "报错路径绝不能写盘"
         # 顶层不是对象（数组/字符串）也不行：读档那侧只认对象。
         try:
-            J.H3StoryboardSave.execute("[1, 2, 3]")
+            J.save_storyboard_json("[1, 2, 3]")
         except ValueError as exc:
             assert "不是 JSON 对象" in str(exc), exc
         else:
             raise AssertionError("顶层不是对象也必须报错")
         assert w.call_count == 0
-        # 合法对象照旧落盘，且文件名/路径/原文三个输出都在。
+        # 合法对象照旧落盘，且原文/文件名/路径三个输出都在。
         text = json.dumps({"script_name": "S", "session_name": "r1", "shots": []})
         with mock.patch.object(J, "resolve_session_dir",
                                return_value=("dir", "S", "r1")):
             with mock.patch.object(J, "write_storyboard",
                                    return_value=os.path.join("dir", "storyboard.json")):
-                out = J.H3StoryboardSave.execute(text)
-        assert tuple(getattr(out, "args", out))[2] == text
+                out = J.H3StoryboardIO.execute(mode="save", shots_json=text)
+        assert tuple(getattr(out, "args", out))[0] == text
     print("PASS ⑧ 剧本存档：解析失败不落盘、不报成功")
 
 

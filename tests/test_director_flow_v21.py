@@ -28,6 +28,13 @@ import sys as _sys  # noqa: E402
 if str(ROOT) not in _sys.path:
     _sys.path.insert(0, str(ROOT))
 from marquee_director import stepclock as _stepclock_mod  # noqa: E402
+# 2026-12-24：nodes.py 新增三件模块级依赖（重渲前放掉像素要 gc、「本段实测」慢句
+# 要 residency_line、止损旋钮要 env_int）。同一条纪律，桩里给**真**实现：mock 一行
+# 内存读数等于让测试自问自答（v53 的 test_5 就是钉这个漏的）。
+import gc as _gc_mod  # noqa: E402
+from marquee_director import subtitle_qc as _subtitle_qc_mod  # noqa: E402
+from marquee_director.core.env import env_int as _env_int  # noqa: E402
+from marquee_director.h3.vram import residency_line as _residency_line  # noqa: E402
 
 
 def _free_names(node):
@@ -312,6 +319,9 @@ def _node_namespace(sess):
     # torch 依赖，这里用**真**实现而不是 mock —— mock 它等于把"位置 ≠ 段号"这条
     # 正在测的规则糊掉。
     _record_at = _load_defs(SOURCE / "session.py", {"_record_at"}, {})["_record_at"]
+    # 2026-12-24：nodes.py 复用段写盘时用 session._rec_index 判断"补齐记录在不在本段之后"。
+    # 同一条纪律：给真函数，别抄一份。
+    _rec_index = _load_defs(SOURCE / "session.py", {"_rec_index"}, {})["_rec_index"]
     session_mod = types.SimpleNamespace(
         MANIFEST_VERSION=1,
         RENDER_PIPELINE_ID=None,
@@ -327,6 +337,7 @@ def _node_namespace(sess):
         # 桩必须跟着真 session 的签名走，否则渲染分支一调用就 TypeError。
         signature_from_record=lambda value, field="signature": None,
         _record_at=_record_at,
+        _rec_index=_rec_index,
         # 2026-12-09：Director 的「会话名不一致」检查改用这个统一推导口。
         # 桩件必须跟着真 session 模块的 API 走，否则一调用就 AttributeError。
         # 这里只做最小行为：显式名优先，缺省退回剧本名（不测目录剥前缀）。
@@ -356,8 +367,11 @@ def _node_namespace(sess):
         enabled_for=lambda settings: False,
         frames_path=lambda path: path + ".ffv1",
     )
+    # ``dialogue_copy`` 走真函数：它是纯字符串比对（不碰 OCR、不碰渲染），桩掉它
+    # 就等于把 2026-12-24 新加的那条分诊判据排除在回归之外。
     subtitle_qc = types.SimpleNamespace(
-        max_attempts=lambda: 0, scan=Mock(return_value=[]))
+        max_attempts=lambda: 0, scan=Mock(return_value=[]),
+        dialogue_copy=_subtitle_qc_mod.dialogue_copy)
     # 语音内容质检（2026-12-04）：默认 mode 0 = 完全关闭，所以桩里除了 mode 之外
     # 都不会被真调用 —— 但名字必须存在，否则 nodes.py 里那几行会 NameError。
     dialogue_qc = types.SimpleNamespace(
@@ -392,6 +406,11 @@ def _node_namespace(sess):
         "_QC_SKIP_STATE": {"warned": False},
         "_DIALOGUE_QC_STATE": {"warned": False},
         "wardrobe_mod": wardrobe_mod,
+        # 2026-12-24 新增的三个名字（见文件头）：不给就是 NameError，
+        # 而 v29 / v28 复用本桩，一处漏了就两个套件一起红。
+        "gc": _gc_mod,
+        "env_int": _env_int,
+        "residency_line": _residency_line,
         # ★ v54：execute_prepared 的「慢了几倍」判据改成借 stepclock 的常量，桩就得给
         #   真模块 —— 不给就是 nodes.py:1452 一跑到那行 NameError（v28 复用本桩，
         #   所以当时两个套件一起红，而根因只有一处）。
@@ -508,6 +527,11 @@ class DirectorFlowV21Tests(unittest.TestCase):
         # 同一报告若被重复打印，不应重复追加画幅警告。
         ns["_emit_start_warnings"](info, warnings)
         self.assertEqual(len(warnings), 2)
+        # 本进程执行计数：同一进程里递增（判崩溃归因要用它分清"首个 job"）。
+        seq = [line for line in lines if "本进程第" in line]
+        self.assertEqual(len(seq), 2, seq)
+        self.assertIn("本进程第 1 次执行", seq[0])
+        self.assertIn("本进程第 2 次执行", seq[1])
 
     def test_hard_cut_planning_zeroes_replay_and_tail(self):
         ns = _planning_namespace()
@@ -1398,7 +1422,7 @@ class DirectorFlowV21Tests(unittest.TestCase):
                 # 里没有 ``ref_image_size``），与真实实现对这份输入的行为相同。
                 "_ref_size_conflict_note": lambda own, settings: "",
                 # 同上：参考图分类 mode 空实现的播报、剧本角色对账。
-                "_ref_classify_mode_note": lambda value: "",
+                "_ref_classify_mode_note": lambda *a, **k: "",
                 "_ref_role_notes": lambda *a, **k: [],
                 "_check_ref_slots": lambda info, *a: info,
                 "unload_every_int": lambda value: int(value or 0),

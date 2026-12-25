@@ -244,7 +244,10 @@ def _sub(hits=(), attempts=0):
     return types.SimpleNamespace(
         max_attempts=lambda: attempts, available=lambda: True,
         scan=Mock(return_value=list(hits)),
-        retry_variant=lambda n: "RENDER NOTE (retry %d)" % n if 1 <= n <= 3 else "")
+        retry_variant=lambda n: "RENDER NOTE (retry %d)" % n if 1 <= n <= 3 else "",
+        # 2026-12-24 的分诊判据（烧的字是不是本段台词）走**真**函数：纯字符串比对，
+        # 桩掉它 nodes.py 那条 dialogue_copy 分支在本套件里就永远是死代码。
+        dialogue_copy=flow._subtitle_qc_mod.dialogue_copy)
 
 
 # 5a) 默认关闭：不扫、不写字段、不重渲

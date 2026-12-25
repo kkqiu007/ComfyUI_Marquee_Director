@@ -467,7 +467,7 @@ class HarnessClosureTests(unittest.TestCase):
         body = src[src.index("def _render_segment_once("):]
         self.assertNotIn("STEP_SLOW_MULT =", body, "engine.py 里又写了一份步时门槛")
         self.assertNotIn("PAGED_VIDEO_TOKENS =", body,
-                         "engine.py 里又抄了一份换页门槛（应当 import costmodel）")
+                         "engine.py 里又抄了一份陡增门槛（应当 import costmodel）")
 
 
 if __name__ == "__main__":

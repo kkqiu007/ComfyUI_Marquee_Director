@@ -89,6 +89,11 @@ class Refine:
     # 显存策略，**不是**渲染参数：勾上不改变一个像素。进了键就等于"换个清显存的
     # 习惯要重烧全片"。KEY-11 靠这一条成立。
     clear_vram: bool = field(default=False, metadata={"cache": False, "wire": True})
+    # v0.50 原生 3D latent upscale：由 session.segment_key 在真正启用时显式并入
+    # payload["refine"]["upscale"]，避免改变既有 cache_keys(Refine) 契约。
+    latent_upscale_model: Any = field(default=None, metadata={"cache": False, "wire": True})
+    upscale_width: int = field(default=0, metadata={"cache": False, "wire": True})
+    upscale_height: int = field(default=0, metadata={"cache": False, "wire": True})
     # 生产者写来的、本类没声明的键原样留在这里，回写时一起还回去（见 from_wire）。
     extra: Mapping[str, Any] = field(default_factory=dict, repr=False,
                                      metadata={"wire": "spread"})

@@ -3,7 +3,7 @@
 
 起因是 ``comfyui_perf.log`` 里 01:19 起六段每一段都自相矛盾：
 
-    成本 一采：本段视频 token 1477280，跨过实测换页门槛（54000 起）……至少 78 分钟
+    成本 一采：本段视频 token 1477280，跨过实测陡增门槛（54000 起）……至少 78 分钟
     步时 一采：10 次去噪调用，最快 56.8 秒、中位 57.2 秒……视频 token 1477280，
               档位 paged（该档实测段平均 468 秒/步）
 
@@ -72,7 +72,7 @@ class CostScale(unittest.TestCase):
         self.assertIn("线性", C.advice(C.video_tokens((1, 24, 49, 38, 66)), 20))
         self.assertIn("弯折", C.advice(50_000, 20))
         paged = C.advice(C.MEASURED_TOKEN_CEILING, 20)
-        self.assertIn("换页门槛", paged)
+        self.assertIn("陡增门槛", paged)
         self.assertIn("至少", paged)
 
     def test_6_note_does_not_quote_a_step_table_it_cannot_use(self):

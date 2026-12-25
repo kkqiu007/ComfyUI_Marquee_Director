@@ -81,142 +81,113 @@ const CSS = `
 .lg-node-widget .h3d { margin-right: -4px; }
 
 /* ============================================================
- * ★ 第 19 轮（2026-11-28）：Apple 系统规范校准
+ * ★ v22（2026-12-25）：Google Material Design 3 (M3 Dark Tonal)
  * ------------------------------------------------------------
- * 第 18 轮建立了 Liquid Glass 令牌层。第 19 轮把散落的取值
- * 逐项对回 Apple 的**系统规范**（HIG / iOS 26 / macOS Tahoe 系统值），
- * 性质是校准而不是换语言 —— 令牌名一个不变（类名契约不动，
- * 全部组件样式继续吃同一套变量）：
- *
- *   1. 语义色全部换成 **Apple 系统色（暗色模式值）**：
- *      绿 #30D158 / 紫 #BF5AF2 / 青 #64D2FF / 橙 #FF9F0A /
- *      红 #FF453A / 蓝 #0A84FF / 灰 #98989D。
- *      旧值（#30d158 #30d158 等）是自调霓虹色，饱和度远超
- *      Apple 色板 —— 在玻璃上"烧"，Apple 系统色在玻璃上"染"。
- *   2. **字阶**提成令牌（--h3d-fs-*，Apple Text Styles 的节点面板
- *      投影：面板空间窄，取 caption/footnote/body 三档），
- *      数字一律 tabular-nums —— Apple 对数据行的一贯要求。
- *   3. **圆角**升级到 iOS 26 尺度：控件 6→8、输入 7→8、卡片
- *      10→14、面板 12→16。iOS 26 的控件比传统桌面 UI 圆得多。
- *   4. **焦点环**换成 Apple 双层环：2px 系统蓝描边 + 3.5px 蓝色
- *      辉光（macOS 键盘焦点导航的标准视觉）。
- *   5. **按钮交互**去掉 hover 上浮（translateY(-1px)）——
- *      macOS/iOS 没有悬停位移的惯例，位移是 Web 语言；
- *      hover 只变填充/描边亮度，active 保留按压缩放。
- *   6. 玻璃参数微调：regular 12px 不动（节点面板叠在暗色画布上，
- *      模糊量够用且省合成开销），strong 14→18px 向 iOS 材料
- *      （ultraThin≈30）靠近一步。
+ * 遵循 Material Design 3 Dark Theme 规范：
+ *   1. Tonal Surface Elevation：用层级色阶替代重度 backdrop-filter
+ *      毛玻璃，画布缩放平移零合成开销且对比度稳定达标 (WCAG AA)。
+ *   2. Google Blue 主色令牌 + M3 语义色（success/warning/error），
+ *      旧 --h3d-* 令牌全部映射到 M3 体系，既有组件无缝继承。
+ *   3. Pill 主/次按钮、Outlined 输入框、M3 Emphasized 动效曲线、
+ *      底部主色指示条 Tab Bar 与 4 步管线步进条。
  * ============================================================ */
 .h3d {
-  /* ---- 玻璃材质（regular 变体）----
-   * Apple 原文："The regular variant blurs and adjusts the luminosity of
-   * background content to maintain legibility." → blur + brightness 是这个
-   * 变体的定义性特征，缺一不可。brightness 尤其关键：只模糊不调亮度，
-   * 浅色背景上的白字照样看不清。 */
-  --h3d-glass-blur: 12px;
-  --h3d-glass-blur-strong: 18px;   /* strong 面板（字多）向 iOS 材料靠近一步 */
-  --h3d-glass-bright: .94;      /* <1 压暗，保证上面白字可读 */
-  --h3d-glass-sat: 165%;        /* >100% 吸背景色，让玻璃"染"上底下的颜色 */
-  --h3d-glass-bg: rgba(22, 22, 25, .46);
-  --h3d-glass-bg-strong: rgba(16, 16, 18, .62);   /* 大面积面板用，字多要更实 */
-  /* Apple 文档里唯一的硬性数字：明亮背景下加 35% 深色变暗层 */
-  --h3d-glass-dim: rgba(0, 0, 0, .35);
+  /* ---- M3 Tonal Surface & Outline Tokens ---- */
+  --md-surface: #131316;
+  --md-surface-container-low: #1b1b1f;
+  --md-surface-container: #1f1f24;
+  --md-surface-container-high: #292930;
+  --md-surface-container-highest: #34343c;
+  --md-on-surface: #e3e2e6;
+  --md-on-surface-variant: #c4c6d0;
+  --md-outline: #8e9099;
+  --md-outline-variant: rgba(142,144,153,.24);
+  --md-primary: #a8c7fa;
+  --md-on-primary: #062e6f;
+  --md-primary-container: #0842a0;
+  --md-on-primary-container: #d3e3fd;
+  --md-secondary-container: #334b63;
+  --md-on-secondary-container: #c2e7ff;
+  --md-success: #81c995;
+  --md-success-container: rgba(129,201,149,.16);
+  --md-warning: #fdd663;
+  --md-warning-container: rgba(253,214,99,.16);
+  --md-error: #f2b8b5;
+  --md-error-container: rgba(242,184,181,.16);
 
-  /* ---- specular rim 边缘高光 ----
-   * 上亮下暗 = 光从上方来 = 玻璃厚度感。数值分两档：
-   * 小元件用 .14/.28，大面积浮层用 .20/.30（面积越大高光要越明显才看得出）。 */
-  --h3d-rim: inset 0 1px 0 rgba(255,255,255,.14), inset 0 -1px 0 rgba(0,0,0,.28);
-  --h3d-rim-lg: inset 0 1px 0 rgba(255,255,255,.20), inset 0 -1px 0 rgba(0,0,0,.30);
-  --h3d-rim-hi: inset 0 1px 0 rgba(255,255,255,.28);   /* 按钮等交互件 */
-  --h3d-lift: 0 4px 14px rgba(0,0,0,.42);              /* 浮层投影 */
-  --h3d-lift-sm: 0 1px 3px rgba(0,0,0,.30);
+  /* ---- 映射旧令牌名至 M3 体系（保持全部既有组件无缝继承） ---- */
+  --h3d-glass-blur: 0px;
+  --h3d-glass-blur-strong: 0px;
+  --h3d-glass-bright: 1;
+  --h3d-glass-sat: 100%;
+  --h3d-glass-bg: var(--md-surface-container);
+  --h3d-glass-bg-strong: var(--md-surface-container-high);
+  --h3d-glass-dim: rgba(0, 0, 0, .42);
 
-  /* ---- 交互件（按钮/胶囊）"压印"在玻璃上的填充 ----
-   * ★ 关键：这些**不带 backdrop-filter**（避免 glass-on-glass，Apple 明确要求节制）。
-   *   它们靠填充+高光在已有玻璃上"压印"出层次。 */
-  --h3d-press-bg: rgba(255,255,255,.14);
-  --h3d-press-bd: rgba(255,255,255,.26);
-  --h3d-press-bg-hi: rgba(255,255,255,.28);
-  --h3d-press-bd-hi: rgba(255,255,255,.50);
+  /* M3 Tonal Elevation：轻描边 + 极克制阴影 */
+  --h3d-rim: inset 0 1px 0 rgba(255,255,255,.04);
+  --h3d-rim-lg: inset 0 1px 0 rgba(255,255,255,.05);
+  --h3d-rim-hi: none;
+  --h3d-lift: 0 2px 10px rgba(0,0,0,.32);
+  --h3d-lift-sm: 0 1px 2px rgba(0,0,0,.24);
 
-  /* ---- Apple 焦点环（accent 双层环）----
-   * macOS 键盘焦点的标准视觉：实心描边 + 外扩辉光。
-   * HIG 里焦点环颜色 = 系统 accent —— 本包品牌 accent 是 systemGreen，
-   * 按钮与输入框（.h3d-in:focus 同一色）由此统一成同一套焦点语言
-   * （v18 之前按钮蓝、输入框绿，同一面板两种焦点色）。 */
-  --h3d-focus: #30d158;
-  --h3d-focus-ring: 2px solid rgba(48,209,88,.92);
-  --h3d-focus-glow: 0 0 0 3.5px rgba(48,209,88,.30);
+  /* 按钮/胶囊状态层（M3 state layer） */
+  --h3d-press-bg: var(--md-surface-container-high);
+  --h3d-press-bd: var(--md-outline-variant);
+  --h3d-press-bg-hi: var(--md-surface-container-highest);
+  --h3d-press-bd-hi: rgba(168,199,250,.48);
 
-  /* ---- 语义色：Apple 系统色（暗色模式值，iOS 26 / macOS Tahoe 色板）----
-   * 玻璃 tint 手法不变：只换色相，不换材质。
-   *   char  systemGreen   #30D158   角色
-   *   prop  systemPurple  #BF5AF2   道具
-   *   scene systemBlue 灰 #64D2FF   场景（cyan，与 info 蓝拉开距离）
-   *   warn  systemOrange #FF9F0A
-   *   bad   systemRed    #FF453A
-   *   acc   systemGreen   #30D158   accent（本包品牌色 = 系统绿）
-   *   info  systemBlue    #0A84FF */
-  --h3d-char:  #30d158;   --h3d-char-a:  rgba(48,209,88,.40);
-  --h3d-prop:  #bf5af2;   --h3d-prop-a:  rgba(191,90,242,.40);
-  --h3d-scene: #64d2ff;   --h3d-scene-a: rgba(100,210,255,.40);
-  --h3d-other: #98989d;   --h3d-other-a: rgba(152,152,157,.34);
-  --h3d-warn:  #ff9f0a;   --h3d-bad:     #ff453a;
-  --h3d-acc:   #30d158;                          /* accent = Apple systemGreen */
-  --h3d-info-a: rgba(10,132,255,.50);            /* ⇄ 等"信息类"操作 */
-  --h3d-danger-a: rgba(255,69,58,.52);
+  /* 焦点环（M3 Google Blue focus indicator） */
+  --h3d-focus: var(--md-primary);
+  --h3d-focus-ring: 2px solid #a8c7fa;
+  --h3d-focus-glow: 0 0 0 3px rgba(168,199,250,.22);
 
-  /* ---- 圆角刻度（iOS 26：整体比传统桌面 UI 圆得多）----
-   * 一套递增关系：小控件/输入 8 → 卡片 14 → 面板 16 → 胶囊 999。 */
+  /* 语义色（M3 Dark 色板） */
+  --h3d-char:  var(--md-success); --h3d-char-a:  rgba(129,201,149,.38);
+  --h3d-prop:  #d0bcff;           --h3d-prop-a:  rgba(208,188,255,.38);
+  --h3d-scene: #7fcfff;           --h3d-scene-a: rgba(127,207,255,.38);
+  --h3d-other: var(--md-outline); --h3d-other-a: rgba(142,144,153,.32);
+  --h3d-warn:  var(--md-warning); --h3d-bad:     var(--md-error);
+  --h3d-acc:   var(--md-primary);
+  --h3d-blue:  var(--md-primary);
+  --h3d-blue-a: rgba(168,199,250,.18);
+  --h3d-info-a: rgba(168,199,250,.44);
+  --h3d-danger-a: rgba(242,184,181,.48);
+  --h3d-card-bg: var(--md-surface-container);
+  --h3d-card-bd: var(--md-outline-variant);
+
+  /* M3 Shape Scale */
   --h3d-r-xs: 8px;
-  --h3d-r-sm: 8px;
-  --h3d-r-md: 14px;
+  --h3d-r-sm: 10px;
+  --h3d-r-md: 12px;
   --h3d-r-lg: 16px;
   --h3d-r-pill: 999px;
 
-  /* ---- 字阶（Apple Text Styles 的节点面板投影）----
-   * 节点面板空间窄，取三档：footnote(数据行) / caption(标签) / subhead(标题)。
-   * 数字一律 tabular-nums（在 .h3d-numwrap/.h3d-item 等处沿用）。 */
-  --h3d-fs-foot: 10px;      /* footnote：次要标签、单位、提示 */
-  --h3d-fs-cap: 10.5px;     /* caption：正文辅助 */
-  --h3d-fs-body: 11px;      /* body：面板正文 */
-  --h3d-fs-subhead: 12px;   /* subhead：数值、强调 */
+  /* M3 Type Scale（节点面板紧凑投影） */
+  --h3d-fs-foot: 11px;
+  --h3d-fs-cap: 12px;
+  --h3d-fs-body: 12px;
+  --h3d-fs-subhead: 13px;
 
-  /* ---- 动效曲线 ----
-   * Apple 偏爱的平滑减速曲线，比 ease / linear 更有"物理感"。
-   * 按压回弹另配 spring 曲线（轻微过冲）。 */
-  --h3d-ease: cubic-bezier(.32, .72, 0, 1);
-  --h3d-ease-spring: cubic-bezier(.4, 1.4, .5, 1);
-  --h3d-dur: .18s;
-  --h3d-dur-fast: .12s;
+  /* M3 Emphasized Easing */
+  --h3d-ease: cubic-bezier(.2, 0, 0, 1);
+  --h3d-ease-spring: cubic-bezier(.2, 0, 0, 1);
+  --h3d-dur: .2s;
+  --h3d-dur-fast: .14s;
 
-  /* ---- 文字在玻璃上的投影 ----
-   * 玻璃亮度会随背景变，文字需要一道极淡的暗影"托"起来才稳。 */
-  --h3d-txt-shadow: 0 1px 2px rgba(0,0,0,.5);
+  --h3d-txt-shadow: none;
 }
-/* ---- 玻璃材质的统一工具类：任何元素加上它就获得 regular 变体 ----
- * 集中一处，改令牌即全站生效。带 -webkit- 前缀是因为 ComfyUI 桌面版
- * 在部分机器上是 WebKit/旧 Chromium 内核。 */
+/* 高性能 M3 Tonal Surface 容器：移除 backdrop-filter，画布缩放平移丝滑不发灰 */
 .h3d .h3d-glass,
 .h3d-glass {
-  background: var(--h3d-glass-bg);
-  backdrop-filter: blur(var(--h3d-glass-blur))
-                  brightness(var(--h3d-glass-bright))
-                  saturate(var(--h3d-glass-sat));
-  -webkit-backdrop-filter: blur(var(--h3d-glass-blur))
-                           brightness(var(--h3d-glass-bright))
-                           saturate(var(--h3d-glass-sat));
-  box-shadow: var(--h3d-rim), var(--h3d-lift-sm);
+  background: var(--md-surface-container);
+  border: 1px solid var(--md-outline-variant);
+  box-shadow: var(--h3d-lift-sm);
 }
 .h3d .h3d-glass--strong,
 .h3d-glass--strong {
-  background: var(--h3d-glass-bg-strong);
-  backdrop-filter: blur(var(--h3d-glass-blur-strong))
-                  brightness(var(--h3d-glass-bright))
-                  saturate(var(--h3d-glass-sat));
-  -webkit-backdrop-filter: blur(var(--h3d-glass-blur-strong))
-                           brightness(var(--h3d-glass-bright))
-                           saturate(var(--h3d-glass-sat));
+  background: var(--md-surface-container-high);
+  border: 1px solid var(--md-outline-variant);
 }
 
 /* ========= 外框：只是排版容器，不画任何背景/边框 ========= */
@@ -229,7 +200,8 @@ const CSS = `
        color: #e0e0e0; background: transparent; border: 0;
        padding: 4px 0 0; box-sizing: border-box;
        display: flex; flex-direction: column; gap: 9px;
-       min-width: 0; }
+       min-width: 0;
+       container-type: inline-size; container-name: h3d; }
 .h3d *, .h3d *::before, .h3d *::after { box-sizing: border-box; }
 
 /* ========= 版块：细分隔线分区，不做成独立卡片 ========= */
@@ -242,13 +214,11 @@ const CSS = `
            flex: none; }
 /* 版块之间：从实线改为**渐隐分隔线** —— 两端淡出比一条硬线更安静，
  * 也和玻璃的柔和边缘语言一致（第 18 轮）。 */
-.h3d-sec + .h3d-sec { border-top: 0; padding-top: 9px; position: relative; }
-.h3d-sec + .h3d-sec::before {
+.h3d-sec:not([hidden]) ~ .h3d-sec:not([hidden]) { border-top: 0; padding-top: 9px; position: relative; }
+.h3d-sec:not([hidden]) ~ .h3d-sec:not([hidden])::before {
   content: ""; position: absolute; left: 0; right: 0; top: 0; height: 1px;
   background: linear-gradient(90deg, transparent, #2c2c2e 18%, #2c2c2e 82%, transparent);
   pointer-events: none; }
-/* 提示词是第一块面板，与上边原生控件保持 8px 间隔（用户要求） */
-.h3d-sec--prompt { margin-top: 8px; }
 
 .h3d-hd { display: flex; align-items: center; gap: 8px; min-height: 22px;
           min-width: 0; }
@@ -272,49 +242,31 @@ const CSS = `
  * ★ 但按钮**不带 backdrop-filter** —— 它们浮在已经有玻璃的版块上，
  *   再叠一层就是 glass-on-glass（Apple 明确要求节制）。改用
  *   「半透明填充 + 顶部亮线 + 描边」在玻璃面上**压印**出立体感。 */
-.h3d-btn { height: 24px; padding: 0 9px; font-size: 10.5px; line-height: 1;
-           background: var(--h3d-press-bg); color: #eaeaea;
-           border: 1px solid var(--h3d-press-bd); border-radius: var(--h3d-r-xs);
+.h3d-btn { height: 28px; padding: 0 13px; font-size: 11px; font-weight: 500; line-height: 1;
+           background: var(--md-surface-container-high); color: var(--md-on-surface);
+           border: 1px solid var(--md-outline-variant); border-radius: var(--h3d-r-pill);
            cursor: pointer; white-space: nowrap;
-           box-shadow: var(--h3d-rim-hi);
-           transition: background var(--h3d-dur-fast), border-color var(--h3d-dur-fast),
-                       color var(--h3d-dur-fast), box-shadow var(--h3d-dur-fast),
-                       transform .1s; }
-           /* ★ v19：ComfyUI 桌面版（Chromium 内核）按钮获得 focus 时默认
-              套一圈 2px 蓝色 outline，落点在按钮**外侧**。工具栏 4 个按钮
-              紧排时，focus 框会跨按钮边界到右侧按钮上 → 「重渲已改段」
-              点不到焦点、用户看到的蓝框在它和「刷新状态」之间。
-              改用 inset 环 + focus-visible：键盘 Tab 才有 ring（不打扰
-              鼠标操作），环贴在 border 内侧，不溢出。
-              v19 升级为 Apple 双层环：2px accent 描边 + 外扩辉光（见令牌层），
-              与输入框的聚焦样式同一套语言。 */
+           transition: background var(--h3d-dur-fast) var(--h3d-ease),
+                       border-color var(--h3d-dur-fast) var(--h3d-ease),
+                       color var(--h3d-dur-fast) var(--h3d-ease),
+                       transform .1s var(--h3d-ease); }
 .h3d-btn:focus { outline: 0; }
 .h3d-btn:focus-visible { outline: var(--h3d-focus-ring);
                           outline-offset: -2px;
                           box-shadow: var(--h3d-focus-glow); }
-/* ★ v19（Apple 操作逻辑校准）：hover **不再上浮**。
- *   translateY(-1px) 是 Web 链接/按钮的悬停语言；macOS/iOS 的按钮
- *   悬停只变填充亮度，不位移、不加投影 —— 位移会让一排按钮在
- *   扫过时"跳字"（相邻按钮相对位置变化）。填充 + 描边 + 文字提亮
- *   已经足够给出"可点"的 affordance。 */
-.h3d-btn:hover { background: var(--h3d-press-bg-hi);
-                 border-color: var(--h3d-press-bd-hi); color: #fff;
-                 box-shadow: inset 0 1px 0 rgba(255,255,255,.42), var(--h3d-lift-sm); }
-/* active：按下去缩一下再 spring 回弹 —— Apple 的"按压"物理。
-   缩放用 transform（不重排），回弹用轻微过冲的 spring 曲线。 */
-.h3d-btn:active { transform: scale(.96);
-                  box-shadow: inset 0 1px 2px rgba(0,0,0,.32);
-                  transition: transform .09s var(--h3d-ease-spring),
-                              box-shadow .09s var(--h3d-ease-spring); }
-.h3d-btn.is-primary { background: rgba(47,158,68,.78); border-color: rgba(48,209,88,.62);
-                      color: #fff; }
-.h3d-btn.is-primary:hover { background: rgba(56,176,74,.88);
-                            border-color: rgba(48,209,88,.85); }
+.h3d-btn:hover { background: var(--md-surface-container-highest);
+                 border-color: rgba(168,199,250,.48); color: #fff; }
+.h3d-btn:active { transform: scale(.97); }
+.h3d-btn.is-primary { background: var(--md-primary); border-color: transparent;
+                      color: var(--md-on-primary); font-weight: 600; }
+.h3d-btn.is-primary:hover { background: #c2d8fc; border-color: transparent;
+                            color: var(--md-on-primary); }
 .h3d-btn:disabled { opacity: .38; cursor: default; transform: none;
                     box-shadow: none; }
-/* 批量模式进行中：按钮变绿，提示"再点一次退出" */
-.h3d-btn.is-on { background: rgba(47,158,68,.82); border-color: var(--h3d-acc); color: #fff; }
-.h3d-btn.is-on:hover { background: rgba(56,176,74,.92); }
+/* 批量模式进行中：M3 Primary Container 态 */
+.h3d-btn.is-on { background: var(--md-primary-container);
+                 border-color: var(--md-primary); color: var(--md-on-primary-container); }
+.h3d-btn.is-on:hover { background: #0c52c3; }
 
 /* ========= 1) 项目信息：一行紧凑键值（不再套卡片，直接贴在节点上） ========= */
 .h3d-meta { display: flex; flex-wrap: wrap; gap: 3px 18px;
@@ -465,16 +417,8 @@ const CSS = `
                  display: flex; flex-direction: column;
                  padding: 6px 7px;
                  border-radius: inherit;
-                 /* ③ 35% 深色变暗层（Apple 文档唯一的硬性数字）*/
-                 background: var(--h3d-glass-dim);
-                 /* ② regular 变体：模糊 + 调亮度，保证文字可读。参数走令牌 */
-                 backdrop-filter: blur(var(--h3d-glass-blur))
-                                  brightness(.92)
-                                  saturate(var(--h3d-glass-sat));
-                 -webkit-backdrop-filter: blur(var(--h3d-glass-blur))
-                                          brightness(.92)
-                                          saturate(var(--h3d-glass-sat));
-                 /* specular rim：玻璃自己的边缘高光，比卡片那层更亮 */
+                 background: rgba(16, 18, 22, .76);
+                 /* specular rim：边缘高光，层次清晰不模糊 */
                  box-shadow: var(--h3d-rim-lg);
                  opacity: 0; pointer-events: none;
                  /* 出现用 Apple 偏爱的平滑曲线，不是生硬的 linear */
@@ -703,17 +647,11 @@ const CSS = `
 /* 批量操作条：玻璃浮层 + 绿色 tint（表示"多选态"）。
    ★ 第 18 轮起改吃令牌 —— 与 .h3d-ctx / .h3d-pop / .veil 完全同源，
      改 --h3d-glass-blur 一处，全包玻璃一起变。 */
-.h3d-bulkbar { position: sticky; bottom: 0; z-index: 5;
+.h3d-bulkbar { position: sticky; bottom: 0; z-index: 10;
                display: flex; align-items: center; gap: 8px;
                margin: 6px 2px 2px; padding: 7px 10px;
                border-radius: var(--h3d-r-lg);
-               background: rgba(20, 40, 28, .50);
-               backdrop-filter: blur(var(--h3d-glass-blur))
-                                brightness(var(--h3d-glass-bright))
-                                saturate(var(--h3d-glass-sat));
-               -webkit-backdrop-filter: blur(var(--h3d-glass-blur))
-                                        brightness(var(--h3d-glass-bright))
-                                        saturate(var(--h3d-glass-sat));
+               background: rgba(20, 40, 28, .92);
                border: 1px solid rgba(79, 255, 143, .34);
                box-shadow: var(--h3d-rim-lg), 0 6px 18px rgba(0,0,0,.45);
                color: #e2f7e7; font-size: 11px;
@@ -860,13 +798,7 @@ const CSS = `
                         **不要**再单独给 .re-glass 写一套 —— 那正是两个区域
                         视觉分裂的根源。
                         覆盖范围仍是 inset:0（第 29 轮要求：铺满整个缩略图）。 */
-                     background: var(--h3d-glass-dim);
-                     backdrop-filter: blur(var(--h3d-glass-blur))
-                                      brightness(.92)
-                                      saturate(var(--h3d-glass-sat));
-                     -webkit-backdrop-filter: blur(var(--h3d-glass-blur))
-                                              brightness(.92)
-                                              saturate(var(--h3d-glass-sat));
+                     background: rgba(16, 18, 22, .74);
                      box-shadow: var(--h3d-rim-lg);
                      opacity: 0; pointer-events: none;
                      transition: opacity var(--h3d-dur) var(--h3d-ease); }
@@ -936,8 +868,7 @@ const CSS = `
               /* ★ 与 .vact 一样加一层轻玻璃底料：两个交互件在缩略图上
                  都该"浮"起来，而不是一个玻璃一个纯色。 */
               box-shadow: var(--h3d-rim-hi);
-              transition: background .12s, border-color .12s, color .12s;
-              backdrop-filter: blur(2px); }
+              transition: background .12s, border-color .12s, color .12s; }
 .h3d-seg .run:hover { background: rgba(255,255,255,.18);
                 border-color: rgba(255,255,255,.85); color: #fff; }
 /* 勾选态：绿底白勾（data-run="on" 触发）—— 用户明确要求还原成这个可勾选的小框 */
@@ -957,13 +888,7 @@ const CSS = `
    （Apple 自己的菜单就是玻璃）。用 strong 底色 —— 菜单里字多，要更实。 */
 .h3d-ctx { position: fixed; z-index: 9999; min-width: 138px; padding: 5px;
            border-radius: var(--h3d-r-lg);
-           background: var(--h3d-glass-bg-strong);
-           backdrop-filter: blur(var(--h3d-glass-blur))
-                            brightness(var(--h3d-glass-bright))
-                            saturate(var(--h3d-glass-sat));
-           -webkit-backdrop-filter: blur(var(--h3d-glass-blur))
-                                    brightness(var(--h3d-glass-bright))
-                                    saturate(var(--h3d-glass-sat));
+           background: rgba(28, 31, 38, .96);
            border: 1px solid rgba(255,255,255,.12);
            box-shadow: var(--h3d-rim-lg), 0 10px 30px rgba(0,0,0,.55);
            font-size: 11px;
@@ -1041,13 +966,7 @@ const CSS = `
 /* @ 提及菜单（B2）：挂在 body 下、position: fixed，避免被面板 overflow 裁切。
    与 .h3d-ctx 同为悬浮功能层 → 同一套 Liquid Glass 材质（strong 变体）。 */
 .h3d-mention { position: fixed; z-index: 9999; max-height: 224px; overflow-y: auto;
-               background: var(--h3d-glass-bg-strong);
-               backdrop-filter: blur(var(--h3d-glass-blur))
-                                brightness(var(--h3d-glass-bright))
-                                saturate(var(--h3d-glass-sat));
-               -webkit-backdrop-filter: blur(var(--h3d-glass-blur))
-                                        brightness(var(--h3d-glass-bright))
-                                        saturate(var(--h3d-glass-sat));
+               background: rgba(28, 31, 38, .96);
                border: 1px solid rgba(255,255,255,.12);
                border-radius: var(--h3d-r-lg);
                box-shadow: var(--h3d-rim-lg), 0 10px 30px rgba(0,0,0,.55);
@@ -1090,13 +1009,7 @@ const CSS = `
    ★ 但 video 本体是内容，不进玻璃层 —— 玻璃只做"相框"。 */
 .h3d-pop { position: fixed; z-index: 99999; display: none;
            transform: translate(-50%, -100%);
-           background: var(--h3d-glass-bg-strong);
-           backdrop-filter: blur(var(--h3d-glass-blur))
-                            brightness(var(--h3d-glass-bright))
-                            saturate(var(--h3d-glass-sat));
-           -webkit-backdrop-filter: blur(var(--h3d-glass-blur))
-                                    brightness(var(--h3d-glass-bright))
-                                    saturate(var(--h3d-glass-sat));
+           background: rgba(24, 27, 34, .97);
            border: 1px solid rgba(255,255,255,.13);
            border-radius: var(--h3d-r-lg); padding: 4px;
            box-shadow: var(--h3d-rim-lg), 0 14px 36px rgba(0,0,0,.68);
@@ -1130,13 +1043,8 @@ const CSS = `
              border-radius: var(--h3d-r-md);
              overflow: hidden;
              /* 玻璃材质 = 与 .h3d-glass 工具类同一套令牌 */
-             background: var(--h3d-glass-bg);
-             backdrop-filter: blur(var(--h3d-glass-blur))
-                             brightness(var(--h3d-glass-bright))
-                             saturate(var(--h3d-glass-sat));
-             -webkit-backdrop-filter: blur(var(--h3d-glass-blur))
-                                      brightness(var(--h3d-glass-bright))
-                                      saturate(var(--h3d-glass-sat)); }
+             background: var(--md-surface-container-high);
+             border: 1px solid var(--md-outline-variant); }
 /* specular rim：与 .h3d-ref::after 同款手法 —— 用 inset box-shadow 而不是
    border，才能只画在内侧、且不被上面的 overflow:hidden 影响。
    上边亮、下边暗 = 光从上方来 = 玻璃的"厚度感"。
@@ -1634,154 +1542,180 @@ textarea.h3d-in { height: auto; min-height: 42px; padding: 4px 7px;
 .h3d-note.is-link:hover { color: #30d158; }
 
 /* ============================================================
- * v20 · Apple HIG 导航壳
+ * v22 · Google Material Design 3 导航壳与仪表盘
  * ------------------------------------------------------------
- * 19 轮已经把「材质 / 语义色 / 字阶 / 圆角 / 焦点环」对齐到 Apple 系统值；
- * v20 补的是**信息架构**：长节点按任务切成「总览 / 准备 / 剧本 / 渲染 /
- * 诊断」五个视图，用 segmented control 切换（iOS/macOS 的标准导航控件），
- * 默认「总览」保持旧版一屏全展开的行为，既有用户不受影响。
- * 规则：同一时间只有一个真相源；切视图只改 hidden，不销毁 DOM，
- *       所以 PACK 解析、进度事件、参考图监听全部照常工作。
+ * 信息架构按真实制作动线重排：总览 → 剧本 → 准备 → 渲染 → 诊断。
+ * 切视图只改 hidden，不销毁 DOM，后台监听与进度事件始终保持活跃。
  * ============================================================ */
+.h3d-shell-hd { position: sticky; top: 0; z-index: 20;
+                background: var(--md-surface-container-low);
+                padding: 6px 8px 0; margin: 0 0 8px;
+                border-radius: var(--h3d-r-md) var(--h3d-r-md) 0 0;
+                border-bottom: 1px solid var(--md-outline-variant); }
 .h3d-appbar { display: flex; align-items: center; justify-content: space-between;
-              gap: 8px; margin: 0 0 8px; padding: 0 2px; }
-.h3d-appbar-titles { min-width: 0; line-height: 1.25; }
-.h3d-appbar-title { font-size: var(--h3d-fs-subhead, 12px); font-weight: 600;
-                    color: #f5f5f7; letter-spacing: .01em; }
-.h3d-appbar-sub { font-size: var(--h3d-fs-foot, 10px); color: #8e8e93;
-                  margin-top: 2px; }
-.h3d-pill { display: inline-flex; align-items: center; gap: 5px;
-            padding: 3px 8px; border-radius: var(--h3d-r-pill, 999px);
-            font-size: var(--h3d-fs-foot, 10px); white-space: nowrap;
-            border: 1px solid rgba(255,255,255,.14);
-            background: rgba(255,255,255,.08); color: #d1d1d6;
-            cursor: pointer; font-variant-numeric: tabular-nums; }
-.h3d-pill:hover { background: rgba(255,255,255,.14); }
-.h3d-pill:focus-visible { outline: var(--h3d-focus-ring, 2px solid #30d158);
-                          outline-offset: 2px; }
-.h3d-pill .dot { width: 6px; height: 6px; border-radius: 50%;
-                 background: #98989d; flex: none; }
-.h3d-pill.is-ok .dot { background: #30d158; }
-.h3d-pill.is-warn .dot { background: #ff9f0a; }
-.h3d-pill.is-error .dot { background: #ff453a; }
-.h3d-pill.is-unknown .dot { background: #98989d; }
+              gap: 10px; margin: 0 0 6px; padding: 2px 4px; }
+.h3d-appbar-titles { min-width: 0; line-height: 1.3; }
+.h3d-appbar-title { font-size: 14px; font-weight: 600;
+                    color: var(--md-on-surface); letter-spacing: .01em; }
+.h3d-appbar-sub { font-size: 11px; color: var(--md-outline); margin-top: 1px; }
+.h3d-health-pill { display: inline-flex; align-items: center; gap: 6px; min-height: 30px;
+                   padding: 4px 11px; border-radius: var(--h3d-r-pill, 999px);
+                   font-size: 11px; font-weight: 500; white-space: nowrap;
+                   border: 1px solid var(--md-outline-variant);
+                   background: var(--md-surface-container-high); color: var(--md-on-surface-variant);
+                   cursor: pointer; font-variant-numeric: tabular-nums;
+                   transition: background var(--h3d-dur-fast) var(--h3d-ease),
+                               border-color var(--h3d-dur-fast) var(--h3d-ease); }
+.h3d-health-pill:hover { background: var(--md-surface-container-highest);
+                         border-color: rgba(168,199,250,.45); }
+.h3d-health-pill:focus-visible { outline: var(--h3d-focus-ring); outline-offset: 2px; }
+.h3d-health-pill .dot { width: 7px; height: 7px; border-radius: 50%;
+                        background: var(--md-outline); flex: none; }
+.h3d-health-pill.is-ok { border-color: rgba(129,201,149,.35); background: var(--md-success-container); color: var(--md-success); }
+.h3d-health-pill.is-ok .dot { background: var(--md-success); }
+.h3d-health-pill.is-warn { border-color: rgba(253,214,99,.38); background: var(--md-warning-container); color: var(--md-warning); }
+.h3d-health-pill.is-warn .dot { background: var(--md-warning); }
+.h3d-health-pill.is-error { border-color: rgba(242,184,181,.40); background: var(--md-error-container); color: var(--md-error); }
+.h3d-health-pill.is-error .dot { background: var(--md-error); }
+.h3d-health-pill.is-unknown .dot { background: var(--md-outline); }
 
-.h3d-seg { display: flex; gap: 2px; padding: 2px; margin: 0 0 8px;
-           border-radius: 9px; background: rgba(0,0,0,.28);
-           border: 1px solid rgba(255,255,255,.08);
-           overflow-x: auto; scrollbar-width: none; }
-.h3d-seg::-webkit-scrollbar { display: none; }
-.h3d-seg button { flex: 1 0 auto; min-width: 52px; padding: 5px 7px;
-                  border: 0; border-radius: 7px; background: transparent;
-                  color: #98989d; font: inherit;
-                  font-size: var(--h3d-fs-cap, 10.5px); font-weight: 500;
-                  cursor: pointer; transition: background var(--h3d-dur, .18s)
-                  var(--h3d-ease, ease), color var(--h3d-dur, .18s); }
-.h3d-seg button:hover { color: #e5e5ea; background: rgba(255,255,255,.07); }
-.h3d-seg button[aria-selected="true"] { color: #fff; background: rgba(255,255,255,.15);
-                  box-shadow: inset 0 1px 0 rgba(255,255,255,.16),
-                              0 1px 3px rgba(0,0,0,.28); }
-.h3d-seg button:focus-visible { outline: var(--h3d-focus-ring, 2px solid #30d158);
-                                outline-offset: -2px; }
+/* M3 Primary Tab Bar（独立类名 .h3d-tabbar，避免与时间线分段卡片 .h3d-seg 碰撞） */
+.h3d-tabbar { display: flex; gap: 2px; padding: 0 2px; margin: 0;
+              border-radius: 0; background: transparent; border: 0;
+              overflow-x: auto; scrollbar-width: none; }
+.h3d-tabbar::-webkit-scrollbar { display: none; }
+.h3d-tabbar button { position: relative; flex: 1 0 auto; min-width: 56px; min-height: 32px;
+                     display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+                     padding: 7px 10px 9px; border: 0; border-radius: 8px 8px 0 0;
+                     background: transparent; color: var(--md-on-surface-variant);
+                     font: inherit; font-size: 12px; font-weight: 500; cursor: pointer;
+                     transition: background var(--h3d-dur) var(--h3d-ease),
+                                 color var(--h3d-dur) var(--h3d-ease); }
+.h3d-tabbar button:hover { color: var(--md-on-surface); background: rgba(168,199,250,.08); }
+.h3d-tabbar button[aria-selected="true"] { color: var(--md-primary); background: transparent;
+                     font-weight: 600; box-shadow: none; }
+.h3d-tabbar button[aria-selected="true"]::after {
+  content: ""; position: absolute; left: 16%; right: 16%; bottom: 0; height: 3px;
+  border-radius: 3px 3px 0 0; background: var(--md-primary); }
+.h3d-tabbar button:focus-visible { outline: var(--h3d-focus-ring); outline-offset: -2px; }
+.h3d-tab-dot { width: 6px; height: 6px; border-radius: 50%; flex: none;
+               background: var(--md-outline); display: none; }
+.h3d-tab-dot.is-ok { display: inline-block; background: var(--md-success); }
+.h3d-tab-dot.is-warn { display: inline-block; background: var(--md-warning); }
+.h3d-tab-dot.is-error { display: inline-block; background: var(--md-error); }
+.h3d-tab-count { display: none; min-width: 16px; height: 16px; padding: 0 4px;
+                 border-radius: 999px; font-size: 10px; font-weight: 600; line-height: 16px;
+                 background: var(--md-warning-container); color: var(--md-warning);
+                 font-variant-numeric: tabular-nums; }
+.h3d-tab-count.is-on { display: inline-block; }
+.h3d-tab-count.is-error { background: var(--md-error-container); color: var(--md-error); }
 .h3d-view[hidden], .h3d-sec[hidden] { display: none !important; }
 .h3d-view { display: flex; flex-direction: column; }
 
-.h3d-pf { display: flex; flex-direction: column; gap: 5px; }
-.h3d-pf-row { display: grid; grid-template-columns: 14px 1fr auto; gap: 7px;
-              align-items: start; padding: 7px 9px; border-radius: 10px;
-              background: rgba(255,255,255,.045);
-              border: 1px solid rgba(255,255,255,.07); }
-.h3d-pf-row.is-error { border-color: rgba(255,69,58,.38);
-                       background: rgba(255,69,58,.07); }
-.h3d-pf-row.is-warn { border-color: rgba(255,159,10,.32);
-                      background: rgba(255,159,10,.06); }
-.h3d-pf-dot { width: 7px; height: 7px; border-radius: 50%; margin-top: 3px;
-              background: #98989d; }
-.h3d-pf-row.is-ok .h3d-pf-dot { background: #30d158; }
-.h3d-pf-row.is-warn .h3d-pf-dot { background: #ff9f0a; }
-.h3d-pf-row.is-error .h3d-pf-dot { background: #ff453a; }
-.h3d-pf-name { font-size: var(--h3d-fs-body, 11px); color: #f2f2f7;
-               font-weight: 500; }
-.h3d-pf-detail { font-size: var(--h3d-fs-foot, 10px); color: #a1a1a6;
+.h3d-pf { display: flex; flex-direction: column; gap: 6px; }
+.h3d-pf-row { display: grid; grid-template-columns: 14px 1fr auto; gap: 8px;
+              align-items: start; padding: 9px 11px; border-radius: var(--h3d-r-md);
+              background: var(--md-surface-container);
+              border: 1px solid var(--md-outline-variant); }
+.h3d-pf-row.is-error { border-color: rgba(242,184,181,.38);
+                       background: var(--md-error-container); }
+.h3d-pf-row.is-warn { border-color: rgba(253,214,99,.34);
+                      background: var(--md-warning-container); }
+.h3d-pf-dot { width: 7px; height: 7px; border-radius: 50%; margin-top: 4px;
+              background: var(--md-outline); }
+.h3d-pf-row.is-ok .h3d-pf-dot { background: var(--md-success); }
+.h3d-pf-row.is-warn .h3d-pf-dot { background: var(--md-warning); }
+.h3d-pf-row.is-error .h3d-pf-dot { background: var(--md-error); }
+.h3d-pf-name { font-size: var(--h3d-fs-body); color: var(--md-on-surface); font-weight: 500; }
+.h3d-pf-detail { font-size: var(--h3d-fs-foot); color: var(--md-on-surface-variant);
                  line-height: 1.5; margin-top: 2px; word-break: break-word; }
-.h3d-pf-fix { font-size: var(--h3d-fs-foot, 10px); color: #64d2ff;
+.h3d-pf-fix { font-size: var(--h3d-fs-foot); color: var(--md-primary);
               line-height: 1.5; margin-top: 3px; }
-.h3d-pf-count { font-size: var(--h3d-fs-foot, 10px); color: #8e8e93;
+.h3d-pf-count { font-size: var(--h3d-fs-foot); color: var(--md-outline);
                 font-variant-numeric: tabular-nums; white-space: nowrap; }
-.h3d-pf-actions { display: flex; gap: 6px; margin: 0 0 7px; }
-.h3d-pf-btn { border: 1px solid rgba(255,255,255,.22); border-radius: 8px;
-              background: rgba(255,255,255,.12); color: #f5f5f7;
-              padding: 5px 10px; font: inherit; font-size: 10.5px;
-              cursor: pointer; transition: background var(--h3d-dur-fast, .12s); }
-.h3d-pf-btn:hover { background: rgba(255,255,255,.2); }
+.h3d-pf-actions { display: flex; gap: 8px; margin: 0 0 8px; }
+.h3d-pf-btn { border: 1px solid var(--md-outline-variant); border-radius: var(--h3d-r-pill);
+              background: var(--md-surface-container-high); color: var(--md-on-surface);
+              padding: 6px 14px; font: inherit; font-size: 11px; font-weight: 500;
+              cursor: pointer; transition: background var(--h3d-dur-fast) var(--h3d-ease); }
+.h3d-pf-btn:hover { background: var(--md-surface-container-highest); }
 .h3d-pf-btn:active { transform: scale(.97); }
-.h3d-pf-btn:focus-visible { outline: var(--h3d-focus-ring, 2px solid #30d158);
-                            outline-offset: 2px; }
+.h3d-pf-btn:focus-visible { outline: var(--h3d-focus-ring); outline-offset: 2px; }
 .h3d-pf-btn:disabled { opacity: .45; cursor: default; }
 
-/* ============================================================
- * v21 · Apple 风格项目总览与可访问性校准
- * ============================================================ */
-.h3d {
-  --h3d-fs-foot: 11px;
-  --h3d-fs-cap: 12px;
-  --h3d-fs-body: 12px;
-  --h3d-fs-subhead: 13px;
-  --h3d-blue: #0a84ff;
-  --h3d-blue-a: rgba(10,132,255,.20);
-  --h3d-card-bg: rgba(28,28,30,.72);
-  --h3d-card-bd: rgba(255,255,255,.10);
-}
-.h3d-overview { gap: 12px; }
+/* M3 4 步工作流管线步进条（总览页顶部引导） */
+.h3d-stepper { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.h3d-step { display: flex; align-items: center; gap: 8px; padding: 9px 10px;
+            border-radius: var(--h3d-r-md); border: 1px solid var(--md-outline-variant);
+            background: var(--md-surface-container); color: var(--md-on-surface);
+            font: inherit; text-align: left; cursor: pointer;
+            transition: background var(--h3d-dur-fast) var(--h3d-ease),
+                        border-color var(--h3d-dur-fast) var(--h3d-ease); }
+.h3d-step:hover { background: var(--md-surface-container-high);
+                  border-color: rgba(168,199,250,.45); }
+.h3d-step:focus-visible { outline: var(--h3d-focus-ring); outline-offset: -2px; }
+.h3d-step-no { width: 20px; height: 20px; border-radius: 50%; flex: none;
+               display: inline-flex; align-items: center; justify-content: center;
+               font-size: 10.5px; font-weight: 700;
+               background: var(--md-surface-container-highest); color: var(--md-on-surface-variant); }
+.h3d-step.is-ok .h3d-step-no { background: var(--md-success-container); color: var(--md-success); }
+.h3d-step.is-warn .h3d-step-no { background: var(--md-warning-container); color: var(--md-warning); }
+.h3d-step.is-error .h3d-step-no { background: var(--md-error-container); color: var(--md-error); }
+.h3d-step.is-active .h3d-step-no { background: var(--md-primary); color: var(--md-on-primary); }
+.h3d-step-copy { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.h3d-step-title { font-size: 11.5px; font-weight: 600; color: var(--md-on-surface); }
+.h3d-step-sub { font-size: 10px; color: var(--md-outline); overflow: hidden;
+                text-overflow: ellipsis; white-space: nowrap; }
+
+.h3d-overview { gap: 10px; }
 .h3d-hero {
-  position: relative; overflow: hidden; padding: 16px;
-  border-radius: 18px; border: 1px solid rgba(255,255,255,.12);
-  background:
-    radial-gradient(120% 140% at 100% 0%, rgba(10,132,255,.22), transparent 55%),
-    linear-gradient(145deg, rgba(255,255,255,.10), rgba(255,255,255,.03));
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.18), 0 8px 24px rgba(0,0,0,.22);
+  position: relative; overflow: hidden; padding: 15px 16px;
+  border-radius: var(--h3d-r-lg); border: 1px solid var(--md-outline-variant);
+  background: linear-gradient(135deg, var(--md-surface-container-high), var(--md-surface-container));
+  box-shadow: var(--h3d-lift-sm);
 }
-.h3d-eyebrow { color: #64d2ff; font-size: 10px; font-weight: 700;
-               letter-spacing: .14em; margin-bottom: 6px; }
-.h3d-hero-title { color: #f5f5f7; font-size: 19px; line-height: 1.25;
-                 font-weight: 650; letter-spacing: -.02em; overflow-wrap: anywhere; }
-.h3d-hero-sub { color: #a1a1a6; font-size: 12px; line-height: 1.5; margin-top: 6px; }
-.h3d-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.h3d-eyebrow { color: var(--md-primary); font-size: 10px; font-weight: 700;
+               letter-spacing: .12em; margin-bottom: 4px; }
+.h3d-hero-title { color: var(--md-on-surface); font-size: 18px; line-height: 1.25;
+                 font-weight: 600; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.h3d-hero-sub { color: var(--md-on-surface-variant); font-size: 12px; line-height: 1.5; margin-top: 4px; }
+.h3d-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .h3d-badge { display: inline-flex; align-items: center; min-height: 22px;
-             padding: 2px 8px; border-radius: 999px; border: 1px solid rgba(255,255,255,.12);
-             background: rgba(255,255,255,.08); color: #d1d1d6;
-             font-size: 10.5px; font-weight: 550; white-space: nowrap; }
-.h3d-badge.is-blue { color: #bfe1ff; border-color: rgba(100,210,255,.34);
-                     background: rgba(10,132,255,.16); }
-.h3d-badge.is-ok { color: #c8f7d2; border-color: rgba(48,209,88,.32);
-                   background: rgba(48,209,88,.13); }
-.h3d-badge.is-error { color: #ffd1ce; border-color: rgba(255,69,58,.36);
-                      background: rgba(255,69,58,.14); }
+             padding: 2px 10px; border-radius: 999px; border: 1px solid var(--md-outline-variant);
+             background: var(--md-surface-container-highest); color: var(--md-on-surface-variant);
+             font-size: 11px; font-weight: 500; white-space: nowrap; }
+.h3d-badge.is-blue { color: var(--md-on-primary-container); border-color: rgba(168,199,250,.38);
+                     background: var(--md-primary-container); }
+.h3d-badge.is-ok { color: var(--md-success); border-color: rgba(129,201,149,.36);
+                   background: var(--md-success-container); }
+.h3d-badge.is-warn { color: var(--md-warning); border-color: rgba(253,214,99,.36);
+                     background: var(--md-warning-container); }
+.h3d-badge.is-error { color: var(--md-error); border-color: rgba(242,184,181,.38);
+                      background: var(--md-error-container); }
 .h3d-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-.h3d-metric { min-width: 0; padding: 11px 12px; border-radius: 14px;
-              border: 1px solid var(--h3d-card-bd); background: var(--h3d-card-bg);
-              box-shadow: inset 0 1px 0 rgba(255,255,255,.07); }
-.h3d-metric-k { color: #8e8e93; font-size: 10.5px; margin-bottom: 5px; }
-.h3d-metric-v { color: #f5f5f7; font-size: 15px; line-height: 1.2;
-                font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.h3d-metric-sub { color: #77777c; font-size: 9.5px; margin-top: 4px; }
-.h3d-card { padding: 14px; border-radius: 16px; border: 1px solid var(--h3d-card-bd);
-            background: var(--h3d-card-bg); box-shadow: inset 0 1px 0 rgba(255,255,255,.07); }
+.h3d-metric { min-width: 0; padding: 11px 12px; border-radius: var(--h3d-r-md);
+              border: 1px solid var(--h3d-card-bd); background: var(--h3d-card-bg); }
+.h3d-metric-k { color: var(--md-outline); font-size: 10.5px; margin-bottom: 4px; }
+.h3d-metric-v { color: var(--md-on-surface); font-size: 15px; line-height: 1.2;
+                font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.h3d-metric-sub { color: var(--md-outline); font-size: 10px; margin-top: 3px; }
+.h3d-card { padding: 14px; border-radius: var(--h3d-r-lg); border: 1px solid var(--h3d-card-bd);
+            background: var(--h3d-card-bg); }
 .h3d-card-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.h3d-card-title { color: #f2f2f7; font-size: 12px; font-weight: 650; margin-bottom: 9px; }
+.h3d-card-title { color: var(--md-on-surface); font-size: 12.5px; font-weight: 600; margin-bottom: 8px; }
 .h3d-card-hd .h3d-card-title { margin-bottom: 0; }
-.h3d-run-text { color: #c7c7cc; font-size: 12px; line-height: 1.5; margin: 4px 0 10px;
+.h3d-run-text { color: var(--md-on-surface-variant); font-size: 12px; line-height: 1.5; margin: 4px 0 10px;
                 overflow-wrap: anywhere; }
 .h3d-progress { height: 6px; border-radius: 999px; overflow: hidden;
-                background: rgba(255,255,255,.10); box-shadow: inset 0 1px 2px rgba(0,0,0,.35); }
+                background: var(--md-surface-container-highest); }
 .h3d-progress-fill { height: 100%; width: 0; border-radius: inherit;
-                     background: linear-gradient(90deg, #30d158, #64d2ff);
-                     transition: width .25s var(--h3d-ease, ease); }
+                     background: var(--md-primary);
+                     transition: width .25s var(--h3d-ease); }
 .h3d-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .h3d-actions.is-compact { margin-top: 10px; }
-.h3d-btn-hero { min-height: 38px; padding: 0 14px; font-size: 12px; border-radius: 11px; }
-.h3d-btn-hero.is-primary { background: rgba(10,132,255,.88); border-color: rgba(100,210,255,.55); }
-.h3d-btn-hero.is-primary:hover { background: rgba(10,132,255,.96); }
+.h3d-btn-hero { min-height: 36px; padding: 0 18px; font-size: 12px; border-radius: 999px; }
+.h3d-btn-hero.is-primary { background: var(--md-primary); border-color: transparent; color: var(--md-on-primary); }
+.h3d-btn-hero.is-primary:hover { background: #c2d8fc; color: var(--md-on-primary); }
 .h3d-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .h3d-next { display: flex; flex-direction: column; gap: 4px; }
 .h3d-next-row { display: grid; grid-template-columns: 7px 1fr auto; align-items: center; gap: 9px;
@@ -1803,13 +1737,16 @@ textarea.h3d-in { height: auto; min-height: 42px; padding: 4px 7px;
 .h3d-lang-tab:hover, .h3d-hd .h3d-ix:hover { transform: none; }
 .h3d-lang-tab, .h3d-hd .h3d-ix { min-width: 28px; min-height: 28px; }
 .h3d-btn, .h3d-pf-btn { min-height: 30px; }
-.h3d-seg button { min-height: 32px; }
-.h3d-pill { min-height: 30px; }
-.h3d-in { min-height: 28px; }
 button.vact { font: inherit; }
 .h3d-title:focus-visible, .h3d-ix:focus-visible { outline: var(--h3d-focus-ring); outline-offset: 2px; }
+@container h3d (max-width: 640px) {
+  .h3d-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .h3d-stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .h3d-detail-grid { grid-template-columns: 1fr; }
+}
 @media (max-width: 720px) {
   .h3d-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .h3d-stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .h3d-detail-grid { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -3270,42 +3207,12 @@ function ponyGait(pony, ms) {
  *  在 fields 加回即可。 */
 const PARAM_SECTIONS = [
   {
-    title: "提示词",
-    note: "直接读写节点上的原生参数，存盘 / 队列 / 连线照旧。",
-    fields: [
-      { name: "global_prompt", label: "全局提示词", kind: "area",
-        ph: "追加到每个分镜提示词后面（整体风格 / 声音氛围）" },
-      { name: "prompt_lines", label: "分镜提示词", kind: "area",
-        ph: "仅「源视频自动切分」生效：一行一个镜头" },
-    ],
-  },
-  {
-    title: "分镜切分",
-    note: "决定脚本怎么切成镜头；改完要重新「解析 PACK」才生效。",
-    fields: [
-      // 剧本来源：这一组的其余字段（切点灵敏度 / 最短最长镜头 / 缺省提示词）
-      // 只在「源视频自动切分」下生效，所以开关必须放在这组最前面 —— 分镜JSON
-      // 模式下它们全是灰的，用户会以为功能坏了。
-      { name: "source", label: "剧本来源", kind: "sel" },
-      { name: "sensitivity", label: "切点灵敏度", kind: "sel" },
-      { name: "min_shot_seconds", label: "最短镜头", kind: "num",
-        unit: "秒", min: 0.1, step: 0.1, grid: "chain" },
-      { name: "max_shot_seconds", label: "最长镜头", kind: "num",
-        unit: "秒", min: 0.1, step: 0.1, grid: "chain" },
-      { name: "max_shots", label: "最多分镜", kind: "num",
-        unit: "段", min: 0, step: 1, int: true, ph: "0 = 全部" },
-      { name: "handoff_seconds", label: "回放衔接", kind: "num",
-        unit: "秒", min: 0, step: 0.05, grid: "handoff" },
-      { name: "fallback_prompt", label: "缺省提示词", kind: "area" },
-    ],
-  },
-  {
     title: "渲染设置",
     fold: true,
-    note: "画质与显存。步数 / 调度器 / 闪电渲染已收起，默认跟随上游采样器；选段与断点续接统一在「渲染」页的时间线操作。",
+    note: "画质与显存策略。CRF 在 AV1 下支持 0–63（H.264 为 0–51）；选段与断点续接统一在「渲染」页操作。",
     fields: [
       { name: "crf", label: "成片质量", kind: "num",
-        min: 0, max: 51, step: 1, ph: "越小越清晰" },
+        min: 0, max: 63, step: 1, ph: "越小越清晰" },
       { name: "stabilize", label: "亮度稳定", kind: "num",
         min: 0, max: 1, step: 0.05 },
       { name: "unload_every", label: "每 N 段卸载模型", kind: "num",
@@ -3316,11 +3223,49 @@ const PARAM_SECTIONS = [
   {
     title: "输出选项",
     fold: true,
-    note: "成片之外的产物开关。",
+    note: "编码格式、段缓存与参考图规格（收拢原生控件，避免面板顶部散落）。",
     fields: [
+      { name: "out_codec", label: "交付编码器", kind: "sel" },
+      { name: "seg_cache_codec", label: "段缓存像素", kind: "sel" },
+      { name: "ref_image_size", label: "参考图尺寸", kind: "sel" },
+      { name: "ref_multiview", label: "多视图拆分", kind: "sel" },
       { name: "build_timeline", label: "生成时间线", kind: "chk" },
       { name: "export_segments", label: "逐段导出 MP4", kind: "chk" },
-      { name: "ref_image_size", label: "参考图尺寸", kind: "sel" },
+      { name: "av1_preset", label: "AV1 速度档", kind: "txt", ph: "0-12，默认 6" },
+      { name: "h264_gop", label: "关键帧间隔", kind: "txt", ph: "默认 24，0=250" },
+      { name: "h264_bframes", label: "启用 B 帧（H.264）", kind: "chk" },
+      { name: "ref_view_budget", label: "参考 token 预算", kind: "txt", ph: "默认 3000，0=不限" },
+      { name: "ref_anchor", label: "参考锚定强度", kind: "txt", ph: "空=默认，0-0.5" },
+    ],
+  },
+  {
+    title: "提示词",
+    fold: true,
+    sourceOnly: true,
+    note: "仅「源视频自动切分」模式使用；当前若为分镜 JSON 模式，这些参数不生效。",
+    fields: [
+      { name: "global_prompt", label: "全局提示词", kind: "area",
+        ph: "追加到每个分镜提示词后面（整体风格 / 声音氛围）" },
+      { name: "prompt_lines", label: "分镜提示词", kind: "area",
+        ph: "仅「源视频自动切分」生效：一行一个镜头" },
+    ],
+  },
+  {
+    title: "分镜切分",
+    fold: true,
+    sourceOnly: true,
+    note: "仅「源视频自动切分」模式使用（回放衔接已收口到「输出规格」统一管理，避免双控件冲突）。",
+    fields: [
+      { name: "source", label: "剧本来源", kind: "sel" },
+      { name: "video_path", label: "源视频路径", kind: "txt", ph: "仅源视频自动切分模式使用" },
+      { name: "sensitivity", label: "切点灵敏度", kind: "sel" },
+      { name: "min_shot_seconds", label: "最短镜头", kind: "num",
+        unit: "秒", min: 0.1, step: 0.1, grid: "chain" },
+      { name: "max_shot_seconds", label: "最长镜头", kind: "num",
+        unit: "秒", min: 0.1, step: 0.1, grid: "chain" },
+      { name: "max_shots", label: "最多分镜", kind: "num",
+        unit: "段", min: 0, step: 1, int: true, ph: "0 = 全部" },
+      { name: "fallback_prompt", label: "缺省提示词", kind: "area" },
     ],
   },
 ];
@@ -3335,6 +3280,12 @@ const SILENT_WIDGETS = [
   "shots_json", "pack_info", "ref_classify",
   // 渲染执行状态：只由时间线命令写回，准备页不再重复代理
   "run_segments", "resume",
+  // 已由「输出规格」定制面板完整代理，隐藏原生重复控件
+  "width", "height", "handoff_seconds",
+  // ComfyUI 核心收到 send_progress_text 后会动态追加 $$node-text-preview
+  // （Vue 渲染为 WidgetTextPreview，带右上角复制图标），会叠在「分镜预览」上。
+  // 本面板已有自绘状态栏与总览进度条，直接屏蔽该冗余浮层。
+  "$$node-text-preview",
   // 纯内部驱动：只被 repairSegment() 用 setWidget() 直接改值，面板里没有
   // 对应的代理控件，用户也不该手填——之前漏掉了，非 Nodes 2.0 下就是「单段
   // 修复 (0=关闭)」这个原生控件裸露在节点上的来源。
@@ -3377,14 +3328,16 @@ function gridChainFrames(seconds) {
 }
 
 function buildWidgetSection(node, spec) {
-  const sec = h("div", "h3d-sec"
-    + (spec.title === "提示词" ? " h3d-sec--prompt" : ""));
+  const sec = h("div", "h3d-sec");
+  if (spec.sourceOnly) sec.dataset.sourceOnly = "1";
   const head = sectionHead(0, spec.title);      // 序号由 mountPanels 统一发
   const hd = head.hd, tag = head.tag;
   const btnSync = h("button", "h3d-btn", "刷新");
   hd.appendChild(btnSync);
   const bd = h("div", "h3d-bd");
-  if (spec.fold) bd.classList.add("collapsed");
+  const srcWidget = findWidget(node, "source");
+  const isVideoSource = srcWidget && String(srcWidget.value || "").indexOf("源视频") >= 0;
+  if (spec.fold || (spec.sourceOnly && !isVideoSource)) bd.classList.add("collapsed");
 
   const box = h("div", "h3d-fields");
   bd.appendChild(box);
@@ -5575,6 +5528,7 @@ function buildTimelinePanel(node, state) {
   const SEG_QC_TEXT = {
     subtitle_skipped: "烧字没扫过（OCR 没装或不可用）",
     subtitle_exhausted: "烧字重渲到次数用尽仍在",
+    subtitle_copy: "烧的就是这句台词，按止损档交付",
     dialogue_skipped: "台词没核对成（ASR 不可用）",
     dialogue_mismatch: "台词与剧本对不上",
     dialogue_exhausted: "台词不符，重渲到次数用尽仍在",
@@ -8723,16 +8677,16 @@ function sweep() {
 /* ------------------------------------------------------------------ */
 /** 取体检报告。走 ComfyUI 的 api.fetchApi（同源、带正确 base），没有就用 fetch。 */
 function h3dFetchPreflight(force) {
-  const url = "/h3/preflight" + (force ? "?refresh=1" : "");
+  const route = "/h3/preflight" + (force ? "?refresh=1" : "");
   if (api && typeof api.fetchApi === "function") {
-    return api.fetchApi(url).then((r) => r.json());
+    return api.fetchApi(route).then((r) => r.json());
   }
-  return fetch(url).then((r) => r.json());
+  return fetch("/api" + route).then((r) => r.json());
 }
 
 const H3D_PF_LABEL = { ok: "正常", warn: "注意", error: "错误", unknown: "未知" };
 
-/** 「诊断」版块：与 H3Preflight 节点共用 /h3/preflight 和同一份判定逻辑。 */
+/** 「诊断」版块：调用 /h3/preflight 只读体检接口。 */
 function buildPreflightPanel(node, state) {
   const sec = h("div", "h3d-sec");
   const head = sectionHead("•", "渲染前体检");
@@ -8905,6 +8859,30 @@ function buildOverviewPanel(node, state, timeline) {
   hero.appendChild(badges);
   sec.appendChild(hero);
 
+  // M3 4 步工作流管线步进条：剧本 → 准备 → 渲染 → 诊断，点击直达对应页签
+  const stepper = h("div", "h3d-stepper");
+  const stepEls = {};
+  [
+    ["script", "1", "剧本", "待解析"],
+    ["setup", "2", "准备", "参考图/画幅"],
+    ["render", "3", "渲染", "等待开始"],
+    ["health", "4", "诊断", "未检查"],
+  ].forEach(([view, no, label, subText]) => {
+    const btn = h("button", "h3d-step");
+    btn.type = "button";
+    const num = h("span", "h3d-step-no", no);
+    const copy = h("span", "h3d-step-copy");
+    copy.appendChild(h("span", "h3d-step-title", label));
+    const subEl = h("span", "h3d-step-sub", subText);
+    copy.appendChild(subEl);
+    btn.appendChild(num);
+    btn.appendChild(copy);
+    btn.addEventListener("click", () => navigate(view));
+    stepEls[view] = { btn, subEl };
+    stepper.appendChild(btn);
+  });
+  sec.appendChild(stepper);
+
   const metrics = h("div", "h3d-metrics");
   const metricDefs = [
     ["shots", "分镜", "—", ""],
@@ -8974,7 +8952,9 @@ function buildOverviewPanel(node, state, timeline) {
   sec.appendChild(detailGrid);
 
   function badge(text, kind) {
-    const el = h("span", "h3d-badge is-" + (kind || "neutral"), text);
+    // 自动规范化 kind，避免传入 "is-blue" 时拼出 "is-is-blue" 导致着色失效
+    const k = String(kind || "neutral").replace(/^is-/, "");
+    const el = h("span", "h3d-badge is-" + k, text);
     badges.appendChild(el);
     return el;
   }
@@ -9072,6 +9052,36 @@ function buildOverviewPanel(node, state, timeline) {
     if (!nextList.children.length) addNext("开始连续渲染", "所有必需输入已就绪。", "render",
       () => timeline && timeline.resume());
 
+    // 更新 4 步管线步进条与 Tab 角标
+    const setStep = (key, cls, detail) => {
+      const s = stepEls[key];
+      if (!s) return;
+      s.btn.className = "h3d-step" + (cls ? " is-" + cls : "");
+      s.subEl.textContent = detail;
+    };
+    const scriptState = state.packError ? "error" : (segments.length ? "ok" : "warn");
+    const setupState = missing.length ? "warn" : (refs.length ? "ok" : "active");
+    const renderState = st.running ? "active"
+      : (state.dirtySegs && state.dirtySegs.size ? "warn"
+        : (total > 0 && done >= total ? "ok" : ""));
+    const healthState = counts.error ? "error"
+      : (counts.warn ? "warn" : (pf && pf.status === "ok" ? "ok" : ""));
+    setStep("script", scriptState, state.packError ? "解析错误" : (segments.length ? segments.length + " 段就绪" : "待连接 PACK"));
+    setStep("setup", setupState, missing.length ? "缺图 " + missing.join("/") : (refs.length ? refs.length + " 张已接" : "待核对画幅"));
+    setStep("render", renderState, st.running ? "渲染中 " + done + "/" + total
+      : (state.dirtySegs && state.dirtySegs.size ? state.dirtySegs.size + " 段待重渲"
+        : (total > 0 ? done + "/" + total + " 段" : "空闲")));
+    setStep("health", healthState, counts.error ? counts.error + " 项错误"
+      : (counts.warn ? counts.warn + " 项注意" : (pf && pf.status === "ok" ? "全部通过" : "未检查")));
+    if (state.updateTabBadges) {
+      state.updateTabBadges({
+        script: { dot: scriptState === "ok" ? "ok" : (scriptState === "error" ? "error" : "warn"), count: 0 },
+        setup: { dot: missing.length ? "warn" : (refs.length ? "ok" : ""), count: missing.length },
+        render: { dot: st.running ? "ok" : (state.dirtySegs && state.dirtySegs.size ? "warn" : ""), count: state.dirtySegs ? state.dirtySegs.size : 0 },
+        health: { dot: healthState, count: (counts.error || 0) },
+      });
+    }
+
     outputList.textContent = "";
     const rows = [
       ["引擎", "本地 MiniMax H3"],
@@ -9113,11 +9123,11 @@ function buildOverviewPanel(node, state, timeline) {
   return { sec, render };
 }
 
-/** 五个任务视图；总览是紧凑项目仪表盘，不再展开所有编辑控件。 */
+/** 五个任务视图（按真实导演制作动线排列）：总览 → 剧本 → 准备 → 渲染 → 诊断。 */
 const H3D_VIEWS = [
   { id: "all", label: "总览" },
-  { id: "setup", label: "准备" },
   { id: "script", label: "剧本" },
+  { id: "setup", label: "准备" },
   { id: "render", label: "渲染" },
   { id: "health", label: "诊断" },
 ];
@@ -9127,8 +9137,8 @@ function mountAppShell(node, root, sections, groups, state) {
   const bar = h("div", "h3d-appbar");
   const titles = h("div", "h3d-appbar-titles");
   titles.appendChild(h("div", "h3d-appbar-title", "Marquee Director"));
-  titles.appendChild(h("div", "h3d-appbar-sub", "连续长镜头 · 分镜导演台 · v0.1"));
-  const pill = h("button", "h3d-pill is-unknown");
+  titles.appendChild(h("div", "h3d-appbar-sub", "连续长镜头 · 本地分镜导演台"));
+  const pill = h("button", "h3d-health-pill is-unknown");
   pill.type = "button";
   pill.title = "查看渲染前体检结果";
   pill.appendChild(h("span", "dot"));
@@ -9136,16 +9146,16 @@ function mountAppShell(node, root, sections, groups, state) {
   bar.appendChild(titles);
   bar.appendChild(pill);
 
-  const seg = h("div", "h3d-seg");
-  seg.setAttribute("role", "tablist");
-  seg.setAttribute("aria-label", "导演台视图");
+  const tabbar = h("div", "h3d-tabbar");
+  tabbar.setAttribute("role", "tablist");
+  tabbar.setAttribute("aria-label", "导演台视图");
   const buttons = {};
   let panelSeq = 0;
   sections.forEach((s) => {
     if (s && !s.id) s.id = "h3d-panel-" + (++panelSeq);
   });
   H3D_VIEWS.forEach((v) => {
-    const b = h("button", "", v.label);
+    const b = h("button", "");
     b.type = "button";
     b.id = "h3d-tab-" + v.id;
     b.dataset.view = v.id;
@@ -9153,10 +9163,29 @@ function mountAppShell(node, root, sections, groups, state) {
     b.setAttribute("aria-selected", v.id === "all" ? "true" : "false");
     b.setAttribute("aria-controls", [...(groups[v.id] || [])].map((s) => s.id).join(" "));
     b.tabIndex = v.id === "all" ? 0 : -1;
+    b.appendChild(h("span", "h3d-tab-label", v.label));
+    const dot = h("span", "h3d-tab-dot");
+    const cnt = h("span", "h3d-tab-count");
+    b.appendChild(dot);
+    b.appendChild(cnt);
+    b.__h3dDot = dot;
+    b.__h3dCount = cnt;
     if (!groups[v.id] || groups[v.id].size === 0) b.hidden = true;
-    seg.appendChild(b);
+    tabbar.appendChild(b);
     buttons[v.id] = b;
   });
+  state.updateTabBadges = (map) => {
+    Object.keys(map || {}).forEach((id) => {
+      const b = buttons[id];
+      if (!b || !b.__h3dDot || !b.__h3dCount) return;
+      const info = map[id] || {};
+      const n = Number(info.count || 0);
+      b.__h3dDot.className = "h3d-tab-dot" + (info.dot && !n ? " is-" + info.dot : "");
+      b.__h3dCount.textContent = n > 0 ? String(n) : "";
+      b.__h3dCount.className = "h3d-tab-count" + (n > 0 ? " is-on" : "")
+        + (info.dot === "error" ? " is-error" : "");
+    });
+  };
 
   function setView(id, focus) {
     if (!groups[id]) return;
@@ -9167,6 +9196,7 @@ function mountAppShell(node, root, sections, groups, state) {
       buttons[k].tabIndex = on ? 0 : -1;
     });
     const show = groups[id];
+    const visibleSecs = [];
     sections.forEach((s) => {
       if (!s) return;
       const visible = show.has(s);
@@ -9174,11 +9204,26 @@ function mountAppShell(node, root, sections, groups, state) {
       if (visible) {
         s.setAttribute("role", "tabpanel");
         s.setAttribute("aria-labelledby", buttons[id].id);
+        visibleSecs.push(s);
       } else {
         s.removeAttribute("role");
         s.removeAttribute("aria-labelledby");
       }
     });
+    // 切换页签时，若非源视频专属的可见版块全部折叠，自动展开首个主版块避免空页感。
+    const mainBodies = visibleSecs
+      .filter((s) => s.dataset.sourceOnly !== "1")
+      .map((s) => s.querySelector(".h3d-bd"))
+      .filter(Boolean);
+    if (mainBodies.length > 0 && mainBodies.every((bd) => bd.classList.contains("collapsed"))) {
+      mainBodies[0].classList.remove("collapsed");
+      const firstSec = mainBodies[0].closest(".h3d-sec");
+      if (firstSec) {
+        firstSec.querySelectorAll("[aria-controls='" + mainBodies[0].id + "']").forEach((el) => {
+          el.setAttribute("aria-expanded", "true");
+        });
+      }
+    }
     if (focus && buttons[id]) buttons[id].focus();
     try { if (node.__h3dRelayout) node.__h3dRelayout(); else refit(node); }
     catch (e) { /* 布局层还没挂上，下次会补 */ }
@@ -9210,7 +9255,7 @@ function mountAppShell(node, root, sections, groups, state) {
   state.onPreflight = (report) => {
     const counts = report.counts || {};
     const st = report.status || "unknown";
-    pill.className = "h3d-pill is-" + st;
+    pill.className = "h3d-health-pill is-" + st;
     const text = pill.querySelector(".text");
     if (text) {
       text.textContent = st === "ok"
@@ -9220,12 +9265,17 @@ function mountAppShell(node, root, sections, groups, state) {
     if (state.onPreflightApplied) state.onPreflightApplied(report);
   };
 
-  root.insertBefore(seg, root.firstChild);
-  root.insertBefore(bar, root.firstChild);
+  const shellHd = h("div", "h3d-shell-hd");
+  shellHd.appendChild(bar);
+  shellHd.appendChild(tabbar);
+  root.insertBefore(shellHd, root.firstChild);
   if (!groups.health || groups.health.size === 0) {
-    // parser 节点没有体检版块，藏掉这个页签而不是留一个空页。
+    // parser 节点没有体检版块，藏掉这个页签与顶栏体检按钮而不是留空。
     buttons.health.hidden = true;
+    pill.hidden = true;
   }
+  const visibleTabs = H3D_VIEWS.filter((v) => groups[v.id] && groups[v.id].size > 0).length;
+  if (visibleTabs <= 1) tabbar.hidden = true;
   return { setView, pill };
 }
 
@@ -9501,12 +9551,18 @@ function mountPanels(node) {
       : built.slice(0, PARAM_SECTIONS.length)).filter((p) => p && p.sec)
       .map((p) => p.sec));
     const setOf = (...items) => new Set(items.filter(Boolean).map((x) => x.sec || x));
+    // 序号与 DOM 顺序按真实操作动线排列：
+    //   准备页优先呈现高频「参考图 → 输出规格 → 渲染设置/输出选项 → (折叠)源视频」
+    //   剧本页汇总「剧本 PACK → 分镜提示词编辑器 → 剧本质检」（边改边查）
+    const orderedBuilt = parserOnly
+      ? [editorPanel]
+      : [refs, output, ...built.slice(0, PARAM_SECTIONS.length), pack, editorPanel, timeline, previewPanel, faceQc];
     const groups = {
       all: setOf(overview),
-      setup: setOf(...paramSet, refs, output),
-      script: setOf(pack, editorPanel),
+      script: setOf(pack, editorPanel, scriptQc),
+      setup: setOf(refs, output, ...paramSet),
       render: setOf(timeline, previewPanel, faceQc),
-      health: setOf(preflight, scriptQc),
+      health: setOf(preflight),
     };
     if (parserOnly) {
       groups.script = setOf(editorPanel);
@@ -9619,20 +9675,31 @@ function mountPanels(node) {
       try { plan.render && plan.render(); } catch (e) {}
       if (overview) overview.render();
     };
-    let no = 0;
-    built.forEach((p) => {
-      if (!p || !p.sec) return;
-      no += 1;
-      try { if (p.badge) p.badge.textContent = String(no); } catch (e) { /* 降级壳没徽标 */ }
+    // 按各 Tab 页签内部真实顺序独立编号（从 1 开始），避免切页后看到 6、7、8 这类跨页序号。
+    const tabOrder = {
+      script: [pack, editorPanel, scriptQc],
+      setup: [refs, output, ...built.slice(0, PARAM_SECTIONS.length)],
+      render: [timeline, previewPanel, faceQc],
+      health: [preflight],
+    };
+    Object.values(tabOrder).forEach((list) => {
+      let tabNo = 0;
+      list.forEach((p) => {
+        if (!p || !p.sec) return;
+        const ixEl = p.badge || p.sec.querySelector(".h3d-ix");
+        if (!ixEl) return;
+        tabNo += 1;
+        ixEl.textContent = String(tabNo);
+      });
     });
-    // v21：导航壳 + 紧凑总览；其它编辑版块按任务进入。
+    // v22：M3 导航壳 + 管线步进总览；版块按高频优先级排列。
     const shell = mountAppShell(node, root, allSections, groups, state);
     if (overview && overview.sec) root.appendChild(overview.sec);
-    built.forEach((p) => {
+    orderedBuilt.forEach((p) => {
       if (p && p.sec) root.appendChild(p.sec);
     });
-    if (preflight && preflight.sec) root.appendChild(preflight.sec);
     if (scriptQc && scriptQc.sec) root.appendChild(scriptQc.sec);
+    if (preflight && preflight.sec) root.appendChild(preflight.sec);
     shell.setView(parserOnly ? "script" : "all");
     // 参数面板 = built 里前 PARAM_SECTIONS.length 个（可能有个别为 null）。
     // parser 上压根没挂参数版块，直接空数组，别把 pack/plan 误当参数面板重复 render。
@@ -9674,6 +9741,15 @@ function mountPanels(node) {
       };
       const hiddenTimer = setInterval(() => {
         ALL_HIDDEN_WIDGET_NAMES.forEach((nm) => hideWidget(node, nm));
+        const _ptIdx = (node.widgets || []).findIndex(
+          (w) => w && w.name === "$$node-text-preview");
+        if (_ptIdx >= 0) {
+          const _ptW = node.widgets[_ptIdx];
+          hideWidget(node, "$$node-text-preview");
+          try { if (_ptW.onRemove) _ptW.onRemove(); } catch (e) { /* 忽略 */ }
+          node.widgets.splice(_ptIdx, 1);
+          try { node.setDirtyCanvas(true, true); } catch (e) { /* 忽略 */ }
+        }
         /* ★ 容器尺寸也要一起重钉 —— 「显示/隐藏高级输入」两套状态空白不
          *   一样就是漏了这条：
          *   切换 advanced 会改变节点上原生控件的数量 → Vue 重渲染 → 我们在
@@ -9909,6 +9985,68 @@ function mountPanels(node) {
  * 得让轮询每轮再试一次，直到注册成功。 */
 let _registered = false;
 
+/** 支持按 widgets_values_named 自动对齐控件的本包节点（避免位置错位）。 */
+const H3_MIGRATE_CLASSES = new Set([
+  "H3Director",
+  "H3ChainSettings",
+  "H3PromptPackParser",
+  "H3Refine",
+  "H3FaceRefine",
+  "H3StoryboardIO",
+]);
+
+function _h3WidgetValueEqual(a, b) {
+  if (a === b) return true;
+  if (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b)) {
+    return true;
+  }
+  return false;
+}
+
+/** 在 node.configure(info) 之后优先用 widgets_values_named 按名字回填 widget。
+ *  解决工作流里 widgets_values 顺序与当前 schema 不一致时的静默错位问题，
+ *  并为后续安全重排控件打基础。只改本包节点，不触碰自家 h3_director* 面板控件。 */
+function installWidgetNameMigration(nodeType, nodeData) {
+  const cls = (nodeData && nodeData.name) || (nodeType && nodeType.comfyClass) || "";
+  if (!H3_MIGRATE_CLASSES.has(cls)) return;
+  const proto = nodeType && nodeType.prototype;
+  if (!proto || proto.__h3dNamedMigrate) return;
+  proto.__h3dNamedMigrate = true;
+
+  const origConfigure = proto.configure;
+  proto.configure = function (info) {
+    const ret = typeof origConfigure === "function" ? origConfigure.apply(this, arguments) : undefined;
+    try {
+      const named = info && info.widgets_values_named;
+      if (named && typeof named === "object" && !Array.isArray(named) && Array.isArray(this.widgets)) {
+        const fixed = [];
+        for (const w of this.widgets) {
+          if (!w || !w.name) continue;
+          if (String(w.name).indexOf("h3_director") === 0) continue;
+          if (!Object.prototype.hasOwnProperty.call(named, w.name)) continue;
+          const wanted = named[w.name];
+          if (wanted === undefined) continue;
+          if (wanted === null && typeof w.value === "string") continue;
+          if (!_h3WidgetValueEqual(w.value, wanted)) {
+            w.value = wanted;
+            fixed.push(w.name);
+          }
+        }
+        if (fixed.length) {
+          console.info("[H3 Director] 已按 widgets_values_named 自动对齐 %s 控件：%s",
+                       cls, fixed.join(", "));
+        }
+        if (this.properties && typeof this.properties === "object") {
+          this.properties.h3_schema_version = 1;
+        }
+      }
+    } catch (e) {
+      console.warn("[H3 Director] 控件按名称迁移跳过（%s）：", cls, e);
+    }
+    return ret;
+  };
+}
+
 function registerNow() {
   if (_registered) return true;
   if (!app) app = _fromWindow("app");
@@ -9916,6 +10054,10 @@ function registerNow() {
   try {
     app.registerExtension({
       name: EXT,
+
+      beforeRegisterNodeDef(nodeType, nodeData) {
+        installWidgetNameMigration(nodeType, nodeData);
+      },
 
       // 画布恢复/初始化完成后立刻补扫（这是重启后能看到面板的关键）
       init() { diagInit(); queueSweep(); },
@@ -9975,13 +10117,13 @@ if (typeof document !== "undefined") {
 }
 
 /* ★ 版本水印 —— 在 DevTools Console 第一行就能看到。
- *   看到 "v0.1.0 h3-director" = 新版已生效。
+ *   看到 "v0.2.0 h3-director" = 新版已生效。
  *   看不到 = 浏览器用了缓存，Ctrl+Shift+R 强刷一下。
  *   ★ 字符串必须与 marquee_director/version.py 的 FRONTEND_WATERMARK 逐字相同
  *     （tests/test_version_contract.py 会校验，改一处必须改另一处）。
  *   （这行加在 IIFE 外，模块顶层，重复 import 也只会跑一次。） */
 if (typeof console !== "undefined") {
-  console.log("%c[h3-director] v0.1.0 h3-director",
+  console.log("%c[h3-director] v0.2.0 h3-director",
     "color:#30d158;font-weight:bold;");
 }
 
@@ -10112,8 +10254,8 @@ async function h3ExportPack(node) {
     // ★ 必须过 api.apiURL：本文件其余请求都走 api.fetchApi（它自己会补
     //   apiBase），只有这种"给 <a> 当 href"的写法绕过去了。ComfyUI 挂在子路径
     //   （反代 /comfyui/）下时，根绝对路径会打到站点根，导出按钮点了没反应。
-    const dlPath = "/h3/pack_download?name=" + encodeURIComponent(data.name);
-    a.href = api.apiURL ? api.apiURL(dlPath) : dlPath;
+    const dlRoute = "/h3/pack_download?name=" + encodeURIComponent(data.name);
+    a.href = api.apiURL ? api.apiURL(dlRoute) : ("/api" + dlRoute);
     a.download = data.name;
     document.body.appendChild(a);
     a.click();

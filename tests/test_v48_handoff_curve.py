@@ -35,9 +35,13 @@ for _path in (str(ROOT), str(ROOT.parent), str(COMFY_ROOT)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-DEFS = ("prefix_token_weights", "clamp_seam_min_mask")
+DEFS = ("prefix_token_weights", "clamp_seam_min_mask",
+        # 2026-12-21：接缝端释放量成了控件，prefix_token_weights 会去夹它 ——
+        # 这个测试按 AST 抽定义，漏掉它就是 NameError（不是断言失败）。
+        "clamp_seam_release_mask")
 CONSTS = ("SEAM_TAPER_TOKENS", "SEAM_MIN_MASK", "SEAM_MIN_FLOOR", "SEAM_MIN_CEIL",
-          "HANDOFF_PROFILE", "REPLAY_EXIT_MASK", "DRIFT_RAMP")
+          "HANDOFF_PROFILE", "REPLAY_EXIT_MASK", "DRIFT_RAMP",
+          "SEAM_RELEASE_FLOOR", "SEAM_RELEASE_CEIL")
 
 
 def _engine_namespace():

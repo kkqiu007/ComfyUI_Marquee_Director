@@ -3787,6 +3787,30 @@ def picture_roles(text):
         if (role["subject"] is not None or role["scene"]) and not (
                 known["subject"] is not None or known["scene"]):
             roles[num] = role
+            continue
+        # ★ 2026-12-24（v15 实测）：``scene`` 位要能**单向升级**，否则真实 PACK 里
+        #   「场景登记成一个 Subject 槽」这种写法永远认不出来 ——
+        #
+        #       <Picture 4> = Subject 4, the ancient bedroom scene (scene reference only)
+        #       <Subject 4> is the ancient bedroom scene shown in <Picture 4>; ...
+        #
+        #   逗号也算句界，所以对照表那行先建档的是碎片「``<Picture 4> = Subject 4,``」：
+        #   有 subject、无场景词 → ``scene=False``。等后面整句带 "the ancient bedroom
+        #   scene" 的声明过来时，上面那条"信息量大者赢"判定发现 known 已经有 subject，
+        #   就直接跳过了 —— 结果 ``ref_roles["4"]["scene"]`` 一直是 False，而按行扫的
+        #   ``pic_meta`` 认它是场景，两边**各说各话**，第 32 轮的白底判据
+        #   （:func:`director._ref_role_notes` 只遍历 ``scene`` 为真的槽）对整部片子
+        #   静默，槽位接反也报不出来。
+        #
+        #   只允许**带着 Subject 认领、或本身是声明句**的那一侧升级：纯提及
+        #   （"…is kept in every scene"、"all light and colour follow <Picture 3>"）
+        #   既没有 subject 也不是声明句，不得把一张人物图翻成场景图。
+        if (role["scene"] and not known["scene"]
+                and (role["subject"] is not None
+                     or _SCENE_DECL_RE.search(chunk))):
+            known["scene"] = True
+            if known["subject"] is None:
+                known["subject"] = role["subject"]
     return roles
 
 

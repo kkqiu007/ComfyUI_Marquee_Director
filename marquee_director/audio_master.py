@@ -1870,3 +1870,196 @@ def spectrum_collapse_note(report, label=""):
                100.0 * report["mid_share"], report["peak_hz"],
                "、".join(parts) or "（无）", more,
                100.0 * COLLAPSE_REPORT_SHARE))
+
+
+# ---------------------------------------------------------------------------
+# 成片级体检（join 之后）
+# ---------------------------------------------------------------------------
+#
+# 包里原有的每一个音频检查都跑在**单段**上：noise_bursts / spectrum_collapse 在
+# 解码后、母带前跑；LUFS 与真峰在母带里算。可是成片是**之后**才有的东西 ——
+# 每段按自己的目标响度各母带一遍、join 时按帧裁切、每道接缝再焊一次、最后整片
+# 只补一次真峰钳位。于是段级全绿对成片什么也证明不了：段是分开母带的，接缝是
+# join 时新造的。成片音轨此前**一项检查都没有**（``video_io.join`` 在
+# ``_join_audio`` 之后直接进 muxer），退化既没人拦，也没人能对账。
+
+#: 接缝两侧的电平差（dB）达到这个量就值得打印出来。不设成阻断条件：接缝两侧
+#: 的内容实测互相关只有 -0.16 / -0.28 / -0.07 / +0.01，本来就几乎不相关，台阶
+#: 多半来自内容变化而不是母带。
+SEAM_STEP_REPORT_DB = 6.0
+
+#: 接缝处的样本跳变相对全片 p99.9 的倍数。离线工具 ``tools/film_qc.py`` 用的是
+#: 同一个口径（切点 ±120 ms 内的最大样本跳变 vs 全文件 p99.9），这里照抄，让
+#: 渲染链里的数字与离线工具的数字可比。
+SEAM_JUMP_REPORT_RATIO = 3.0
+
+#: 测「焊点留下多宽的零」时的静音门限（dBFS）。
+SEAM_GAP_FLOOR_DBFS = -40.0
+
+#: 焊点零区的搜索半径（秒）。接缝两侧各 120 ms 内找连续低于门限的样本。
+SEAM_GAP_SEARCH_S = 0.12
+
+
+def _dbfs(value):
+    """A linear amplitude to dBFS; silence maps to -inf, not to an exception."""
+    try:
+        amp = float(value)
+    except (TypeError, ValueError):
+        return float("-inf")
+    if not np.isfinite(amp) or amp <= 0.0:
+        return float("-inf")
+    return 20.0 * float(np.log10(amp))
+
+
+def film_audio_report(waveform, sample_rate, seam_seconds=(), picture_seconds=None,
+                      gap_floor_dbfs=SEAM_GAP_FLOOR_DBFS):
+    """Measure the joined film's audio track.
+
+    Why this exists: every audio check in this package ran on a *segment*. The
+    film is assembled afterwards -- trimmed by frame, re-welded at each seam,
+    re-mastered as a whole -- so the segment numbers say nothing about the file
+    that ships.
+
+    What it measures (facts, no verdicts):
+
+    * duration, integrated loudness, true peak, clipped samples
+    * per seam: the level step across the cut, the width of the silent gap the
+      weld leaves, and the largest sample-to-sample jump at the cut against the
+      same statistic over the whole film
+    * the difference between the audio length and the picture length
+
+    Nothing here names a cause. A -9 dB level step across a seam is a
+    measurement; whether it is a mastering artefact or simply the next shot
+    being quieter is not something this function can tell, because the two
+    sides of a seam are usually uncorrelated anyway.
+    """
+    if hasattr(waveform, "detach"):     # a torch tensor from the join path
+        waveform = waveform.detach().cpu().numpy()
+    x = np.asarray(waveform, dtype=np.float64)
+    if x.ndim == 3:                     # (batch, channels, samples) -> first item
+        x = x[0] if x.shape[0] else np.zeros((0, 0))
+    if x.ndim == 1:
+        x = x.reshape(1, -1)
+    rate = int(sample_rate or 0)
+    out = {
+        "channels": int(x.shape[0]) if x.ndim == 2 else 0,
+        "samples": int(x.shape[-1]) if x.ndim == 2 else 0,
+        "seconds": 0.0,
+        "lufs": float("nan"),
+        "true_peak_dbtp": float("nan"),
+        "clipped_samples": 0,
+        "seams": [],
+    }
+    if x.ndim != 2 or x.shape[-1] < 1 or rate < 1:
+        return out
+
+    out["seconds"] = float(x.shape[-1]) / float(rate)
+    out["lufs"] = measure_lufs(x, rate)
+    try:
+        peak = true_peak(x, rate)
+    except Exception:
+        peak = float(np.abs(x).max()) if x.size else 0.0
+    out["true_peak_dbtp"] = _dbfs(peak)
+    out["clipped_samples"] = int(np.sum(np.abs(x) >= 0.999))
+
+    if picture_seconds is not None:
+        try:
+            out["picture_seconds"] = float(picture_seconds)
+            out["av_delta_ms"] = (out["seconds"] - float(picture_seconds)) * 1000.0
+        except (TypeError, ValueError):
+            pass
+
+    if not len(seam_seconds):
+        return out
+
+    mix = np.mean(x, axis=0) if x.shape[0] else x.reshape(-1)
+    steps = np.abs(np.diff(mix)) if mix.size > 1 else np.zeros(0)
+    p999 = float(np.percentile(steps, 99.9)) if steps.size else 0.0
+    gap_floor = 10.0 ** (float(gap_floor_dbfs) / 20.0)
+
+    for at in seam_seconds:
+        try:
+            centre = int(round(float(at) * rate))
+        except (TypeError, ValueError):
+            continue
+        if centre < 1 or centre >= x.shape[-1]:
+            continue
+        seam = {"at_s": round(float(at), 3)}
+
+        half = int(round(0.25 * rate))
+        lo = max(0, centre - half)
+        hi = min(x.shape[-1], centre + half)
+        guard = max(1, int(round(0.005 * rate)))
+        left = x[:, lo:max(lo, centre - guard)]
+        right = x[:, min(x.shape[-1], centre + guard):hi]
+        if left.size:
+            seam["left_rms_dbfs"] = _dbfs(np.sqrt(np.mean(left ** 2)))
+        if right.size:
+            seam["right_rms_dbfs"] = _dbfs(np.sqrt(np.mean(right ** 2)))
+        if "left_rms_dbfs" in seam and "right_rms_dbfs" in seam:
+            seam["level_step_db"] = seam["right_rms_dbfs"] - seam["left_rms_dbfs"]
+
+        # The weld leaves a short silent gap; measure how wide it actually is.
+        width = 0
+        probe = centre
+        while probe > 0 and abs(mix[probe - 1]) < gap_floor:
+            width += 1
+            probe -= 1
+        probe = centre
+        while probe < mix.size and abs(mix[probe]) < gap_floor:
+            width += 1
+            probe += 1
+        seam["zero_gap_ms"] = 1000.0 * width / float(rate)
+
+        if steps.size:
+            a = max(0, centre - int(round(SEAM_GAP_SEARCH_S * rate)))
+            b = min(steps.size, centre + int(round(SEAM_GAP_SEARCH_S * rate)))
+            if b > a:
+                worst = float(steps[a:b].max())
+                seam["max_step"] = worst
+                seam["file_p99_9"] = p999
+                seam["jump_ratio"] = (worst / p999) if p999 > 1e-9 else None
+        out["seams"].append(seam)
+    return out
+
+
+def film_audio_note(report):
+    """把 :func:`film_audio_report` 的结果翻成一行中文；没有异常就返回 ``None``。
+
+    只报**观测到的事实**：响度、真峰、削顶、每道接缝的电平台阶与样本跳变倍数。
+    不点名根因 —— 段级与成片级的差别是"多了一次拼接"，但接缝两侧内容本来就不
+    相关（实测互相关 −0.16 ~ +0.01），所以一个台阶到底是母带造成的还是下一镜
+    本身更小声，这份数据分不出来。
+    """
+    if not report:
+        return None
+    bits = []
+    lufs = report.get("lufs")
+    if lufs is not None and np.isfinite(lufs):
+        bits.append("整片 %.1f LUFS" % lufs)
+    peak = report.get("true_peak_dbtp")
+    if peak is not None and np.isfinite(peak):
+        bits.append("真峰 %+.1f dBTP" % peak)
+    clipped = int(report.get("clipped_samples") or 0)
+    if clipped:
+        bits.append("削顶 %d 个样本" % clipped)
+    delta = report.get("av_delta_ms")
+    if delta is not None and abs(float(delta)) >= 20.0:
+        bits.append("音轨比画面长 %+.0f ms" % float(delta))
+
+    flagged = []
+    for seam in report.get("seams") or []:
+        step = seam.get("level_step_db")
+        ratio = seam.get("jump_ratio")
+        reasons = []
+        if step is not None and abs(step) >= SEAM_STEP_REPORT_DB:
+            reasons.append("电平台阶 %+.1f dB" % step)
+        if ratio is not None and ratio >= SEAM_JUMP_REPORT_RATIO:
+            reasons.append("样本跳变 %.1f×全片 p99.9" % ratio)
+        if reasons:
+            flagged.append("%.1fs（%s）" % (seam.get("at_s", 0.0), "、".join(reasons)))
+    if flagged:
+        bits.append("接缝 " + "；".join(flagged))
+    if not bits:
+        return None
+    return "成片音轨：" + "，".join(bits)

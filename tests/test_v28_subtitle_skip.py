@@ -24,8 +24,16 @@ import os
 import sys
 import types
 
-PKG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                   "marquee_director")
+# 2026-12-24：桩 subtitle_qc 时，「烧的就是这句台词」的分诊判据必须挂**真**函数
+# （纯字符串比对，不碰 OCR、不碰渲染）——桩掉它，本套件就再也看不到 nodes.py 里
+# 那条 dialogue_copy 分支。__init__.py 是 PEP 562 惰性的，import 这个纯标准库子
+# 模块不会把 torch 拉起来（与 test_director_flow_v21 同一条纪律）。
+_PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PKG_ROOT not in sys.path:
+    sys.path.insert(0, _PKG_ROOT)
+from marquee_director import subtitle_qc as _md_qc  # noqa: E402
+
+PKG = os.path.join(_PKG_ROOT, "marquee_director")
 
 FAIL = []
 WARNED = []
@@ -214,7 +222,8 @@ try:
         _ns = _flow._node_namespace(_sess)
         _ns["subtitle_qc"] = types.SimpleNamespace(
             max_attempts=lambda: 3, available=lambda: False,
-            scan=_Mock(return_value=[]), retry_variant=lambda n: "")
+            scan=_Mock(return_value=[]), retry_variant=lambda n: "",
+            dialogue_copy=_md_qc.dialogue_copy)
         # 模块级常量：_load_defs 只抽函数/类，不会带出来，这里按真值补上。
         _ns["_QC_SKIP_STATE"] = {"warned": False}
         _logs = []
@@ -248,7 +257,11 @@ except Exception as _exc:                                  # pragma: no cover
 # 2026-12-04 装完 rapidocr 实测：盘上会话的 manifest 五条记录 subtitle_qc/qc 全为
 # None（OCR 缺失期间渲的），而 seg_02 第 60 帧就烧着「汝与曹贼何异」。
 # 只处理 skipped 标记的话，这批段会在 resume 时被原样拼进成片。
-if '_qc_flag != "clean"' not in nodes_src:
+# 2026-12-24 加了第四态 ``copy``（烧的就是本段台词，止损交付）之后，门从
+# ``!= "clean"`` 变成 ``not in ("clean", "copy")`` —— 契约没变，**只有真扫过且干净
+# （或人工认过的止损段）才许静默复用**。两种写法都认，别让它退回"缺字段也算干净"。
+if ('_qc_flag != "clean"' not in nodes_src
+        and '_qc_flag not in ("clean", "copy")' not in nodes_src):
     FAIL.append("nodes.py 没区分「记录没有判决」与「扫过且干净」")
 if 'subtitle_qc.scan(sess.segment_path(index))' not in nodes_src:
     FAIL.append("缓存命中的老记录没有补扫 —— 没判决的段会被静默复用")
@@ -288,7 +301,8 @@ try:
             _ns["video_io"].load_clip = _Mock(return_value=(object(), None))
             _ns["subtitle_qc"] = types.SimpleNamespace(
                 max_attempts=lambda: 3, available=lambda: True, scan=_scan,
-                retry_variant=lambda n: "")
+                retry_variant=lambda n: "",
+                dialogue_copy=_md_qc.dialogue_copy)
             _ns["_QC_SKIP_STATE"] = {"warned": False}
             _logs = []
             _ns["log"] = lambda fmt, *a, **k: _logs.append(fmt % a if a else fmt)

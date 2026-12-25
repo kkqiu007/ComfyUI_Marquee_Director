@@ -8,7 +8,7 @@ Pack name: `ComfyUI_Marquee_Director`
 >
 > ★ **2026-10-10 起，节点 ID 与落盘目录都主动偏离了上游**（见下两张表）。
 > 段文件与 manifest 的**内容格式**仍然完全兼容，所以旧素材不用重渲：
-> `h3_continuous/<会话名>/` 这种单层老目录会被**原位沿用**，不会被搬进新布局 ——
+> `h3_continuous/<会话名>/` 单层与 `h3_continuous/<剧本名>/vN/` 两层老目录都会被**原位沿用**，不会被搬进新布局 ——
 > 搬动等于让断点续渲看不见已渲好的段，凭空一次全量重渲。
 
 Chain any number of MiniMax H3 renders into **one unbroken take**.
@@ -23,6 +23,972 @@ Chain any number of MiniMax H3 renders into **one unbroken take**.
 > commercial use without prior written authorization from kkqiu007** (request
 > via GitHub Issues). Upstream MIT / Apache-2.0 rights are unaffected. See
 > [License](#license). Not an OSI-approved open-source license.
+
+## v0.2 · 稳如一条片：v70–v81 全链路打磨、8 节点精简与画质保真 · 2026-12-25
+
+自 v0.1.0（2026-12-13）以来的十二轮实测打磨一次同步。这一版的主线不是「又多了几个开关」，
+而是把**跑得稳、判得准、看得清**三件事一件件钉死在回归上：
+
+* **★ 核心接口对齐 v0.49 / v0.50**：接上上游 `reset_cast_buffers()` 异步搬运同步，融合社区
+  H3 优化；新增对照旋钮 `MARQUEE_MAX_PIN_GB`，专治 Windows 上 20 GB UNet 触发的
+  26 GB pinned 宿主缓冲与「越跑越慢」（`v70` / `v73` / `v78`）。
+* **★ 三处故障查到底，且把结论变成检查**：采样配方核对（蒸馏 LoRA 用错 sigma/采样器会
+  **静默离分布**）、成片级音轨体检、`seam_release` 接缝端释放量从写死常量变成控件；
+  亮度锚点不再落在段首淡入帧（`v71` / `test_drift_anchor`）。
+* **★ 8 节点精简流 + Material Design 3 面板**：节点合并精简、时间线/分镜界面重排，
+  剧本 `<Picture N>` 与 `ref_classify` 交叉校验，断点续渲不再重复 OCR 空转 15 分钟
+  （`v72` / `v76` / `v79` / `v80`）。
+* **★ 清晰度与肤色通透度修复**：`v81` 成片画质修复、分层阶段显存释放、稀疏守卫与核心
+  `dense_reason` 真值等价且去掉逐块 GPU 同步（`v75` / `v77` / `v81`）。
+* **★ 回归与交付**：新增 v70–v81 共十余组离线回归用例与 v6 dense-only 对照工作流；
+  清理 168 个 `.pyc` 与测试临时产物，仓库与本地安装完全一致。
+
+版本号统一为 `0.2.0`（`version.py` / `pyproject.toml` / 前端水印三处同步，由
+`tests/test_version_contract.py` 强制）。磁盘契约版本（manifest / pack / rule）不动，
+历史会话与旧导演包照常可读。
+
+## v71 · 三处故障的自查（生成劣化 / 拼缝大 / 声音劣化）· 2026-12-21
+
+用户报了三个故障：**生成劣化**、**拼接拼缝大**、**声音劣化**。这一轮把三个都查到底，
+改了四样东西，另有两件事**没有**改 —— 没有改的原因比改的理由更值得读。
+
+### 一、生成劣化：采样配方与官方规格不符（本轮最实的一条）
+
+ComfyUI 自己就带着 H3 的官方工作流模板
+（`.venv/Lib/site-packages/comfyui_workflow_templates_json/templates/video_pika_h3_flex_*.json`），
+模板里写死了每个底板 / 蒸馏 LoRA 该配哪个采样器、哪条 sigma 表。**那些数字是发布方的
+规格，不是本包的经验值** —— 本包交付的每条链都跑在这些模板之上。
+
+`pika_h3_flex_*` 这一族是**蒸馏 LoRA**，官方给的配方是：
+
+| | 官方 | 本包自带工作流 |
+| --- | --- | --- |
+| 采样器 | `lcm` | `res_multistep` |
+| sigma 表 | `ManualSigmas`：`1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0`（6 步） | `BasicScheduler('simple', 10, 1.0)` |
+
+蒸馏出来的权重只在它自己那条采样轨迹上是对的。拿另一条轨迹去跑，跑出来的是**离分布**
+的采样 —— 结构还在、质感不在，而且**渲染日志里一个字都没有**：步数写着 10、采样器写着
+res_multistep、TeaCache 关着，一切看着都正常。
+
+> ⚠ **`h3_director_quality_20step.json` 走的是另一个底板**（`UNETLoader` 载的是
+> `Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_pruned_w6a8_g32.safetensors`，
+> **没有**挂 flex LoRA）。它和另外两份不是同一条链 —— 「20 步交付档」这个名字会让人
+> 以为是同一条链多渲几步，其实底板都换了。这一条**本轮没有动**（底板是什么只有本机能
+> 确认），请自己核一下它是不是你以为的那个。
+
+改动：
+
+* **`engine.sampler_recipe_note()`** —— 渲染前核对当前采样器与 sigma 表是否与官方规格
+  一致。**只在能确定的时候开口**：认得出 LoRA 家族（从 ComfyUI 挂在模型 patcher 上的
+  `lora_metadata` 读）**且**配方不一致才报一句；认不出（没有元数据 / 是别的 LoRA /
+  是底板）一律闭嘴。误报比不报更坏 —— 一条每段都喊的警告，三天后就是噪音。
+  * ★ 判据是**从本机真实 LoRA 文件读出来的**，不是猜的：2026-12-21 实测
+    `pika_h3_flex_ref2va_v1_bf16.safetensors` 的 metadata 里
+    **既没有自己的文件名，也没有 "flex" / "pika" 字样**（只有 `converted_layout =
+    comfyui_minimax_h3`、`baked_scale`、`conversion`、`base_model =
+    MiniMaxAI/MiniMax-H3`）—— 按名字匹配的旧判据在本机**永远不会开口**。
+    同一批盘上的 `minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors` 是
+    另一套 schema（`source_format` / `training_rank` / `swi_glu_mapping`），两者的
+    配方不同，不能互相套。
+* **三份优化工作流**（原文件一个字没动）：
+  * `workflows/h3_director_integrated_fast_quality_optimized_v2.json`
+    —— 稀疏换 Spark + 补上 v71 新增的「接缝端释放」控件 + `crf` 14→10、
+    `stabilize` 0→1.0（后两个**只发生在拼接/编码阶段**，不烧显卡、不触发重渲）。
+  * `workflows/h3_director_integrated_fast_quality_optimized_v3_ref1024.json`
+    —— 再把参考图尺寸提上去（导演节点 1024 + 链路设置 max，见下）。
+  * `workflows/h3_director_integrated_fast_quality_optimized_v4_multiview.json`
+    —— **推荐先跑这一份**：把「多视图拆分」打开成 `replace`。
+
+  v2 把原来那两个 `LazySwitch` 分支（底板 + 20 步 / flex LoRA + 10 步）**收成一条**：
+  一个采样器没法同时服务两套已公布的配方，所以变体里只留官方 flex 配方那一条。
+
+### 一之二 · 稀疏注意力换 Spark-Attn：接缝锚点从此走稠密 —— **但本机跑不过去**
+
+ComfyUI 0.49.x 的稀疏注意力多了一个最新的 **Spark-Attn** 方法（arXiv 2611.24256）。
+从**代码**看，它对本包不只是更快，而且是**接缝**上的一个实打实的改进：
+
+`comfy_extras/nodes_sparse_attention.py:131` 的 `_sink_ranges` 在 spark 下返回
+`(blocks, blocks)` —— 也就是**整条条件前缀**（文本 + 参考行 + **本包钉进去的上一段
+尾巴**）都落进 dense-query 区间。于是：
+
+| | Sol-Attn | Spark-Attn |
+| --- | --- | --- |
+| 条件前缀的 key | 全体精确 | 全体精确 |
+| 条件行的 query | **稀疏**（只有音频行走稠密） | **全体稠密** |
+
+而本包 `engine.py` 里那段注释早就记着这件事：「钉住的这几帧在稀疏注意力下得不到特殊
+待遇……core 没有这个开关」（社区管这叫 *sparse hold*）。**从代码看，Spark 正好把这个
+洞补上** —— 被钉在段首的那条尾巴，跑的是稠密注意力。
+
+**★ 但 2026-12-21 14:52 实测：Spark 在本机崩了，而崩的是它自己的分组 kernel。**
+
+```
+comfy_kitchen/backends/cuda/__init__.py:3443  _group_rows
+  dirs = torch.linalg.eigh(gram)[1][:, :, -nd:].flip(-1)
+RuntimeError: cusolver error: CUSOLVER_STATUS_EXECUTION_FAILED
+  (cusolverDnXsyevBatched)  → 随后 device-side assert（sticky）
+```
+
+`_group_rows` 是 **Spark-Attn 的 key 相似度分组**（按主成分把行聚成同类块）。
+comfy-kitchen 只在 `key_order_from` 被设时才走它，而 ComfyUI **只对 spark-attn** 设这个
+键（`nodes_sparse_attention.py:268 / 345 / 439`）⇒ **Sol-Attn 永远碰不到这条路**。
+所以这是 **spark 独有的失败**：不是 H3、不是参考图、不是采样器。
+
+本机 comfy-kitchen 0.2.44 已是最新（pip 查过），没有修版可升。同一份库里
+`_feature_basis` 的那次 `eigh` 有 fp64 重试兜底，而 `_group_rows` 的这次没有 ——
+同一个失败模式，一处防了一处没防。**为什么 cusolver 在这一处算不出来，目前没有定论**
+（本机只此一例，且不是显存不够、也不是 OOM）。
+
+⇒ **本机交付档继续用 Sol-Attn。** Spark 留在实验档里。
+
+配置上的注意点（留给试它的人）：
+
+* `extra_tokens` 对 spark **无效**（核心把它强制置 0：未被选中的块由逐行摘要代替），
+  控件上写着的 256 是死的。
+* `sink_conditioning` 保持 `exact_kv_and_rows`。spark 下它与 `text_and_audio` 的
+  sink 区间**相同**，而这个不会重排 packed 行；`text_and_audio` 反而会把
+  **guide frames（即本包钉的尾巴）推回稀疏**。
+* `keep_percent` 是新的旋钮：越高越接近稠密（越慢越好）。旧的 `tau=1.0` 大约
+  相当于 16% 的块精确，Spark 的默认 20% 略高一点。
+
+工作流侧的交付（都在 `workflows/` 下，用户自己的副本在 `C:\Users\kk\Downloads\`）：
+
+* **`workflows/h3_director_integrated_fast_quality_optimized_v6_dense_only.json`
+  —— 只作**对照实验档**，17:16 之后**不再建议当"下一趟该跑的那一份"**：它与 v5 只差一个控件
+  （`min_tokens` 20000 → 1048576 ⇒ 每一步都留在 dense，Sol 与 Spark 两条一起掐掉）。
+  ★ 实测（17:06 / 17:16，同一批替位参考图、各自身为进程第一个 job）：**dense 6/6 走完（5:01），
+  sparse 也 6/6 走完（5:21）** ⇒ 这一档要回答的问题有了答案，而答案是"没区分开"：
+  `min_tokens` 既不是崩溃的原因，也不是止血的开关（详见「四之九」）。
+  ★ 顺带一条效率实测：这两趟里稀疏**没有省时间**（43075 tokens 上 5:21 vs 5:01，各只跑一次、
+  不作结论）—— 本机此前"稀疏=提速"的印象在这一档上没有证据。
+* **`workflows/h3_director_integrated_fast_quality_optimized_v5_multiview_sol.json`
+  ——  仍是**候选日常档**：多视图拆分 `replace` + **稀疏留在 Sol-Attn** +
+  接缝端释放 0.80 + `crf` 10 + `stabilize` 1.0。
+  ★ 本机带这一份崩过两趟（15:24 / 16:23，都在 3/6 步），而 17:16 用**替位参考图**跑同样的
+  稀疏配置跑完了 6/6 ⇒ "崩"与"跑完"之间的差异目前落在**参考图内容／序列长度**上，
+  不再落在开关上。要定这一条只能拿**出问题那批图原样**复现（`tools/check_workflow.py`
+  现在能先查出那批图还在不在，见「四之九之三」）。
+* `workflows/h3_director_integrated_fast_quality_optimized_v2.json` —— 稀疏换 Spark +
+  补上 v71 新增的「接缝端释放」控件 + `crf` 14→10、`stabilize` 0→1.0。
+* `workflows/h3_director_integrated_fast_quality_optimized_v3_ref1024.json` —— 再把
+  参考图尺寸提上去（见下）。
+* `workflows/h3_director_integrated_fast_quality_optimized_v4_multiview.json` ——
+  多视图拆分 `replace` + 稀疏是 Spark。
+
+**v2 / v3 / v4 三份都带 Spark**，本机在 Spark 的 key 分组上崩过两趟（14:52 / 15:30，
+同一个 `_group_rows → eigh → cusolver`）—— 它们留在盘上是为了留证据，不是交付档。
+
+### 一之三 · 参考图：核心那一缩是「只降不升」，所以链路设置写 max 永远不吃亏
+
+本机的四视图定妆照是 **2048×1280**，画布是 768×448。参考图要过**两次**缩放：
+导演节点先按自己的「参考图尺寸」压一次长边，核心再按「H3 链路设置」上的值压一次
+面积，**只降不升**。
+
+按核心 `nodes_minimax_h3.py:318-325` 的公式与 32 对齐实算，同一张 2048×1280 四视图：
+
+| 导演节点 | 链路设置 | 进模型的尺寸 | 参考行数 | 每格（两格板） |
+| --- | --- | --- | --- | --- |
+| `match` | `match` | 736×448 | 322 | ≈368×224 |
+| `match` | `max` | 768×480 | 360 | ≈384×240 |
+| `1024` | `match` | **736×448** ← 预设被完全抵消 | 322 | ≈368×224 |
+| **`1024`** | **`max`** | **1024×640** ← 预设生效 | 640 | ≈512×320 |
+| `max` | `match` | 736×448 ← 实际等同 match | 322 | ≈368×224 |
+| `max` | `max` | 2048×1280 | 2560 | ≈1024×640 |
+
+两件事从这里直接读出来：
+
+* **链路设置写 `max` 永远不吃亏** —— 核心那一档是 2048 短边、只降不升，导演节点压完
+  它就不再动。写 `match` 才会被按画布面积再压一次，把导演节点的数字预设**完全抵消**
+  （`1024` + `match` 与 `match` + `match` 落点一模一样）。
+* **数字预设必须在链路设置也是 `max` 时才生效**，否则白设。
+
+四张参考图时，`1024`+`max` 比 `match` 多约 **4.5%** 的 token；`max`+`max` 多约
+**30%**，且参考行每一步采样都要带着走 —— 8 GB 上这一档很可能是 OOM 的来源。
+
+**但先别动这一档。** 见下文「四之二 / 四之五之二 / 四之九之五」：12-21 有**四趟**崩溃落在
+**参考图条件化**那一步（12:44 / 14:28 / 15:54 / 18:02），而开工检查已经点名三张参考图都是
+**多格拼贴板**。此前这里写的是"把拆分打开成 `replace` 是证据最强的单变量改动"——
+**17:52 那一趟带着 replace 也死在同一站**，这句话已降级成"多数趟把死亡点往后推了一步"
+（`off 4/4 死` 对 `replace 1/10 死`，仍是相关、不是因果）。参考图尺寸是第二刀，
+同样没配对。
+
+### 二、声音劣化：成片音轨此前**一项检查都没有**
+
+包里原有的每一个音频检查都跑在**单段**上（`noise_bursts`、`spectrum_collapse`、LUFS、
+真峰）。可是成片是**之后**才有的东西：每段按自己的目标响度各母带一遍 → join 时按帧裁切
+→ 每道接缝再焊一次 → 整片只补一次真峰钳位。段级全绿对成片什么也证明不了。
+
+而 `video_io.join` 在 `_join_audio` 之后**直接进 muxer** —— 成片音轨上没有任何一项检查。
+退化既没人拦，也没人能对账。
+
+* **新增 `audio_master.film_audio_report()` / `film_audio_note()`**：在 join 之后、muxer
+  之前量一次成片音轨 —— 整片响度、真峰、削顶、音轨与画面的长度差，以及**每道接缝**的
+  电平台阶、焊点零区宽度、样本跳变相对全片 p99.9 的倍数。
+* 接缝那一项的口径与离线工具 `tools/film_qc.py` 一致（切点 ±120 ms 内的最大样本跳变 vs
+  全文件 p99.9），所以渲染链里的数字与离线工具的数字可比。
+* 报告进 `report["audio"]`，日志给一行摘要。
+* **只报事实，不点名根因**：接缝两侧的内容实测互相关只有 −0.16 ~ +0.01，本来就几乎不
+  相关，一个电平台阶到底是母带造成的还是下一镜本身更小声，这份数据分不出来。
+
+### 三、拼缝大：把「接缝端释放量」从写死的常量变成控件
+
+观众看到的那一刀 = **段 N 的真末帧 → 段 N+1 的第 39 帧**（中间那 39 帧的回放窗在拼接时
+被整段裁掉）。所以接缝好不好，取决于**窗尾那几帧交给模型多少自由**。
+
+这个数以前是 `engine.REPLAY_EXIT_MASK = 0.80` 这个写死的常量，面板上动不了，也没法 A/B。
+
+* **新增「H3 链路设置 → 接缝端释放」**（advanced，默认 0.80 = 现有实测档）。
+  调低 → 窗尾更贴住上一段的真末帧，接缝更紧；调高 → 窗尾更早交给模型，动作更连贯。
+* 改动进 `segment_key`（**不等于默认值时不进键**）—— 既有会话一段都不用重渲，真调过
+  才触发重渲。
+* ★ 本机**只测过 0.80 这一档**。其余取值没有本机实测支撑，请当成 A/B 旋钮用：拿同一颗
+  种子渲两遍比接缝，别凭观感下结论。窗尾不能低于远端钉合度（否则曲线倒挂），所以
+  「释放 0」的实际含义是"整窗保持远端那一档"。
+
+### 四、GitHub 侧的方案对照（AIMixer/ComfyUI_MiniMaxH3_Director）
+
+本包早就从这个仓库拿过五样东西（二采精修、脸部修复、`seam_remask` 逐 step 掩码、
+FFV1 段缓存、`clear_vram`，见 [Credits](#credits)）。2026-12-21 又把整棵树读了一遍，
+对照下来是这样：
+
+**它有、本包没有的**
+
+| 机制 | 是什么 | 对本包的意义 |
+| --- | --- | --- |
+| `director/h3_context_patches.py` | 给**核心**打补丁：让钉住的上下文拿到**正确的时间坐标**（keyframe 的时间原点必须与目标片段的时间原点一致），并让 keyframe 与参考行共存 | ★ 本包把尾帧钉在 `resolved_frame_index=0`，核心给的时间原点**恰好**就等于目标原点，所以首帧锚这一路不需要它。但本包的**修复路径**把尾锚钉在最后一帧（`-anchor_frames`），而核心对"最后一帧"另有一条公式 —— 那条路径上的尾锚时间坐标是偏的。**本机没有实测**，只能算一个值得 A/B 的点，不能当成接缝大的根因。 |
+| 上下文窗 **22 帧** | 社区 Motion Context 的官方基线；本包用 **39 帧**，理由是"导引保真度在 0/17/34 帧达到峰值" | 两边都说自己有依据。**这是现成的 A/B 点**：`handoff_seconds` 从 1.625 改到 0.917 就是 22 帧，零代码改动。 |
+| 显式接 `MiniMaxH3SigmaShift`（12 / 3） | 它每个仓库都接 | 本机底板 `minimax_h3_ref2va` **自带** 12/3（核心 `MiniMaxH3Model.__init__` 的默认值），所以不接是等价的。但换 fasth3 / fastvideo 那些官方模板要求 shift=10/12 的底板时，缺这一步就跑错调度。 |
+| **25 步** | 官方模板是 20 步 | 本包交付档 20 步（与官方一致），粗筛档 10 步。 |
+| 源视频原声直通（v2v / rv2v） | 保留原片声音 | 本包没有这个任务模式。 |
+| `selflift/` | 低分辨率生成 + latent 放大 | 另一条"降劣化"路线，与本包的"换更贵的底板"不同思路。 |
+
+**本包比它强的（本轮复核后确认，不是自夸）**
+
+* **音频母带链**：`audio_master.py` 1872 行 —— LUFS 分档、真峰限幅、噪声爆点与频谱塌陷质检。
+  它的 `director/audio_export.py` 里 **lufs / limiter / peak / crossfade 一个词都没有**，
+  接缝处是**硬切**（本包有 2 ms 余弦焊点）。
+* **交接掩码曲线**：本包 2026-12-11 改成了实测过的 release 档（远端钉死、接缝端放开），
+  它的 `prefix_token_weights` 还是老的 taper 曲线（窗头 1.0、末 4 token 收到 seam）。
+* 本包自带 `tools/` 下 80 多个探针脚本、`tools/check_seam_continuity.py` 的五档判定、
+  `tools/film_qc.py` 的离线体检 —— 它没有对应物。
+
+**顺手排除的两个"疑似根因"**（免得下次又有人去查）：
+
+* 「官方模板有 `MiniMaxH3SigmaShift`、本包没有，所以调度错了」—— **不成立**。官方
+  `minimax_h3_*` 与 `pika_h3_flex_*` 模板**都没有**这个节点，底板自带 12/3；
+  只有 fasth3 / fastvideo 模板才接。
+* 「keyframe 的时间坐标被排错了」—— **对首帧锚不成立**。核心里 keyframe 的时间原点
+  (`text_len + Σ ref spans`) 与目标视频段的时间原点是同一个数，钉在第 0 帧就是第 0 帧。
+
+### 四之二 · 12-21 14:28 那次崩溃：两次同位置的崩溃，共同变量是**参考图**
+
+14:28 的报错单子（`torch.AcceleratorError: CUDA error: an illegal memory access`）
+看上去像老问题复发。把当天三份日志并排看，结论比"老问题复发"具体得多：
+
+| 时间 | 第一个异常 | 崩在哪一步 | 参考图尺寸 |
+| --- | --- | --- | --- |
+| 12:44 | illegal memory access | `MiniMaxH3ReferenceToVideo.execute` → **文本编码器**（`text_encoders/minimax.py:143`） | match（无冲突告警） |
+| 14:28 | **cuDNN_STATUS_EXECUTION_FAILED** | `MiniMaxH3ReferenceToVideo.execute` → **视频 VAE 编码器**（`minimax/vae.py` 的 conv3d） | 导演=1024 / 链路=max |
+
+⇒ **两次都在同一个调用里**：`MiniMaxH3ReferenceToVideo.execute` —— 也就是
+**参考图条件化**这一步，一次死在 Qwen 视觉塔，一次死在 H3 视频 VAE 的编码器。
+两次的共同变量是**接进来的参考图本身**（本机是 2048×1280 的两格拼贴板）。
+12:44 那次用的是 match 尺寸 ⇒ **参考图尺寸不是变量**。
+
+⇒ 而开工检查在同一份日志里已经点名了：**「多视图拆分」是 off**，三张参考图都是
+**多格拼贴**，后果不是"约束弱"，是**板子本身被当内容渲进成片**（本包 2026-12-12
+的实测：成片头 2 帧就是那块参考板，第 2 帧一次 MAD 141 的硬切才进 Shot 1，
+此后与参考的灰度相关只有 0.12）。**同一批素材既是"生成劣化"的真凶，也和两次
+崩溃的共同变量对得上。**
+
+所以这一轮给的工作流把**「多视图拆分」打开成 `replace`**（把整块板换成单视图），
+并且把参考图尺寸改回 `match`（见下面那张表）。
+
+**本轮顺带修的三处：**
+
+1. **`engine._cuda_illegal_access_message` 多认一族签名。** 14:28 那次的**第一个**
+   异常是 `RuntimeError: cuDNN error: CUDNN_STATUS_EXECUTION_FAILED` ——
+   illegal memory access 要等到清理阶段（节点包**外面**）的第一次 CUDA 同步才浮出来。
+   照旧按字面判，这一条**整条漏网**，用户拿到的是 ComfyUI 的通用文案
+   「显卡或其驱动程序报告了错误。请更新 GPU 驱动程序」—— 而驱动是好的。
+   现在这一族会给一条说人话的诊断，并且**沿异常链**（`__cause__` / `__context__`）一起看。
+2. **`director._ref_size_conflict_note` 的文案原来有一句假话。** 它只有"导演节点=match"
+   与"导演节点≠match"两支，于是**数字预设**（512/768/1024/1536）也被当成了
+   "导演节点不预缩"那一支 —— 而 `_ref_edge_limit` 对数字预设是**长边封顶**，它预缩了。
+   后果是告警把 1024 说成"实际效果等同 max"，还建议"把「H3 链路设置」也改成 1024"
+   —— 那个控件只有 match / max 两档，**照着改不了**。真实行为（本机 2048×1280 四视图、
+   画布 768×448 实算）：
+
+   | 导演节点 | 链路设置 | 进模型的尺寸 |
+   | --- | --- | --- |
+   | match | match | 736×448 |
+   | 1024 | match | 736×448 ← 预设被完全抵消 |
+   | **1024** | **max** | **1024×640** ← 预设生效 |
+   | max | match | 736×448 ← 实际等同 match |
+   | max | max | 2048×1280 |
+
+   ⇒ **数字预设 + 链路设置=max 是没有冲突的**（核心那一档是 2048 短边、只降不升），
+   现在不报；只有"数字预设 + 链路设置=match"才报，且说清要改成 max。
+3. **`engine._exception_chain_text()`**：沿异常链取全部措辞，供上一条用。
+
+
+### 四之三 · 14:52 那次：多视图拆分把前两次的崩溃放过去了，Spark 崩在自己的分组 kernel
+
+14:52 跑的是 v4（多视图拆分 `replace`）。它**过了参考图条件化** —— 12:44 与 14:28
+两次都死在那一步的两趟都过去了 —— 死在**第二次去噪调用**的稀疏注意力里：
+
+```
+comfy_kitchen/backends/cuda/__init__.py:3443  _group_rows
+  dirs = torch.linalg.eigh(gram)[1][:, :, -nd:].flip(-1)
+RuntimeError: cusolver error: CUSOLVER_STATUS_EXECUTION_FAILED
+  (cusolverDnXsyevBatched)  → 随后 device-side assert（sticky）
+```
+
+⇒ **多视图拆分 replace 确实把参考图那一步的崩溃放过去了**（一次观察，不是结论）。
+⇒ 而这一步是 **Spark 独有**的：`_group_rows` 是 Spark-Attn 的 key 相似度分组，
+comfy-kitchen 只在 `key_order_from` 被设时才走它，ComfyUI 只对 spark-attn 设它。
+
+同一份日志里还有一条本包自己的读数，说清楚那一步在算什么：
+
+* `BlockSparseAttention: dense (38849 tokens): sigma 1 outside the start/end window`
+  —— 第一次去噪（sigma 1）按 `start_percent=0.2` 走稠密，46 秒；第二次才进稀疏窗口，
+  就在那里炸了。
+
+⇒ 因此先把稀疏退回 **Sol-Attn**（v5）。★ 但这一档随后被证明**没能把成片救回来**，
+见下面「四之四」；本机现在该跑的是 v6 对照档。
+
+### 四之四 · 15:24 与 15:30 两趟：Spark 的 cusolver 复现了两次，Sol 的崩法没被带走
+
+同一天紧接着又崩两趟，两趟的**方法不同**，这正好把上一节的推断验了一遍：
+
+| 时刻 | 稀疏方法 | 判据（不是猜） | 死点 |
+|---|---|---|---|
+| 14:52 | Spark | 栈进 `_group_rows` | eigh → cusolver |
+| 15:24 | **Sol** | 日志打 `sinks (0, 132)/(116, 132)`，**无** `key-grouped from row` 后缀（该后缀只在 `patch.spark_attn` 时追加，`nodes_sparse_attention.py:366-367`） | 3/6 步，illegal memory access，帧停在 `float(sigmas[0])` |
+| 15:30 | **Spark** | 栈从 `sol_attn_chunked:3783` 进 `_key_order_from_carriers` ⇒ `reorder` 为真；而 `reorder = order is not None or key_order_from is not None`，H3 路径从不传 `order`，`key_order_from` 三处赋值全在 `if patch.spark_attn` 里（268 / 345 / 439） | eigh → cusolver（与 14:52 **同一条**） |
+| 15:54 | **Spark** | 新加的开工检查行当场读出来（`**spark-attn**`），且 `min_tokens=20000` ⇒ 既不是 v5 也不是 v6 | **没到采样**：崩在 `minimax/vae.py:713` `blend` 的 `torch.arange`，整趟 4.23 秒 |
+
+⇒ **Spark 的失败从"单次样本"升级成"本机复现两次"**，站点一模一样：
+`comfy_kitchen` 的 `sol_attn_chunked` → `_key_order_from_carriers` → `_group_rows`
+→ `torch.linalg.eigh(gram)` → `CUSOLVER_STATUS_EXECUTION_FAILED`。
+comfy-kitchen 0.2.44 已是最新（pip 查过），同库的 `_feature_basis` 那次 eigh 有
+fp64 重试兜底、`_group_rows` 这次没有 —— 同一个失败模式，一处防了一处没防。
+
+⇒ **但"退回 Sol"并没有把成片救回来**。15:24 那一趟 cusolver 确实不再出现（Sol
+根本不进 `_group_rows`，这是代码级的事实），却在 3/6 步崩成了 illegal memory access。
+所以「退回 Sol」= 绕开一次具体失败，≠ 修好稀疏注意力。这句话在 15:00 那版里说得
+偏乐观了，本轮按实测收窄。
+
+⇒ 因此新增**对照档 v6**：
+`workflows/h3_director_integrated_fast_quality_optimized_v6_dense_only.json`。
+相对 v5 只改一个控件 —— `min_tokens` 20000 → 1048576（该输入的上限）。
+`SparseAttnPatch.dense_reason` 的闸门排在选块**之前**，所以它把 **Sol 与 Spark 两条
+一起**掐成 dense：面板上挂着哪种方法都不进稀疏 producer。这一步不烧显卡重渲 ——
+`min_tokens` 是稀疏节点的控件，不进 Director 的 `segment_key`。
+
+判读有一个**前提**：这一趟得先过了参考图条件化、日志里出现 `step N/6`。
+15:54 那一趟就是反面教材 —— 它 4.23 秒就死在 `vae.encode` 里，**稀疏一次都没上场**
+（补丁挂在 DiT 的 attention 块上，参考图条件化只跑文本编码器与 VAE）。拿这种一趟去判
+对照，要么误判成"dense 也崩"，要么误判成"稀疏被洗清了"，两个方向都会引向错的动作。
+剩下的判读只看一件事：日志里 `sparse producer path` 一次都不该出现，且段落要跑完 6 步。
+（15:30 那趟也没打这行，但它是死在内核里、`log_once` 在调用返回之后 —— 所以"没打印"
+不能当生效证据，要看段是否跑完。）
+
+★ 对照的**基准是 15:24 那一趟**（sol + replace），v6 与它只差 `min_tokens` 一项。
+不要拿 15:54 当基准：那两趟差了站点和两个控件。
+
+* 6 步跑完 ⇒ 稀疏 producer 是共犯；日常档回 v5，把 `start_percent` 抬到 1.0 再 A/B。
+* 仍在 2~3 步崩 ⇒ 稀疏洗清，下一个单变量是 `ModelAttentionBackend`：本机写的是
+  **comfy kitchen attention**，按 `nodes_model_advanced.py:417` 那是**量化 INT8 注意力**。
+  ★ 这一条同时是「生成劣化」的**同一个旋钮** —— INT8 注意力是近似算法，
+  不只影响崩不崩，也影响画质。换 `pytorch attention` 是下一个对照。
+
+### 四之五 · 因此新增一条开工检查：把「图里实际挂的稀疏方法」打进日志
+
+15:30 那一趟烧掉一次重启，原因很朴素：**稀疏方法不在 Director 的面板上**，它挂在
+图里另一个节点（`BlockSparseAttention`）上，而面板上看不见 —— 打开哪份 JSON、
+或者手滑动过下拉，从 Director 侧完全看不出来。
+
+`director.sparse_method_note()` 现在在采样前把实际生效的那一种连参数一起打出来。
+15:54 那一趟**真实打出来的**就是这一行（它当场证明用户跑的不是 v5/v6）：
+
+```
+[H3 Director] 开工检查：⚠ 图里挂的稀疏注意力实际是 **spark-attn**：keep_percent=20
+min_tokens=20000 窗口 sigma 0.979591836734694→0.0 …
+★ 本机在它自己的 key 相似度分组（comfy_kitchen `_group_rows` → `torch.linalg.eigh`
+  → cusolver）上崩过两趟（14:52 / 15:30）。
+```
+
+★ 这一行**第一版自己就是个假读数**，本轮修掉：原来无脑打 `tau=… topk_ratio=…
+extra_tokens=…`，而 `BlockSparseAttention` 的 method 是 **DynamicCombo** —— 只有
+`sol-attn` 分支带 `tau` 控件，其余分支带的是 `keep_percent`。核心那句
+`tau=selection.get("tau", 1.3)`（`nodes_sparse_attention.py:564`）在非 sol 时取到的是
+**默认值**，于是 15:54 图里明明是 `keep_percent=20`，日志却打出 `tau=1.3`。
+★ 而这一行的全部意义就是「把面板上看不见的那一项写得能被逐字对账」——报出一个
+对不上任何控件的数字，等于把核对入口堵死。现在按方法只打它真正读的旋钮
+（`extra_tokens` 同理：控件说明原话 "ignored by spark-attn and vsa"）。
+
+名字按 `BlockSparseAttention.execute` 的映射还原（`vsa` 位 / `spark_attn` 位 /
+`topk_ratio == 0` → sol / 否则 sla），不是另起一套口径。v6 那份会额外跟一句
+「min_tokens 已拉到上限 ⇒ 本次每步都走 dense」，对照档能自证。
+
+★ 实现上唯一的脏处：核心不把 patch 暴露出来，它只活在两个回调 lambda 的闭包里
+（`nodes_sparse_attention.py:464-467`）。所以这里按**属性组合**从闭包里认它，
+不 import 那个模块、不比对类名；认不出就整行安静 —— **只读**，不碰渲染路径。
+
+### 四之五之二 · 15:54： illegal access 分出了「采样前」这一档
+
+同一天第六次 illegal access 崩在了**另一个站点**，而原来的措辞会误导：
+`_cuda_illegal_access_message` 一律说"崩在模型前向里 / 去把稀疏关掉对照"，可这一趟
+死在 `_reference_conditioning` → `vae.encode` → `minimax/vae.py:713 blend`，
+**一个采样步都没开始**，稀疏根本没上场。
+
+所以按**栈帧**分档（新增 `engine._exc_frame_markers`，沿 `__cause__` / `__context__`
+收帧名，只读不格式化，摸不到返回空集回到通用档）。消息文本在这里没有分辨力 ——
+12:44 / 14:28 / 15:54 三趟的 `illegal memory access` **一字不差**，站点却分别是
+文本编码器、VAE conv3d、VAE `blend`，只有帧里写着。
+
+⇒ 拆分 **off** 死在参考图条件化的趟数从 2 升到 **3**（12:44 / 14:28 / 15:54），
+拆分 **replace** 过了这一站的升到 **3**（14:52 / 15:24 / 16:23）—— 相关性 3/3 对 3/3，
+**依旧不是因果**。新文案给的下一步是把拆分换成 `replace`（v5/v6 都带着它），
+它同时是这一站的单变量对照，也顺手修掉那条「拼贴板被整块当内容渲进成片」的告警。
+
+### 四之七 · 16:23：包第一次看到 aimdo 搬运层自己报的错，而我的签名表漏了它
+
+当天第七次崩。这一趟的**异常顺序**和 14:28 一模一样（第一个异常在包里，
+`illegal memory access` 要等到包外的清理同步才浮出），但第一个异常**换了家族**：
+
+```
+RuntimeError: hostbuf_file_reader_read failed        ← comfy_aimdo/host_buffer.py:78
+  ... read_tensor_file_slice_into (comfy/memory_management.py:79)
+  ... cast_to_gathered (comfy/model_management.py:1630)
+  ... handle_pin → cast_modules_with_vbar → cast_bias_weight → linear_input_act (comfy/ops.py:1186)
+  ... minimax_mlp_chunked_forward (custom_nodes/comfyui-kjnodes/nodes/minimax_nodes.py:31)
+During handling of the above exception, another exception occurred:
+torch.AcceleratorError: CUDA error: an illegal memory access was encountered
+  ... execution.py:577 reset_cast_buffers → synchronize()
+```
+
+⇒ **本包这一趟一个字都没说**：`_CUDA_FATAL_ALIASES` 只有 cuDNN / cusolver /
+device-side assert 三个签名，`hostbuf_file_reader_read failed` 一个都不挨，
+而 illegal access 那句在包外才出现 —— 用户拿到的是 ComfyUI 的通用文案
+「显卡或其驱动程序报告了错误。请更新 GPU 驱动程序」。这正是最该说话的一次
+（当天第一次拿到**由 ComfyUI 自己的代码点名**、而不是底层库状态码的失败点）。
+⇒ 补了两个签名（`hostbuf_file_reader_read failed` / `hostbuffer.truncate failed`，
+后者是 12-20 见过的同层姊妹站点）和专门一档措辞。按本包口径，这一档**只报站点**：
+16:23 / 17:31 两趟搬的是 DiT 的 **MLP 权重**（在注意力之外），
+**17:53 那趟的调用方却在稀疏 producer 里面**（`sol_attn_chunked` → `chunks` 里的
+`attn.qkv_proj`）—— 所以「站点在注意力**之外**」这句当时就写早了，已改掉（见四之九之五）。
+仍然**不点根因** —— 上下文若已被更早的异步越界毒掉，这里的读盘/拷贝同样会失败。
+
+⇒ 16:23 的形状：`sol-attn` + 拆分 `replace` + `min_tokens=20000` + `NUM_STREAMS=0`，
+`sparse producer path: 38889 tokens` 打过一次，**前 3 步跑完、第 4 步崩**
+（步时行「一采：3 次去噪调用，最快 32.6 / 中位 45.7 / 最慢 55.6 秒，累计 2.2 分钟」）。
+★ 早先这里记成"第 3 步、与 15:24 同一形状"是**错的**：15:24 才是 2 步崩在第 3 步。
+★ 也记错了归属：这一趟跑在 **Desktop 托管的后端**上（`Comfy Desktop/logs`），不是
+本会话命令行起的那个后端 —— 见四之九之五的「四个变量绑在一起」。
+
+### 四之八 · 自查顺出来两处我自己的缺陷（都是这次实测逼出来的）
+
+1. **v6 对照档"名存实亡"**：我只改了 `widgets_values[5]`（20000 → 1048576），
+   却漏了同节点里的 `widgets_values_named.min_tokens` 仍是 **20000**。官方转换器
+   `comfy_cli_slim.workflow_to_api.convert_ui_to_api` 明确**优先读 named 那份**
+   （它自己会 warn：`widgets_values_named disagrees with widgets_values`）——
+   也就是说这份"每步都 dense"的对照图，很可能悄悄跑成稀疏上场。
+   已把 repo 与 `C:\Users\kk\Downloads` 两个副本都同步成 1048576（`.bak-min20000` 留底）。
+2. **样例把一次性参考图焊死在图里**：v5/v6 的四个 `LoadImage` 指向
+   `Qwen_four_view__00005/00013/00014.png` 与 `image_sensenova_u16_t2i_00001_.png`，
+   这些文件**现在不在 `D:\input`**（目录里只剩 00030/00042/00054/00056/00066/00069/00072/00077，
+   全是 2048×1280）。直接投 `/prompt` 的报错是 `Invalid image file` ×4 ——
+   样例在**本机上已经跑不起来**，更别提交付给别人。本轮先用现存同规格图替位跑对照，
+   「开工检查里加一条参考图存在性核对」记作待办。
+
+⇒ 另记一条**判据级别的实测**：`min_tokens` 与序列长度是硬碰硬的比较
+  （`SparseAttnPatch.dense_reason`：`tokens < min_tokens` 才留 dense）。本机一段
+  38889 tokens，所以 20000 这个"看着很大"的值**拦不住**任何东西；要当 dense 对照
+  就得比整条序列还大（1048576 = 该控件上限）。
+
+### 四之九 · 授权实测（17:00 起）：三趟单段对照，以及「第几个 job」这个混杂怎么塌掉的
+
+用户授权「启动 comfyui 测试」后，用重启好的后端（16:48:31 手动起；命令行是从崩溃前那个进程的
+`Win32_Process.CommandLine` 抄的，逐字一致 —— 含 `--disable-comfy-compiler
+--disable-async-offload --disable-cuda-malloc --vram-headroom 1 --cuda-device 0`，
+`NUM_STREAMS=0`）连投三趟单段对照（A = dense；B = 同进程第二趟的 sparse；C = **新进程第一趟**的 sparse）。参考图用的是**替位图**（见「四之八」第 2 条），所以两趟都**只能回答
+采样层的问题，不能判拼缝与声音质量**。
+
+**Run A · dense 对照**（`07a5bc92`，16:57:57 → 17:06:28，**510 s，status success**）：
+
+* `min_tokens=1048576` → 日志 `BlockSparseAttention: dense (43075 tokens):
+  43075 tokens < min_tokens 1048576`，`sparse producer path` **整趟 0 次**；
+* 进度条**只有一条** `100%|██████████| 6/6 [05:01<00:00, 50.30s/it]`（同一条渲染两次，
+  不是两趟各 5 分钟）⇒ 一采 6 步跑完；`illegal memory access` / `hostbuf` / `cusolver` /
+  `!!! Exception` **全 0**；
+* 之后解码、音频都出来了：`audio latent: … absmax 2.334，31360 个元素`、
+  `MiniMaxH3VideoVAE … 2677MB Staged`、`seg_01.mp4` 12,725,884 B @17:05:23。
+  ⇒ **本机今天第一次看到一段 H3 采样走完 6/6 并解出音频**（此前四趟都死在半路）。
+
+⚠ 但 Run A 有一处我自己没料到的副作用，必须写清：`run_segments=1` 只重刷第 1 段，
+节点**照旧把盘上现存的 seg_02–05 拼成 v1.mp4** 并覆盖了 12-20 23:32 那份成片。
+已把混合品改名 `v1/dense-control-1705/v1.MIXED-ident-do-not-use.mp4`，原 v1.mp4
+（11,836,709 B / 12-20 23:32）**已复位**。⇒ 因此这一趟日志里的接缝体检
+（第 2 缝 `no_anchor` 拿到 0 帧、第 3/4 缝 `jump`、第 5 缝 `stutter`）**不是拼缝质量证据** ——
+它跨的是新旧素材，且第 1 段换了参考图。
+
+**Run B · sparse 配对**（`424396b4`，17:08:17，同一进程里的**第二个** job）：
+与 Run A 只差 `min_tokens=20000`（< 43075 ⇒ 稀疏该上场）。结果崩在
+**`0/6 [00:28]`，第 1 步都没走完**，报错帧是
+`nodes_sparse_attention.py:101 dense_reason → sigma = float(sigmas[0])`，
+而崩溃前本包只打过一条 `dense (43075 tokens): sigma 1 outside the start/end window`、
+**一条 `sparse producer path` 都没有**。
+
+⇒ **这一趟不能给稀疏定罪**：第 1 步（sigma=1）本来就被核心留在 dense 窗口里，
+`sparse` 那次 kernel 还没跑过；`dense_reason` 只是 sticky error 撞上的第一个同步点。
+⇒ 它与 15:24 / 16:23（稀疏**真的上场**、死在 3/6）也不同形状。
+⇒ 诚实的结论是：今天的新事实只有「**重启后的第一个 job 跑完了 6/6**」这一条，
+而 Run A 与 Run B 之间**同时**差了 `min_tokens` 与「第几个 job」两个变量 ——
+配对对照没做成。于是补 Run C。
+
+**★ 但「第几个 job」这个混杂因素，查完 Desktop 自己的日志就塌了。**
+`%APPDATA%\Comfy Desktop\logs\app.log*` 每趟后端启动会打 12 条 `startup step start`，
+把今天的启动时刻与崩溃台账对上：
+
+| 后端启动 | 本进程第一个 job 的结局 |
+|---|---|
+| 11:56:47 | 11:59 崩（Krea2 采样 5/8） |
+| 12:00:10 | 12:01 崩（TE 前向） |
+| 12:43:01 | 12:44 崩 |
+| 14:24:17 | 14:28 崩（参考图 VAE） |
+| 14:49:35 | 14:52 崩（spark 分组 kernel） |
+| 15:21:14 | 15:24 崩（3/6 步，sol-attn 上场） |
+| 15:30:31 | 15:30 崩 |
+| 15:53:51 / 15:54:46 | 15:54 崩（参考图 VAE） |
+| 16:19:10 | 16:23 崩（3/6 步，sol-attn 上场） |
+| 16:48:31（我手动起的，命令行逐字相同） | **17:06 Run A：dense 跑完 6/6** —— 同为首个**执行**的 job（16:5x 那次提交卡在校验：`Invalid image file` ×4，没进 GPU）；同进程**第 2 个** job 17:08 崩 |
+| 17:10:42（我手动起，Run C） | **785 s 整趟成功**（sparse 上场并跑完 6/6） |
+| 17:29:xx（我手动起，Run D） | 17:31 崩 —— 一采末尾（步时行记 6 次调用、进度条停在 `5/6`）死在 aimdo hostbuf 站点，字面是 `an illegal instruction`（见「四之九之二」） |
+
+⇒ **上表十次崩溃（非法访存七次 + spark cusolver 两次 + 17:31 的非法指令一次）每一次都落在"刚起来的后端接的第一个
+job"里**（★ 这条 17:08 之后**不再成立**：见下面 Run B 的补记，它是 16:48 那个进程里的**第二个**
+job；17:31 那趟也是新进程的第一个 job）。所以"跑得完是因为它是第一个 job"这个替代解释站不住：15:24 / 16:23 同样是第一个
+job，同样死了。
+⇒ Run A（dense，第一个 job）跑完 vs 这两趟（sparse，第一个 job）死在 3/6 ——
+`min_tokens` 与参考图两处仍不同，所以还是**相关**而非因果，但**唯一没被排除的开关就剩稀疏这一路**
+（Run C 专门钉它）。
+
+**Run C · 干净配对**（`0230249b`，17:10:47，**全新进程的第一个 job**、`min_tokens=20000`）：
+这是把「第几个 job」钉住、只留稀疏开关的那一刀。判读口径写死在这里 ——
+
+* 崩在 2~3 步且日志出现 `sparse producer path` ⇒ Run A 的"第一个 job 才活得下来"被推翻，
+  稀疏升为配对证据下的首要嫌疑，**日常档用 v6（dense）**；
+* 6/6 跑完 ⇒ 稀疏洗清，`min_tokens` 与成败无关，**下一个单变量是
+  `ModelAttentionBackend`（当前 = comfy kitchen attention，即 INT8 量化注意力，
+  它同时也是「生成劣化」那颗旋钮）**，而 v6 不该当交付档。
+
+★ **实测落在第二条上**（17:16）：日志里 `BlockSparseAttention: sparse producer path:
+43075 tokens, sinks (0, 198)/(181, 198)` 打过一次，进度条 `100%|…| 6/6 [05:21<00:00]`，
+`illegal memory access` / `!!! Exception` / `hostbuf` **全 0**，音频 latent 这次量到
+`absmax 2.140`（Run A 是 2.334 —— 确实是另一份数据，不是复读）。
+
+⇒ **稀疏洗清**：dense 与 sparse 在"各自进程第一个 job"上**都跑完了 6/6**。
+⇒ **v6 不是止血档**：它排除的是「稀疏 vs dense」这条假设，不是崩溃本身。15:24 / 16:23
+死在 3/6 这件事**目前没有被解释**，剩下没对上的差异只有两处：
+① 参考图内容与序列长度（**38889 vs 43075 tokens**）—— 这一条只能拿用户自己那批图复现，
+替位图已经把身份换了；② 进程由谁起（Desktop 托管 vs 我这条命令行）—— 参数逐字相同。
+⇒ 下一刀应该切 ①，不是继续切开关。非法访存那一档的文案已按此改写（不再把"关掉稀疏"
+当成待做的对照，改为点名 `ModelAttentionBackend` 与 `CUDA_LAUNCH_BLOCKING`），
+★ 而 `ModelAttentionBackend` 这一颗在 17:31 也**已经落过刀**（结论见「四之九之二」：
+没提速、没跑完、没 OOM ⇒ 不再是待做的对照），文案里同样不再把它写成待做的动作，
+并由 `test_8_illegal_access_reports_the_dense_control_as_excluded` 钉住。
+
+★ 顺带**活体验证**了「四之九之四」：Run C 的日志里 `audio latent` 只有 **1 行**
+（Run A 是 2 行）—— 这一趟的进程起于改动之后，二采没跑就不再谎报第二次测量。
+而"本进程第 N 次执行"那行当时**还没在本机出现过**：Run C 的进程起于 17:10:42，
+早于改 `director.py`（17:13），要下一趟才看得到 —— 别把它读成已验证。
+★ **17:29:41 已补上验证**：新起的后端（Run D，`comfyui-manual-1742attn.log` —— 文件名是估时，
+实际起于 17:29）第一个 job 就打出
+`开工检查：本进程第 1 次执行（pid 5680，包在 17:29:41 第一次看到这个进程）`，
+逐字与 `test_start_warnings_include_canvas_and_reach_the_log` 期望的形状一致。
+
+**★ 收尾（17:19~17:24）：Run C 的终局，以及三次跑到底配不配对得上。**
+
+日志把 `0230249b` 这一趟走完到了底：`6/6 [05:21]` 之后是拼接、四条缝的差值行、
+`join audio: 5/5 segment(s) from WAV sidecar`、`seam weld on 4 join(s)`，
+`seg_01.mp4` 落盘 17:18:19、`v1.mp4` 重写 17:19:27 ⇒ **整趟成功，785 秒**
+（Run A 的 dense 那趟 510 秒）。n=1 每档，**这两个数只描述那一次，不是速度结论**
+—— 稀疏没有带来可见的提速，这一点和「四之八」里"省下的是显存搬运不是时间"的口径一致。
+
+**两档的读数并排看**（同一种子、同一批替位图、同一条 repairing 路径，只差 `min_tokens`）：
+
+| 读数 | Run A `min_tokens=1048576`（每步 dense） | Run C `min_tokens=20000`（稀疏上场） |
+|---|---|---|
+| 采样 6 步墙钟 | `6/6 [05:01]` | `6/6 [05:21]` |
+| 整趟 | 510 s，成功 | 785 s，成功 |
+| 音频 latent absmax | 2.334 | **2.140** |
+| Laplacian 锐度 p5 / p95 | 59.5 / 532.8（**9.0×**） | 103.9 / 319.7（**3.1×**，包当场报了"层次偏平"） |
+| 第 2 缝差值（唯一碰新段的那条） | 0.2037 | 0.1984 |
+| 第 3 / 4 / 5 缝差值 | 0.2016 / 0.0984 / 0.2012 | **逐字相同** |
+
+⇒ **①这条缝差值指标是确定性的**：没被重渲的三段，三条缝的读数在两个进程里一模一样，
+只有真正换了素材的第 2 缝动了 ⇒ 以后判拼缝可以拿它做隔离，不用靠肉眼。
+⇒ **②稀疏这一档不是"画质中性"开关**：同一颗种子、同一条路径，锐度分布从 9.0× 掉到 3.1×、
+音频 latent 幅度从 2.334 变到 2.140。★ 但这两行**只是 n=1 的相关**，我**没做同配置复跑**，
+所以排不掉 LCM 6 步本身的混沌与 GPU 原子操作的抖动 —— 要说"sparse 让画面变平"，
+得先拿同一档配置再跑一趟把噪声底量出来。
+⇒ 合起来的取舍口径变了：崩溃这边稀疏**没被定罪**，画质这边稀疏**有嫌疑** ⇒
+**日常档按画质定，不按"能不能止血"定**；要定画质这一条，下一趟该做的是
+**同配置重复一次**（拿到噪声底），而不是继续换开关。
+
+拿日志逐行对过之后，这三次跑**比我当初以为的更配**：三趟打的都是同一行
+`repairing segment 1 of 'v1' (ending pinned) (seed 349836402982245)`，同一颗种子、
+同一条 repairing 路径、同样 43075 tokens、同样 `ref_multiview=replace`，
+**只差 `min_tokens`（A=1048576 / B、C=20000）与「是不是新进程的第一个 job」**。
+而 B 死、C 活 ⇒ 这两个变量里真正起作用的是后者，可 A 也是第一个 job ——
+于是三趟合起来只能说：**在这台机器上 `min_tokens` 取哪一头都能跑完，也都能死**。
+
+另外两条只能记成"当时看到的样子"：
+
+* **17:08 那份崩溃报告里的文案是旧的** —— 它还在说"崩过七趟"、还推荐"把稀疏整个关掉再跑"、
+  还说那是"唯一没排除的变量"。因为起后端的进程 16:48 就 import 了 `engine.py`，
+  我 17:1x 的改写没进那一趟。★ 新文案要**重启后端之后**的崩溃才会打出来；
+  翻旧报告时别按新逻辑读它。
+* Run C 里**首帧残留核对仍然报警**（`第 0--7 帧与 <Picture 5> 接近`，灰度差 0.93）——
+  这一趟 `ref_multiview` 已经是 `replace`。但替位图本身就带拼贴性质，
+  所以这条**不能**读成"replace 修不掉首帧残留"，只能读成"这条告警在 replace 下也会响"。
+  要判它得回到用户自己那批参考图。
+
+产物已经收拾干净（详见 `D:\output\...\v1\ARCHIVE-NOTE-1221.txt`）：
+两次控制实验的输出各自进 `dense-control-1705/`、`sparse-control-1716/`，
+两趟混身份拼出来的 `v1.MIXED-ident-do-not-use.mp4` 都标了别用；
+`v1/seg_01.mp4|.wav` 换回 12-20 夜里那份原件，`v1/v1.mp4` 从 ComfyUI 另存的编号副本
+`D:\output\video\h3_continuous_00001_.mp4`（12-20 23:32）复制回来 ——
+`ffmpeg` 探得它与今天两次拼接产物**时长同为 48.38s**，但字节数与就地原件不同（另一次 mux），
+就地那份 11,836,709 字节的原件已在两次重写中丢失，这条记在这儿，不含糊。
+恢复用的编号副本也另存了一份到会话目录（`logs\v1.1220-twin-backup.mp4`），
+下一次单段控制实验前先按这条口径备份，别再靠 `output\video` 的副本找回。
+
+### 四之九之二 · Run D：把最后一颗没排除的旋钮切下去（`ModelAttentionBackend`）
+
+Run C 洗清稀疏之后，非法访存那一档点名剩下的唯一没测过的变量就是这颗：
+`ModelAttentionBackend.attention` 当前是 ``comfy kitchen attention``，核心 `object_info` 里
+它的 tooltip 原文是 *"The dense attention backend. Comfy Kitchen attention uses quantized
+INT8 attention"*，控件 `default` 是 ``pytorch attention`` ⇒ 这一颗**同时**是「生成劣化」的
+嫌疑旋钮（INT8 量化注意力）与崩溃归因的最后一个开关。
+
+配对做法：`logs/submit_attn_seg1.py` 把 Run C 的载荷**逐字**复制（同 4 张替位图、同
+`min_tokens=20000`、同 `ref_multiview=replace`、同 `run_segments=1`、同一颗种子），
+只把 `attention` 改成 ``pytorch attention``（落盘 `v6c-pytorch-attn-seg1.api.json`，
+提交时 `node_errors: {}`）。判读口径也先写死：
+
+* **跑完** ⇒ 拿到同种子同参考图的第二组 QC 读数（层次 IQR / Laplacian 锐度 / 音频 absmax /
+  逐缝差值），「生成劣化 = INT8 注意力」这条第一次有本机数字可比；
+* **OOM** ⇒ 8GB 上 INT8 注意力是必需品而不是可省的旋钮，工作流该继续带着它，
+  这条也顺手把「为什么样例工作流默认 kitchen」写清楚。
+
+**★ 17:31 实测结果：两条口径都没命中。** 既没跑完，也不是 OOM —— 崩在半路，
+站点还是那个 aimdo 的 `hostbuf_file_reader_read failed`（`comfyui-manual-1742attn.log`，
+`prompt_id 0c8dfd17…`，与 14:28 / 16:23 同形）。逐字对过日志之后的读数是：
+
+| 读数 | Run A kitchen（dense） | Run C kitchen（sparse 上场） | Run D pytorch（sparse 上场） |
+|---|---|---|---|
+| 步时行「一采」最快 / 中位 / 最慢 | 49.3 / 50.3 / 53.0 s | 47.0 / 49.2 / 65.3 s | **3.4 / 49.6 / 98.1 s** |
+| 一采累计 | 5.1 分钟 | 5.1 分钟 | **5.1 分钟** |
+| 进度条最后一格 | `6/6 [05:01]` | `6/6 [05:21]` | `5/6 [04:32]`，**`6/6` 那格没出现** |
+| 结局 | 整趟 510 s 成功 | 整趟 785 s 成功 | **未跑完**，`an illegal instruction` |
+
+★ 这两行**对不齐，我没解释掉**，照实记在这儿：包的步时行数到 **6 次去噪调用**，
+而进度条停在 `5/6` —— Run C 用同样的重定向方式**打出过** `6/6`，所以不能推成"日志刷新丢了"。
+能确定的只有：崩点紧接一采末尾，且在 `audio latent` 体检**之前**（这一档一趟未打，
+Run A／C 都在这里打了行）。⇒ 因此下面那句"一采跑满"是按步时行说的，不是按进度条说的。
+
+⇒ ①**这颗旋钮没有把总时长拉长**：三趟的一采累计都记 5.1 分钟，中位 49.6 / 49.2 / 50.3
+基本持平；差别只在**步型**——第一格 98.1 s 对 kitchen 的 51.65 s，被后面几步更快的
+补回来了（这趟还有一步只 3.4 s）。
+⇒ ②★ **这条是我自己先读错的**：`engine.py` 的第一版文案写的是「死在第 2 步、
+慢了近一倍」，那是只看了进度条**第一格**就下的结论，包自己打的「步时 一采」行一查就不成立。
+文案与 hostbuf 那一档的形状段都已按上表改写，并由 `test_8` 新增的
+`assertNotIn("慢了近一倍")` / `assertNotIn("死在第 2 步")` / `assertIn("5.1 分钟")` 钉住 ——
+**错的读数比没有读数更贵**，因为它会把人支去做一个已经有答案的实验。
+⇒ ③QC 读数**一个都没拿到**：这一趟没走到保存，`v1/seg_01.mp4` 的 md5 仍是 Run A 那份
+（`4a09fc26…`，与 `dense-control-1705/seg_01.replaced.mp4` 逐字节相同），
+`seg_01.tail.*` 仍是 12-20 22:46，`v1.mp4` 仍是恢复回来的那份 12-20 编号副本
+（`f3e8fb9f…`，与会话目录的 `logs\v1.1220-twin-backup.mp4` 相同）⇒
+「INT8 注意力 = 生成劣化」这条**到现在仍然没有本机数字**，不能拿今天任何一趟替位图
+的运行去判它。
+
+⇒ **取舍**：`comfy kitchen attention` 继续留着，理由**不是**它被证明更好，而是换到
+`pytorch attention` 这一趟**没换来任何可观测收益**（n=1：没提速、没跑完、没 OOM），
+它既没被定罪也没洗清 ⇒ 这颗旋钮**不再是待做的对照**。剩下没对上的差异还是那一条：
+**参考图内容与序列长度**（出事的 38889 tokens / 跑通的 43075 tokens），
+而那只能拿用户自己那批图复现 —— 那批图现在不在 `D:\input`（见「四之九之三」）。
+
+顺带一条：**aimdo 那一档诊断第二次在真崩溃里响起**（第一次 16:23），所以文案里的
+计数已改成「本机两回」；开工检查那行「本进程第 N 次执行」也在这趟真打出来了（见上）。
+★ 但 17:31 那份报告里印的还是**改写前**的措辞（它写着"这是本机今天**第一次**看到"）——
+后端 17:29 就 import 了 `engine.py`，我 17:3x 的改动进不了那一趟。和 17:08 那份同理：
+**翻崩溃报告时先对时间戳，别按新逻辑读旧报告**。
+
+★ **「同配置复跑拿噪声底」这一趟我核过输入状态，决定先不跑**：它看着干净（载荷能逐字复用
+`logs/v6b-sparse-seg1.api.json`，种子也确实还钉在 `349836402982245`），但**会话的磁盘状态
+已经不是 Run C 那趟的输入**了 —— `seg_01.mp4|.wav` 被我换回 Run A 那份（md5 `4a09fc26…`）、
+`v1.mp4` 换回 12-20 的另一次 mux（`f3e8fb9f…`），而 `manifest.json` 还是 Run C 17:18 写的。
+⇒ 拿它测出来的是"换了输入锚的同配置"，不是噪声底，**读不出能归因给稀疏的东西**。
+要拿噪声底，得先把会话状态摆回某一趟的起点（或干脆用用户自己那批参考图重开一个会话）——
+这条记在这儿，别让它被误读成"我已经测过重复性了"。
+
+
+### 四之九之三 · 把这次踩的坑变成检查：`check_workflow.py` 现在会查参考图还在不在
+
+`tools/check_workflow.py` 新增第 5 项 `missing_image_problems()`：扫图里每个
+`LoadImage` / `LoadImageMask` 的 `image` 值（**优先读 `widgets_values_named`，
+两份副本不一致时直接报出来**），到输入目录里逐个 `isfile`。目录取
+`--input` > `COMFY_INPUT_DIR` > `<ComfyUI 根>/input`；**取不到目录就说"没核对"**，
+不静默通过（本机 Desktop 是 `--input-directory D:\input` 起的，默认推导会查错地方）。
+当场对本机两个样例生效：
+
+```
+== h3_director_integrated_fast_quality_optimized_v6_dense_only.json
+   ! 节点 731 的参考图 ``Qwen_four_view__00014.png`` **不在输入目录** ``D:\input`` 里 …
+   ! 节点 732 / 734 / 733 同（00013 / 00005 / image_sensenova_u16_t2i_00001_）
+8 problem(s)
+```
+
+⇒ 「四之八」第 2 条那条待办就此落地：样例焊死一次性文件名这件事，**开工前一条命令就能查出来**，
+不用等 `/prompt` 在校验阶段吐 `Invalid image file` ×4。
+
+### 四之九之四 · 日志里那条「二采后音频 latent 正常」是同一次测量
+
+Run A 的日志出现两行音频体检，数字**逐字相同**：
+
+```
+audio latent: 一采后音频 latent 正常：absmax 2.334，31360 个元素，无越界（阈值 8）…
+audio latent: 二采后音频 latent 正常：absmax 2.334，31360 个元素，无越界（阈值 8）…
+```
+
+根因不是巧合：这一趟 `refine` 是**关**的（日志里没有 `refine:` 行），
+而 `refine_samples` 关闭时是 `return samples, ""` —— **同一个张量原样返回**。
+所以第二行量的是第一行那份数据，却挂着"二采后"的标签。按本包口径这就是**写了没测过的事实**：
+读者会以为一采与二采两道通道各自过了音频体检，而"声音劣化"这一项恰恰要靠这几行下判断。
+⇒ 修法：在调用点抓 `pre_refine = samples`，二采那一行改成
+`"" if samples is pre_refine else audio_latent_report(...)` —— **认张量身份，不认
+`refine_note` 的措辞**（note 为空还包含"跑了但没有任何可报"的情形，措辞不可靠）。
+一采那一行不动，所以"最早出现的音频读数"仍在。
+⇒ 四例 AST 闸门钉住它（见「回归」），全部零 GPU。
+
+### 四之九之五 · Desktop 后端上的三趟（17:52 / 17:53 / 18:02）：反例出现了
+
+上面所有对照都跑在**本会话自己起的命令行后端**上（日志 `logs/comfyui-manual-*.log`，
+**GBK 编码** —— 用 UTF-8 的 grep 抓中文行会一无所获，别再据此判"包没打印步时行"）。
+这三趟是 Desktop 托管后端的，日志在 `C:\Users\kk\AppData\Roaming\Comfy Desktop\logs\app.log*`：
+文件名是**轮出时间**，内容到下一轮为止（例：`…T09-28-27Z.log` 覆盖本机 16:19→17:28，
+所以 16:23 那一趟在里面）。三趟都是用户那份 **5 段**工作流（`本次共 5 段`、
+`segment 1: 294 frames (12.25s)`）、同一个 checkpoint
+`minimax_h3_ref2va_pruned_int8_convrot.safetensors`、`unload_every=0`、`NUM_STREAMS=0`、
+序列 **38885／38889 tokens**。
+
+| 时刻 | 拆分 | 稀疏 | 结果 |
+|---|---|---|---|
+| 17:52（pid 16364） | **replace** | spark-attn | 死在**参考图条件化**，`0/6` 一步没采；最内层帧 `minimax/vae.py:676 _adaptive_encode → :745 tiled_encode → :649 _encode_moments → :108 → comfy/ops.py:704 _conv_forward` |
+| 17:53（pid 25268） | **replace** | sol-attn | `producer path: 38889` 在 `1/6 [00:46, 46.12s/it]` 后打了一次；步时行「一采：2 次去噪调用，最快 21.9 / 中位 46.1 秒，累计 1.1 分钟；视频 token 30450」⇒ **第 3 步崩**，hostbuf 站点在**稀疏 producer 的 `qkv_proj` 搬运上** |
+| 18:02（pid 20532） | **off** | spark-attn | 又死在**参考图条件化**（`0/6`），仍是 `minimax/vae.py` conv3d 那一族 |
+
+★ **两条旧账被这三趟打掉**：
+
+1. **「拆分换 replace 就过得了参考图条件化」——证伪一次**。这一站的计数从
+   `off 3/3 死、replace 0/3 死` 变成 **`off 4/4 死、replace 1/10 死`**。拆开拼贴板在多数趟里
+   把死亡点往后推了一步，但 17:52 带着 replace 仍死在这一站 ⇒ 这句话在 README、开工检查、
+   诊断文案里都已改成"相关性 + 反例"，不再是"证据最强的单变量改动"（见「一」那节修订）。
+2. **「hostbuf 站点在注意力之外」——17:53 直接反例**：那一趟的搬运调用发生在
+   `nodes_sparse_attention.py:361 h3_sparse_attention → :85 sol_attn_chunked → comfy_kitchen
+   sol_attn_chunked:3729 produce → :350 chunks` 里面，搬的是 `attn.qkv_proj`。
+   ⇒ 能说的只有"失败点在**权重流式读取**，会被不同层的调用触发"。这一条**既不给稀疏定罪、
+   也不给它洗清**（上下文一坏，谁先同步谁背锅）。
+
+★ 顺带一条**必须写下来的混杂**：今天的样本里，「哪批参考图（38885／38889 对 43075）」、
+「哪个后端进程（Desktop 托管 对 命令行自起）」、「单段 repairing 对 5 段整链」、
+「谁按的 Queue」这四件事**从头到尾绑在一起，没有任何一趟把它们拆开**。所以
+「38889 那批零跑通、43075 那批四趟两跑通」这条相关**不能读成"是参考图害的"**。
+⇒ 最省的一刀是只动一样：**在 Desktop 那份 5 段工作流上，把四个 `LoadImage` 换成
+`D:\input` 现成的 `Qwen_four_view__00054/00069/00056.png` + `Krea2_base_00097_.png`**
+（就是 43075 那批、跑通过两趟的图；12-21 18:50 核对过这四张**都还在 `D:\input`**）。
+还崩 ⇒ 与图无关，嫌疑落到 5 段链或后端进程；跑通 ⇒ 才轮到图。
+⇒ 反向那一刀**不用等用户动手**（Desktop 里那份 5 段图是**未存盘的 UI 状态**，我读不到文件）：
+脚本在会话目录 `logs/submit_fiveseg_runF.py`，逐字照抄 17:10 跑通过的 Run C
+（同 43075 那批图、`min_tokens=20000`、`comfy kitchen attention`、命令行后端），
+**只把 `run_segments` 从 1 改成 5**。崩 ⇒ 段数单独就够把死亡点带回来；过 ⇒ 段数洗清。
+★ 截至 18:50 本机 **8188 没人监听**（18:02 崩完那个后端没起回来），所以这一趟**只是备好、尚未投**；
+CUDA 是 sticky error，进程内不能重试，必须先重启后端再投。
+
+### 四之九之六 · 包内 `workflows/` 在 17:51 被抹掉七份样例：救回来了，但过程里两处值得钉
+
+**事实（只写盘上能查的）**：
+
+* 17:51 前后包内 `workflows/` 少了一批样例 json（目录 mtime 就停在 17:51，与那次
+  Desktop 后端重启同一分钟）。**为什么少**：本机没有能证明这件事的日志，
+  `ComfyUI` 仓库也不跟踪 `custom_nodes/` 里的节点包（改完 `git status` 干净是常态），
+  所以这里**不指认任何一方** —— 只记"少了"与"怎么补的"。
+* 补法分两段，第一段**补错了基线**：先拿 Downloads 与 `D:\` 根目录的副本顶上，
+  结果 `tests/test_v44_sparse_config.py` 报「2 条失败」——两条同一个根因，
+  那份 `h3_director_unlimited_storyboard_w6a8_turbofusion8.json` 的
+  `teacache_thresh` 是 **0.15**，而包内基线在 v31b 已按用户点头改成 **0.0**（§v31b 记着）。
+  逐节点比下来两支的差异不止这一颗旋钮：**9:16 竖屏 + 非 mt 的 VAE + 稀疏节点没旁路**
+  对包内的 **16:9 + `minimax_h3_mt_video_vae_int8_convrot.safetensors` + node 59 旁路**。
+  那两份是**用户的工作副本**，不是包内样例。
+* 第二段找对了：12-13 做过一次整包审计快照，里面这三份的 mtime 都是 **12-13 11:01**，
+  与上文样例说明里写的"file mtime 2026-12-13"对得上 ⇒ 按字节换回来，
+  `tests/test_v44_sparse_config.py` 全绿。换之前把 Downloads 支的副本留在
+  `C:/Users/kk/Documents/Qoder/2026-12-21/f61907f6/logs/workflows-restore-1830/`（不是包内，别当交付物）。
+* ★ **顺带查出一条会静默失效的守卫**：`tests/test_v44_sparse_config.py` 的桌面副本比对
+  （第 ⑦ ⑧ 段，"存盘 ≠ 在跑"那条坑的守卫）写的是 `C:\Users\kk\Desktop\h3_director_quality_20step.json`，
+  这个文件今天已经不在桌面上 ⇒ 脚本走 `SKIP 桌面副本不存在（换机器的正常情况）` 并**以 0 退出**，
+  全量套件把它记成绿。也就是说"包内与桌面一致"这条今天**根本没比**。
+  ⇒ 这不是测试写错（换机器就该 SKIP），但**读数时别把这条 SKIP 当成通过**；
+  哪天要真比，得先把在跑的那份从 `/queue` 导出到那个路径。
+
+### 四之六 · 顺带修的一处假读数（成本 token）
+
+14:52 那份日志里本包自己的一条读数是**错的**：
+
+* `成本 一采：本段视频 token 读数 1477280 超出锚点表实测上界（54549）8 倍以上` ——
+  根因：采样器把 H3 的 AV latent **打包**成 `[B, 1, elems]` 再交给模型
+  （`comfy/samplers.py:1300` `pack_latents`），并把每条流的原始形状挂在模型
+  wrapper 上（`inner_model.latent_shapes`）；而 `costmodel.video_tokens` 认的是
+  **未打包**的 `(B, C, T, H, W)`。读打包形状算出来的就是 elems/2 —— 本机
+  **1477280**，而那一段（294 帧 / 800×448 / latent 28×50）的真实值是 **30450**。
+  成本模块自己把这个数判成"不采信"，于是那一趟**整段没有成本估算**。
+  现在 `stepclock._video_shape()` 先按 `latent_shapes` 拆回视频流再数 token
+  （`comfy/samplers.py` 把形状挂在 wrapper 上，wrapper 就是 `apply_model.__self__`）。
+
+⇒ 这一条本机已经**验到线上**：15:24 与 15:30 两趟的日志都打了
+`成本 一采：本段视频 token 30450，在实测线性档（≤47000）`，与离线复算的 30450 一致。
+
+### 五、这一轮**没有**改的两件事（原因比改动更重要）
+1. **`drift_arrest`（默认 0.0）与 `stabilize`（默认 0.0）没动。** 它们的 tooltip 自己
+   写了 0.3–0.5 / 0.7–1.0 才是有效区间，默认值等于没开 —— 但这两个键都进 `segment_key`，
+   **改默认值会让所有既有会话全量重渲**。这是替用户决定要不要重渲，不该由一次升级做。
+   要开就在面板上开。
+2. **`REPLAY_EXIT_MASK` 的默认值没动。** 包里 2026-12-11 那轮 A/B 已经把「窗尾 0.80
+   → 1.00 的控制权跳变」证伪过一次了（那记窗后的大 MAD 是剧本的切镜迟到，不是 mask
+   的账）。本轮把它变成控件就是为了让**用户**去量，而不是再替用户猜一个数。
+
+### 回归
+
+新增 `tests/test_v71_seam_release_audio_qc.py`（**52 例**）：接缝端释放量的端点 / 单调 /
+不越界 / 夹取；采样配方核对的三种开口与三种闭嘴 + 按**真实** LoRA metadata 认家族；
+成片音轨体检的四项读数；CUDA 诊断的开口与闭嘴（含"非法访存那档必须点名
+`min_tokens` 对照"、"cusolver 那档必须说清它只在 spark 分支可达"、**"栈里带
+`_reference_conditioning` 时必须走『采样还没开始』那一档、且不得给稀疏定罪或洗清"、
+"没有那一帧时必须留在采样档"、"`_exc_frame_markers` 无栈返回空集并沿 `__context__` 也能收"、
+"aimdo 的 `hostbuf_file_reader_read failed` / `HostBuffer.truncate failed` **不得再沉默**、
+且这一档要说清站点在注意力之外（不许串进 cusolver 的措辞）"、
+"五个别名常量与 `_CUDA_FATAL_ALIASES` 元组必须逐字对齐"**）；
+★ 17:31 新加三例钉「同族两种字面不能混报」：`an illegal instruction` 必须**开口**、
+必须写成「CUDA 非法指令」而**不是**「非法访存」（报一条没出现过的 CUDA 错误名 = 谎报），
+链上两种字面同时出现时以 `illegal memory access` 的措辞为准；外加两条**防我自己复读旧结论**的
+断言（`assertNotIn("慢了近一倍")` / `assertNotIn("死在第 2 步")` / `assertIn("5.1 分钟")`，
+见「四之九之二」）；
+两个「参考图尺寸」控件的三支冲突判定；开工检查里那条「图里实际挂的稀疏方法」——
+四种方法各自的名字、没挂节点时保持安静、spark 档带上两次复现的站点、v6 对照档自证
+dense、**spark 档不得打假 `tau` 而要能打 `keep_percent=20`、sol 档反之**；
+最后四例是 17:05 实测逼出来的**「二采后音频」假体检**（见「四之九之四」）：
+标签顺序、守卫必须认**张量身份**而不是认 `refine_note` 的措辞、身份相同时取空串、
+`pre_refine` 必须赋在 `refine_samples` **之前** —— 全部走 AST 读 engine.py，零 GPU。
+AST harness 为此补了 `os` 依赖（`_exc_frame_markers` 用 `os.path.basename`），
+并把两个 hostbuf 别名加进 `ENGINE_CONSTS` —— 少加一个就是 `NameError`，
+而 `test_7` 那条"常量与元组对齐"正是为了在这种地方**先红给我看**。
+`tests/test_v48_handoff_curve.py` 与 `tests/test_v31_canvas_ref_conflicts.py` 的
+AST 抽取补上了新依赖（否则是 NameError 而不是断言失败）。
+全量离线回归（本轮诊断与开工检查改完之后重跑）`合计 103：通过 102，失败 0，跳过 1`
+（跳过的是 `test_v03_frontend.js`）。非法访存台账改写、`check_workflow` 补图检、`test_8` 换名
+之后**又跑了一遍全量**，同一张成绩单：`合计 103：通过 102，失败 0，超时 0，可疑空跑 0，
+泄漏 0，跳过 1`（落盘 17:22:39；文件名写的 1720 是我起任务时的估时，按落盘时间算）。
+★ Run D 之后（把 `illegal instruction` 认进同一族、并改掉「慢了近一倍 / 死在第 2 步」
+那两句误读）**第三次跑全量**：同一张成绩单 `合计 103：通过 102，失败 0，超时 0，
+可疑空跑 0，泄漏 0，跳过 1`（`logs/run_all-1745.txt`，17:47 前落盘），
+其中 `test_v71_seam_release_audio_qc.py` 从 50 例涨到 **52 例**、单独复跑也全绿。
+收尾再对**动了文案的那两个文件**单独复跑
+（`test_v71_seam_release_audio_qc.py` / `test_director_flow_v21.py`，加 `test_layering` /
+`test_v39_doc_paths` / `test_version_contract`）全绿。
+★ 但跑 `run_all.py` 时 **ComfyUI 根必须在 `PYTHONPATH` 里** —— runner 只把 `os.environ`
+原样继承给子进程（`run_all.py:178` 只补了 `PYTHONIOENCODING` / `PYTHONUTF8`），
+**不**替测试补这一项。漏了会得到 `合计 103：通过 94，失败 8` 的**假红**：8 个文件全红在
+`import` 那一行（`comfy` / `comfy_extras` / `folder_paths`），断言一条没执行，
+真实缺陷为零。本轮实测踩过一次，别把它读成回归退化。
+
+### 顺带修的一处假话
+
+`director._ref_size_conflict_note` 原来只有"导演节点=match"与"导演节点≠match"两支，
+于是**数字预设**（512/768/1024/1536）也被当成了"导演节点不预缩"那一支 —— 而
+`_ref_edge_limit` 对数字预设是**长边封顶**，它预缩了。告警因此把 1024 说成
+"实际效果等同 max"，还建议"把「H3 链路设置」也改成 1024" —— 那个控件只有
+match / max 两档，**照着改不了**。真实行为见「一之三」那张表。现在按三支写：
+**数字预设 + 链路设置=max 是没有冲突的**（核心那一档是 2048 短边、只降不升），
+不报；只有"数字预设 + 链路设置=match"才报，且说清要改成 max。
+
+## v70 · ComfyUI v0.49.3 接口对齐（2026-12-21）
+
+本机 12-21 连续三次（11:59 / 12:01 / 12:44）崩于 `CUDA error: an illegal memory access`，
+三次都落在**模型前向**里，但**报的帧三样、模型两个**：11:59 是 Krea2 扩散模型采样
+第 5/8 步（`comfy/ldm/krea2/model.py:219` 的注意力前向），12:01 与 12:44 是 H3 的
+文本编码器前向（`comfy/text_encoders/llama.py:1169`）。
+
+★ 那只是当天**上午**的三次。同一族到本机 18:03 已经**十二次**（11:59 / 12:01 / 12:44 /
+14:28 / 15:24 / 15:54 / 16:23 / 17:08 / 17:31 / 17:52 / 17:53 / 18:02），逐趟台账在
+上面 v71 那一节与 `engine._cuda_illegal_access_message()` 的文档串里 —— 下面这一段
+按**当时**的认知写，别当成全天的结论。
+
+结论只有一条是能确定的：
+
+* **报错帧不是出错点** —— 它只是 sticky error 的第一个同步点。12:44 那次的报错帧
+  是 TE 前向**已经返回之后** `sd1_clip.py:69` 的那次 D2H 拷贝；12:01 那次是
+  `prefetch_queue_pop → pin_modules → sync_stream → wait_stream → record_event`；
+  11:59 那次是 `prefetch_queue_pop → core()`。
+
+**越界的确切位置目前没有定论**，本包不再给根因结论。三次跨两个模型、两种量化布局
+（Krea2 是 fp8、H3 的 TE 是 nvfp4）、两种 `NUM_STREAMS`（2 与 0），旧版诊断把根因
+点名成"DynamicVRAM 的异步权重搬运（`cast_modules_with_vbar`）"，那是照着 11:59/12:01
+那两个报错帧猜的 —— 12:44 那一跑把异步搬运流整个关掉照样崩在同一个位置，把它证伪了。
+同理也不推任何开关：`--disable-async-offload` 本机带着崩过、去掉也崩过；页面文件那条
+本机实测从未成为瓶颈（提交额度全程富余）。唯一能把范围收窄的一步是
+`CUDA_LAUNCH_BLOCKING=1` 跑一次。
+
+本轮把包里停在老口径的几处对齐到新接口：
+
+* **异步搬运流在段间真正收尾**：v0.49.3 新增 `comfy.model_management.reset_cast_buffers()`，
+  一次同步所有 offload stream、清掉 aimdo 的 **16 GB** cast buffer 预留与跨段状态。
+  本包原来的 `reclaim_ram()` 只做 pinned 释放 + unload，一次都没调它。现在给
+  `reclaim_ram(reset_casts=True)` 加了开关，只在**已经决定整段重载**的两条路径
+  （OOM 重试 / 主动清内存）里调 —— 默认关，`unload_every=0` 的速度设计不变。
+  老核心没有这个函数时静默降级。
+* **非法访存给可执行诊断，不盲目重试**：`torch.AcceleratorError` 虽是 `RuntimeError`
+  子类，但 `_is_oom()` 的关键字不认 "illegal memory access"，原先直接重抛、进程以
+  `Fatal Python error: Aborted` 收场。现在 `_cuda_illegal_access_message()` 命中这类
+  签名就给出一条明确诊断，并且**不重试** —— CUDA 上下文已损坏（sticky），同进程
+  重试只会再崩一次。诊断**只报观测到的事实**：崩在模型前向里、报错那一帧只是第一个
+  同步点、越界位置没有定论；唯一给出的下一步是 `CUDA_LAUNCH_BLOCKING=1` 再跑一次把
+  出错 kernel 钉死（崩在段首 30 秒内，一次就够）。
+  旧版诊断里的"加 `--disable-async-offload`"、"检查页面文件"与"根因是
+  `cast_modules_with_vbar`"三条全部删除：前两条本机都排除过，第三条被 12:44
+  那一跑证伪。
+* **预取门控不再撒谎**：`te_prefetch` 只把上游刻意关掉的 flag 打开，而 v0.49.x 的
+  `make_prefetch_queue()` 第一道门是 `NUM_STREAMS == 0`。启动参数带
+  `--disable-async-offload` 时队列根本不建，日志以前却说"已恢复 flag"。现在
+  `h3/vram.py::prefetch_gate_state()` 读真实状态，shim 也会明说"这次 flag 不生效"。
+  注意这**不是**"速度与稳定性的二选一"：本机带着 `--disable-async-offload`
+  照样崩在同一类位置，所以去掉它换回预取速度并不等于回到稳定态 —— 只是把报错点
+  从 TE 前向挪到 `prefetch_queue_pop`。
+* **物理内存口径用上游的**：`free_ram_bytes()` 优先走 `comfy.system_memory.virtual_memory_available()`
+  —— 它认 cgroup v1/v2 限额（容器里"物理内存还很多"是假的），缺 psutil 时退回
+  本包原来的 `GlobalMemoryStatusEx` / `/proc/meminfo` 实现，不给整包加硬依赖。
+* **没重复接稀疏注意力**：工作流里本来就有上游 `BlockSparseAttention` 节点
+  （sol-attn / tau 1.0 / min_tokens 20000，按本机单层实测调过）。往 settings 节点
+  里再加一组稀疏控件会重复打补丁并让 widget 顺序漂移，已撤回。上游新增的
+  `text_and_audio` sink 口径（H3 专用）留在工作流里由用户自行 A/B。
+* **保住上游白捡的优化**：上游 fb589eb5 把 H3 的 DiTBlock MLP 按 token 数拆两半降
+  峰值显存。本包不覆盖 `DiTBlock.forward`，回归测试钉住这一点。
+
+回归：`tests/test_v70_v49_compat.py`（13 例全绿）；`test_segment_key_golden` /
+`test_node_contracts` / `test_api_contract` / `test_frontend_contract` /
+`test_v44_sparse_config` 全绿 —— settings 的 schema 与控制顺序**逐字未动**。
 
 ## v31 · 「像蒙着一层玻璃」自查（2026-12-06）
 
@@ -455,34 +1421,35 @@ Chain any number of MiniMax H3 renders into **one unbroken take**.
 > `Comfyui-MinimaxH3-Ref2VA-Auto-Video` 的现役节点。图里还有本包任一在用的节点类型
 > 才认作我们的旧图；一张都没有（比如那张 Ref2VA 看板流）就不报、`--fix` 也不动它。
 
-| node_id | 节点名 | 产出目录（相对 ComfyUI 输出目录） |
-| --- | --- | --- |
-| `H3ChainSettings` | H3 链路设置（模型/采样器/画布/种子） | 不写盘 |
-| `H3PromptPackParser` | H3 分镜提示词 PACK（文本→分镜 JSON） | 不写盘（定下剧本名与会话名） |
-| `H3ScriptTranslate` | H3 剧本英译（中文 → 英文单版） | 不写盘 |
-| `H3Director` | H3 导演（剧本/源视频 → 渲染 → 时间线 → 成片） | `h3_continuous/<剧本名>/<版本名>/`；开「逐段导出」时另写 `h3_seg_export/<时间戳>/` |
-| `H3StoryboardSave` | H3 剧本存档（分镜 JSON 落盘） | `h3_continuous/<剧本名>/<版本名>/storyboard.json` |
-| `H3StoryboardLoad` | H3 剧本读档（分镜 JSON 读回） | 只读上面那些 JSON |
-| `H3Refine` | H3 二采精修（二次采样提画质） | 不写盘 |
-| `H3FaceRefine` | H3 脸部修复（逐帧检测重采贴回） | 不写盘 |
-| `H3Preflight` | H3 渲染前体检（环境/模型/时钟/输出目录） | 不写盘、只读 |
-| `H3RenderSegment` / `H3RepairSegment` | H3 渲染单段 / H3 修复单段 | **引擎类，不注册**；Director 直接调其 `execute()`，写回同一个会话目录 |
+| node_id | 菜单分组 | 节点名 | 产出目录（相对 ComfyUI 输出目录） |
+| --- | --- | --- | --- |
+| `H3ChainSettings` | `1 · 核心流程` | H3 链路设置（模型/采样器/画布/种子，内置低噪补步） | 不写盘 |
+| `H3PromptPackParser` | `1 · 核心流程` | H3 分镜提示词 PACK（文本→分镜 JSON，支持自动存档） | 不写盘（勾「自动存档」写 `h3_continuous/<剧本名>_vN/storyboard.json`） |
+| `H3Director` | `1 · 核心流程` | H3 导演（剧本/源视频 → 渲染 → 时间线 → 成片） | `h3_continuous/<剧本名>_vN/`；开「逐段导出」时另写 `h3_seg_export/<时间戳>/` |
+| `H3Refine` | `2 · 画质与剧本增强` | H3 二采精修（二次采样 / 3D 潜空间放大） | 不写盘 |
+| `H3FaceRefine` | `2 · 画质与剧本增强` | H3 脸部修复（逐帧检测重采贴回） | 不写盘 |
+| `H3ScriptTranslate` | `2 · 画质与剧本增强` | H3 剧本英译（中文 → 英文单版） | 不写盘 |
+| `H3StoryboardIO` | `3 · 独立工具` | H3 剧本读写（存档/读档合一） | `h3_continuous/<剧本名>_vN/storyboard.json` |
+| `H3Export` | `3 · 独立工具` | H3 成片导出（拼接/编码/稳像/质检） | 同会话目录（可带 `.export-<后缀>.mp4`） |
+| `H3RenderSegment` / `H3RepairSegment` | — | H3 渲染单段 / H3 修复单段 | **引擎类，不注册**；Director 直接调其 `execute()`，写回同一个会话目录 |
 
-> **⚠ 2026-09-20 — 节点集已收敛到「H3 导演」一体化链路。**
-> 本文档下面的 A/B 两种接线（`H3 渲染单段` 一镜一节点、`H3 Chain to Video`
-> 拼接、`H3 Load Session` 续接、`H3 修复单段` 单段修复、`H3 Segment Timeline`
-> 时间线）描述的是**旧范式**。现行注册的节点共九个（v20 新增 `H3Preflight`）：
+> **已精简至 8 个零重复现役节点（3 个分组，取消「旧版兼容」菜单）。**
+> 此前冗余的 `H3StoryboardSave` / `H3StoryboardLoad` 已合并为 `H3StoryboardIO`；
+> `H3SigmaRefine` 已内置进 `H3ChainSettings`（低噪补步）；
+> `H3VideoShotSplit` 已收敛回 `H3Director`（源视频自动切分）；
+> `H3Preflight` 已统一由前端「诊断」面板与 `/h3/preflight` 提供。
+> 现行注册的 8 个节点：
 >
 > | 节点 | 作用 |
 > | --- | --- |
-> | `H3 链路设置` | 模型 / 采样器 / 画布 / 种子 / 会话名 / 剧本名，打包一次 |
-> | `H3 分镜提示词 PACK` | 分镜提示词 PACK → 分镜 JSON |
-> | `H3 导演` | 剧本 → 分段渲染 → 时间线 → 成片，一个节点全包 |
-> | `H3 二采精修` | 二采精修（可选外接，见下） |
-> | `H3 脸部修复` | 脸部修复（可选外接，见下） |
-> | `H3 剧本英译` | 剧本英译：中文剧本 → 英文单版（可选外接，需文本模型） |
-> | `H3 剧本存档` | 分镜 JSON 存档 |
-> | `H3 剧本读档` | 存档读回 |
+> | `H3 链路设置` | 模型 / 采样器 / 画布 / 种子 / 会话名 / 剧本名 / 内置低噪补步 |
+> | `H3 分镜提示词 PACK` | 分镜提示词 PACK → 分镜 JSON（可选自动存档） |
+> | `H3 导演` | 剧本 / 源视频 → 分段渲染 → 时间线 → 成片 |
+> | `H3 二采精修` | 二采精修 / 可选 3D 潜空间放大（可选外接） |
+> | `H3 脸部修复` | 脸部修复（可选外接） |
+> | `H3 剧本英译` | 剧本英译：中文剧本 → 英文单版（可选外接） |
+> | `H3 剧本读写` | 分镜 JSON 存档 / 读档合一 |
+> | `H3 成片导出` | 接 `H3Director.chain`，独立拼接/编码/稳像/质检/导出 |
 >
 > 三个可选外接（`H3 二采精修` / `H3 脸部修复` / `H3 剧本英译`）都不接就
 > 不参与渲染，注册它们不会改变任何既有链路的行为。
@@ -577,19 +1544,26 @@ Chain any number of MiniMax H3 renders into **one unbroken take**.
 > 的 28 条能力是 cuda 后端 62 条的子集，都测不出增益，故不入推荐清单。
 >
 > 被取代的旧节点已删除，只服务于它们的样例工作流与开发脚本一并移除。
-> 现行样例工作流：**同一条 35 节点面板驱动导演链路，盘上有两份**（2026-12-05 实测）：
+> 现行样例工作流：**同一条 35 节点面板驱动导演链路**（12-05 实测时盘上有两份，
+> **2026-12-21 复核：现在只剩包内这一份**）：
 > · ComfyUI **工作流库**里的 `h3_director_unlimited_storyboard.json`（`User → workflows`，
->   磁盘上 `../../user/default/workflows/`，12-01 的基线，旁边还有个 `.bak-20261201`）；
-> · 本包 `workflows/h3_director_unlimited_storyboard_w6a8_turbofusion8.json`（12-04 更新）。
->   两份节点数与连线数一致（35 / 36），差别只有两处实测到的：包内那份主模型换成
->   `Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_pruned_w6a8_g32.safetensors`
->   （库内那份没有 Sulphur3），以及参考图角色槽从空 `kind`/`name` 填成了具名（361 → 405 字符）。
->   本轮渲染用的主模型只在包内这份里，所以**要照着 §20–§21 复现就用这一份**——但这是
-  从盘上文件反推的：UI 里未保存的改动无从核对，剧本正文也不在工作流文件里（面板现填）。
-> · **12-05 提速改动只落在包内这份**（原件备份为 `.bak-20261205-speed`）：节点 9
->   `teacache_thresh` 0.0 → 0.15、节点 8 `steps` 20 → 10（对齐这次真实跑的配置）。
->   库内那份仍是 12-01 的基线，没动。同一段 294 帧实测：关 12 min 57 s → 开 **7 min 5 s**
+>   12-01 的基线）—— **12-21 复核时那个目录已经空了**，本机也搜不到同名文件。
+>   下面凡是提到"库内那份"的地方，都是 12-05 当天的历史对照，不是当前盘上状态。
+> · 本包 `workflows/h3_director_unlimited_storyboard_w6a8_turbofusion8.json`
+>   （盘上文件 mtime 2026-12-13）—— **现在唯一可复现的一份**。
+>   ★ **2026-12-21 按盘上文件复核过**：35 个节点 / 34 条连线；节点 2 `UNETLoader`
+>   载的是 `minimax_h3_ref2va_pruned_int8_convrot.safetensors`（**int8 底板**），
+>   节点 3 挂 `pika_h3_flex_ref2va_v1_bf16.safetensors` LoRA（强度 1.0）；
+>   节点 8 `BasicScheduler` = 10 步、节点 9 `H3ChainSettings` 的 TeaCache 阈值 = **0.0（关）**。
+>   ⇒ 12-05 那句"包内这份换成 Sulphur3 w6a8"与"teacache 0.0 → 0.15"**都已不成立**，
+>   现在的配置是 int8 底板 + flex LoRA、TeaCache 关着。照它复现就照这个口径。
+> · 剧本正文不在工作流文件里（面板现填），UI 里未保存的改动无从核对 ——
+>   上面那几行是**从盘上文件反推**出来的。
+> · **12-05 提速改动的原样备份 `.bak-20261205-speed` 已不在盘上**（12-21 复核），
+>   那次实测本身仍成立：同一段 294 帧，关 TeaCache 12 min 57 s → 开 **7 min 5 s**
 >   （纯采样 747 s → 379 s），日志自证 `teacache: 真实 4 步 + 复用 6 步（共 10）`。
+>   要复现那份提速配置，把节点 9 的 TeaCache 阈值手动填 0.15 即可（12-13 的文件
+>   已把它关回去了）。
 >   ★ 段长**不要**改节点 700 的 `max_shot_seconds`：那个控件只作用于「源视频切分」，
 >   「分镜JSON / PACK」的段长由每段 `duration` 说了算（开工检查会明说）。要压段长用
 >   `MARQUEE_MAX_GEN_SECONDS`（见 §环境变量），需要重启。
@@ -753,26 +1727,48 @@ rather than an unexplained empty dropdown.
 
 ### 3. Open a workflow
 
-The panel-driven director workflow described below exists in **two copies** (measured
-2026-12-05, both 35 nodes / 36 links): the library baseline
-`ComfyUI/user/default/workflows/h3_director_unlimited_storyboard.json` (2026-12-01), and
-`workflows/h3_director_unlimited_storyboard_w6a8_turbofusion8.json` **inside this package**
-(2026-12-04) — the package directory is no longer empty. The two differ in exactly two
-measured places: the in-package copy loads
-`Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_pruned_w6a8_g32.safetensors`
-(the library copy has no Sulphur3) and its reference-role slot is filled with named entries
-(361 → 405 characters) instead of empty `kind`/`name`. Only the in-package copy carries the checkpoint those renders
-used, so reproduce sections 20–21 from it — but note this is inferred from the files on disk:
-unsaved UI edits cannot be checked, and the story text is not in either file (it is typed into
-the director panel at run time).
+The panel-driven director workflow described below exists **in this package**
+(`workflows/h3_director_unlimited_storyboard_w6a8_turbofusion8.json` — the package
+directory is no longer empty). Measured on disk 2026-12-21: **35 nodes / 34 links**,
+file mtime 2026-12-13; node 2 `UNETLoader` loads
+`minimax_h3_ref2va_pruned_int8_convrot.safetensors` (the INT8 base), node 3 adds
+`pika_h3_flex_ref2va_v1_bf16.safetensors` as a LoRA at strength 1.0, node 8
+`BasicScheduler` is 10 steps, and node 9 `H3ChainSettings` has its TeaCache
+threshold at **0.0 (off)**.
+
+★ **A second copy used to exist and is gone.** On 2026-12-05 there were two copies
+(35 nodes each) — the library baseline under the ComfyUI workflow library plus this
+in-package one, and the in-package copy then loaded the Sulphur3 w6a8 checkpoint with
+TeaCache at 0.15. On **2026-12-21 the library directory was empty** (no file of that
+name anywhere on this machine), the in-package copy had been edited on 12-13 to the
+INT8 base + flex LoRA configuration with TeaCache off, and the `.bak-20261205-speed`
+backup no longer exists. Treat every "library copy" statement above as a
+2026-12-05 historical comparison, not as current disk state — and reproduce
+sections 20–21 from the in-package file, whose configuration is the INT8 one above.
+
+Note this is inferred from the files on disk: unsaved UI edits cannot be checked, and
+the story text is not in the file (it is typed into the director panel at run time).
 
 The package also ships two panel-driven derivatives of the same chain:
 [`workflows/h3_director_quality_20step.json`](workflows/h3_director_quality_20step.json)
-(the 20-step delivery tune, see the v31 changelog above) and
+(the 20-step delivery tune, see the v31 changelog above — 30 nodes / 27 links on
+disk) and
 [`workflows/h3_director_integrated_fast_quality.json`](workflows/h3_director_integrated_fast_quality.json)
-(2026-12-11, 36 nodes — the integrated fast-quality take of the same chain, with four
-extra image loaders added as face/body crop slots the operator fills at run time;
-the copy this film was rendered from).
+(36 nodes / 35 links on disk, file mtime 2026-12-13 — the integrated fast-quality
+take of the same chain, with four extra image loaders added as face/body crop slots
+the operator fills at run time; the copy this film was rendered from.
+**★ 2026-12-21：这一份连同样例一共七份，在 17:51 前后从包内 `workflows/` 消失了**
+（目录 mtime 与那次 Desktop 后端重启同一分钟；`D:\`、Downloads、安装目录当时都找过，没有）。
+18:40 从 12-13 的审计快照 `C:/Users/kk/Documents/Qoder/2026-12-20/b8c32d62/audit/md1213/`
+逐字节恢复回来 —— 快照里这一份 + `workflows/h3_director_quality_20step.json` +
+`workflows/h3_director_unlimited_storyboard_w6a8_turbofusion8.json` 的 mtime 都是
+12-13 11:01，和这里写的"file mtime 2026-12-13"对得上，所以它们就是被抹掉之前包里的原物。
+★ 但这次能救回来靠的是**当天恰好做过审计拷贝**，不是包自己的机制（本包不在任何 git 仓库里），
+别把它当备份方案。中途从 `D:\` 根目录 / Downloads 拿的那两份是**另一支**（9:16 竖屏 +
+非 mt 的 VAE + 稀疏节点没旁路 + `teacache_thresh` 仍是 0.15），不是包内基线，已换回来。
+后继配置留在 workflows 目录里：h3_director_integrated_fast_quality_optimized_v5_multiview_sol.json
+与 h3_director_integrated_fast_quality_optimized_v6_dense_only.json —— 上面
+「四之二 ~ 四之九」的实测就是照着 v5 那档的配置复现的。）
 
 > **The earlier hand-wired example is gone.** workflows/h3_continuous.json — one
 > **H3 渲染单段** node per shot, wired in a line — referenced the retired node
@@ -783,9 +1779,9 @@ the copy this film was rendered from).
 
 #### A — `workflows/h3_director_unlimited_storyboard_w6a8_turbofusion8.json` · panel-driven, needs setup
 
-(The same 35-node chain also sits in ComfyUI's workflow library as
-`ComfyUI/user/default/workflows/h3_director_unlimited_storyboard.json`; the in-package
-copy above is the one carrying this round's checkpoint — see section 3.)
+(The same 35-node chain used to sit in ComfyUI's workflow library as well; that copy
+is **no longer on disk** — verified 2026-12-21. The in-package copy above is the one
+to use — see section 3 for its measured configuration.)
 
 You do not hand-wire one **H3 渲染单段** per shot. You write
 the script, the **H3 导演** panel parses it into a storyboard, and the chain
@@ -903,7 +1899,7 @@ Two rules that will bite you if you skip them:
 **3 — Name the session.** Set `session_name`（会话名 = 版本名）on **H3 链路设置** to
 anything you like, plus `script_name`（剧本名）when the graph has no PACK header to
 read a `Project` from. Everything lands in
-`ComfyUI/output/h3_continuous/<剧本名>/<版本名>/`；版本名留空则自动 `r1`/`r2`…。
+`ComfyUI/output/h3_continuous/<剧本名>_vN/`（只有一级目录）；会话名留空则自动取下一个 vN。
 两个都没填才落到 `h3_continuous/h3_pack/`（全包唯一的兜底名）。
 **H3 导演**不用你填：它从分镜 JSON 读这两个名字（PACK 解析器写进去的），源视频模式
 下则拿视频文件名当剧本名。
@@ -912,7 +1908,7 @@ read a `Project` from. Everything lands in
 
 Shots render one at a time and each is written to disk the moment it finishes, so you
 can watch the take build up in the session folder. When the last one is done,
-**H3 导演** stitches them into `<版本名>.mp4`（永远与它所在的目录同名）。
+**H3 导演** stitches them into `<剧本名>_vN.mp4`（永远与它所在的目录同名）。
 
 If you stop it, change your mind, or crash: **just hit Run again.** Only the shots
 whose settings actually changed get re-rendered. See
@@ -971,8 +1967,9 @@ and below 6 steps (turbo 4-step chains) it stays off by itself.
 | `chain_seed` | Settings | Changing it re-renders everything. |
 | `resume` | Render Segment | Reuse this segment if unchanged (see below). |
 | `handoff_mode` | Settings, advanced | `latent` (default) slices the handoff out of the sampled latent — no VAE, exact anchor, faster. `pixel` is the old decode/re-encode route; use it only to change resolution mid-session. |
+| `seam_release` | Settings, advanced | How much freedom the **last replayed frames** get before the join (0 = hold them with the previous take, 0.80 = the shipped default, 0.95 = hand the window to the model). The replay window is trimmed at stitch time, so this is what decides how loose the cut is. Only measured at 0.80 on this machine — treat the rest as an A/B knob and compare two renders on the same seed. |
 | `stabilize` | Chain to Video, advanced | 1.0 flattens the take's slow colour drift away from its own opening. Costs no GPU. **Leave it on.** |
-| `drift_arrest` | Settings, advanced | Experimental, ships at 0. Steers the latent but overshoots the picture; no measured benefit. [Why](docs/how-it-works.md#drift_arrest). |
+| `drift_arrest` | Settings, advanced | Ships at 0 (off). Pulls each handoff's colour and exposure back toward **segment 1's**, as a fraction of the measured tail gap — a six-shot chain otherwise loses about 8 L\* of face brightness and 0.24 of ArcFace cosine. **0.3–0.5 is the useful range** (it closes 30–50 % of the real gap per join); below ~0.1 it is a no-op. Needs `handoff_mode` `latent`. Changing it re-renders segments 2..N. |
 | `unload_every` | Render Segment / Director / Script Batch Render, advanced | Unload the models after every N rendered segments. `0` = never, `1` = every segment (the old `unload_models_after=true`), **`2` = every two segments (default)**. Unloading forces a full reload of the UNet and text encoder from disk, which dominates runtime on a small box, so `2` halves that cost while still bounding the peak. Only segments that actually rendered count — segments reused from disk cache do not, since they never loaded anything. The end of a chain always unloads once (unless `0`) to leave VRAM to the join/encode step. |
 | `段缓存像素` (`seg_cache_codec`) | Director, advanced | `h264` (default) is the old behaviour: a segment lives as a crf10 mp4 and the join re-encodes it at crf14, so the finished cut carries **two generations of loss**. `ffv1` additionally writes a lossless `.frames.mkv` sidecar per segment and reads that back when joining — measured **+1.12 dB PSNR** on the cut (34.35 → 35.46). Costs roughly 123 MB per 60 frames at 864×480 for high-noise content (real footage compresses better, but it is still material). Deliberately **not** part of a segment's fingerprint: switching it on re-renders nothing, and only segments rendered afterwards get a sidecar — the rest keep joining from their mp4. |
 
@@ -1029,6 +2026,8 @@ change output silently, so treat this table as the only list that is guaranteed 
 | `MARQUEE_SEAM_RIDE_MAX_DB` | `12.0` | 0–60 | Largest level step the gain ride will flatten; anything bigger is treated as a content change and left alone. Measured too tight for one real seam (-12.46 dB was skipped), but the median estimator was also measured to ride the wrong way on another, so widening it is not automatically better. Only consulted when `MARQUEE_SEAM_RIDE_MS` > 0. |
 | `MARQUEE_SUBTITLE_QC` | `3` | ≥0 | Burned-in-subtitle re-render attempts per segment. |
 | `MARQUEE_SUBTITLE_QC_STEP` | `3` | ≥1 | Frames trimmed between subtitle-QC attempts. |
+| `MARQUEE_SUBTITLE_QC_COPY` | `0` | `0`/`1` | Stop-loss for the one burned-subtitle class that reseeding does not reliably clear: the OCR hit **is** the segment's own `<d>` dialogue painted into the picture (matched by `subtitle_qc.dialogue_copy`, overlap ≥ 0.62). `1` stops after the first re-render and ships the segment with `subtitle_qc=copy` — a fourth verdict, deliberately *not* `clean`: it says “there is text and we know which line”. Added after the 2026-12-24 run, where segments 3 and 4 exhausted all 4 takes on exactly this class at a measured 150–350 s/step (30–90 min per cut). Default **off** because the same run also measured segment 2 — same class, clean after one retry — so cutting the budget by rule would ship fixable segments as burned. A `copy` segment is not re-scanned on resume (the verdict already records the text); re-scanning would reject the file and re-render it on every resume, i.e. re-pay the cut the operator asked to stop paying.
+
 | `MARQUEE_DIALOGUE_QC` | `0` | `0`–`2` | Speech-content check against the script (whisper + pinyin). `0` = off (default: nothing is scanned and no verdict is written), `1` = report only, `2` = re-render the segment when the spoken lines do not match. Judged on pinyin-syllable recall and tail voice confidence only — homophones are not errors. |
 | `MARQUEE_DIALOGUE_QC_RETRIES` | `1` | ≥0 | Re-render attempts when `MARQUEE_DIALOGUE_QC=2`. Not calibrated against real data; one attempt is enough to expose a systematic mismatch instead of burning GPU on it. |
 | `MARQUEE_DIALOGUE_QC_MODEL` | `openai/whisper-small` | local dir or cached id | Model used by the speech-content check. Loaded with `local_files_only=True` — no network, so a missing local copy means "not verified", never "clean". |
@@ -1048,7 +2047,12 @@ change output silently, so treat this table as the only list that is guaranteed 
 | `MARQUEE_BURST_CLIP_PAD_MS` | `350` | 50–2000 | Context padding for those audition clips. |
 | `MARQUEE_BURST_CLIP_MAX` | `4` | 1–12 | How many of the flagged bursts get clipped per segment (the note still reports every one). |
 | `MARQUEE_TE_PREFETCH` | `1` | `0`/`1` | The text-encoder weight-prefetch shim (`__init__.py`). |
-| `MARQUEE_RELEASE_TE_RAM` | `1` | `0`/`1` | Release the text encoder's pinned host RAM **before** the sampler asks for the DiT, once conditioning is built. Nothing else does it: the core's `free_memory` reports `memory_to_free = 0` for dynamic models, so the log shows only `0 models unloaded.` Added after the 09:41 crash on the first sampling step — `TE 14956MB + DiT 19995MB + VAE 2677MB = 37.6 GB` resident on 32.5 GB of physical RAM, 1.74 GB free, and cuBLAS needs pinned host memory to build its handle (`cuBLAS handle creation error: 1`), after which `malloc_graph_abort` takes the whole server down (`Fatal Python error: Aborted`). Peak drops to ~22.7 GB with the release. Only the TE is named, never the DiT — `unload_every=0` residency is this package's design, which is also why it calls `partially_unload_ram` directly instead of `h3.vram.release_staged_ram` (that path also walks `current_loaded_models`, i.e. it would page the DiT back in from ~20 GB of disk every segment). `0` restores the pre-2026-12-10 behaviour. |
+| `MARQUEE_RELEASE_TE_RAM` | `1` | `0`/`1` | Release the text encoder's and `VideoVAE`'s pinned host RAM **before** the sampler asks for the DiT (once conditioning is built), and release `VideoVAE`'s pinned host RAM again after decoding/QC finishes. Nothing else does it: the core's `free_memory` reports `memory_to_free = 0` for dynamic models, so the log shows only `0 models unloaded.` Added after the 09:41 crash on the first sampling step — `TE 14956MB + DiT 19995MB + VAE 2677MB = 37.6 GB` resident on 32.5 GB of physical RAM, 1.74 GB free, and cuBLAS needs pinned host memory to build its handle (`cuBLAS handle creation error: 1`), after which `malloc_graph_abort` takes the whole server down (`Fatal Python error: Aborted`). Only the TE and VideoVAE are named, never the DiT — `unload_every=0` residency is this package's design, which is also why it calls `partially_unload_ram` directly instead of `h3.vram.release_staged_ram` (that path also walks `current_loaded_models`, i.e. it would page the DiT back in from ~20 GB of disk every segment). `0` restores the pre-2026-12-10 behaviour. |
+| `MARQUEE_CACHE_REF_VAE` | `1` | `0`/`1` | Per-`H3Director.execute` in-memory cache for reference-image VAE latents (`settings["_ref_vae_cache"]`, cleared when the segment loop ends — no module-level persistent store). Avoids re-staging the 2.68 GB `VideoVAE` and re-encoding identical reference images on every segment; bypasses automatically when reference videos are present. `0` disables the cache and always calls `MiniMaxH3ReferenceToVideo` with the live `vae`. |
+| `MARQUEE_AUDIO_COND_AUG` | off | `0.0`–`1.0` | Optional passthrough for ComfyUI v0.50 native `minimax_audio_cond_noise_aug` (audio condition noise augmentation applied in `MiniMaxH3.extra_conds`). Empty/unset leaves conditioning untouched and keeps existing segment cache keys unchanged. |
+| `MARQUEE_AUDIO_GUIDE_FEATHER` | `0` | `0`–`256` | Number of final 40-Hz audio guide tokens given a half-cosine release (`keyframe["audio_feather_ticks"]`) when pinning a latent handoff tail. When `> 0`, lazily invokes the installed `ComfyUI-MiniMax-H3-Audio-Guide-Feather` compatibility hook if present. `0` keeps the audio guide hard and unchanged. |
+| `MARQUEE_SPARSE_DENSE_NOSYNC` | on (`1`) | `0`/`1` | Replaces core `BlockSparseAttention` `SparseAttnPatch.dense_reason` on Director-rendered models with a truthiness-equivalent version that checks pure-CPU gates (`seamless_tiling`, `tokens < min_tokens`, `dense_blocks`) **before** `float(sigmas[0])` and caches that scalar read per `sigmas` tensor object. Core `dense_reason` reads `float(sigmas[0])` on a CUDA tensor on every H3 block (`h3_eligible`) and on every head chunk (`override` × `head_chunks`), forcing a full compute-stream `.item()` sync each time even when sparse is permanently disabled by `min_tokens`. Callers only branch on `reason is not None`; the string is log-only. `0` restores the stock method on next render call. Measured A/B on this box (12-24, full `H3Director` chain, 6 steps/segment, identical launch flags): stock `dense_reason` gave seg 1 median 50.0 s/step and seg 2 steps 0–1 of 90.41 / 90.78 s with GPU starved at 66.6–67.4 W (py-spy: 75.7% MainThread leaf samples at `dense_reason` line 101); with guard active seg 2 ran 47.15–49.14 s (median 48.6 s, GPU 108–114 W) and seg 3's first 5 steps were flat at 59.7–61.0 s (seg 3 has 50857 total tokens vs 46519 in seg 1). Remaining step wall time is dominated by core weight streaming (`pin_modules` → `read_file_to_device`): ~46.5 s of a 49 s step in seg 2 and ~57 s of a ~60 s step in seg 3, while physical disk reads were ~0 MB/s (pages already in OS cache). |
+| `MARQUEE_MAX_PIN_GB` | off | GB > 0 | A/B knob for the core's pinned-memory budget ceiling, applied at import in `__init__.py`. v0.50.x sets `MAX_PINNED_MEMORY = ram × 0.40` on Windows; it caps core pin registration budgets and also feeds `pinned_hostbuf_size` (`min(model, cap) × 2`, passed to `HostBuffer` as `max_mmap_size` — a virtual address reservation ceiling, **not** a physical RAM pre-allocation), read **at call time**, so lowering the global before the big model stages shrinks that pin budget. Measured on this box: 32503 MB RAM → cap 13001 MB (startup line `Enabled pinned memory 13001.0`); on the 12-24 v16 run per-step medians climbed 50.7 → 83.3 → 151.3 → 369.0 s while available physical RAM stayed at 4.4–6.1 GB; calling `POST /free` on the idle queue raised available physical RAM from 6.67 to 22.12 GB and cut backend private commit from 19.73 to 5.15 GB (the unloaded cache was holding non-working-set pinned host RAM, not TE-only RAM). It does **not** touch `DISABLE_PINNED_MEMORY`; `0`/unset leaves the core untouched. Lowering the ceiling is not automatically faster (smaller pinned pool → more unpinned copies), so it is an A/B knob, not a default.
 | `MARQUEE_VRAM_PRESSURE_GB` | `1.5` | 0–4096 | **Warning floor only — never blocks a render.** Before each segment that is actually going to be rendered, the chain reads free VRAM (`comfy.model_management.get_free_memory`, i.e. what the driver has left *after every other process on the box*) and logs one line when it drops under this floor. Added after 2026-12-05, when segment 3 sat for 53 minutes with zero log lines and zero bytes written: `system_stats` reported `vram_free` 303 MB of 8188 MB while `MiniMaxH3` needed ~20 GB staged through dynamic VRAM loading. Nothing raises in that state — the allocator spins, the GPU idles at 24 W, and the only user-visible symptom is "this round is slow". `0` disables the note. A VRAM reading that cannot be taken (no CUDA, older core) stays silent: *not measured* is not *0 MB*. |
 | `MARQUEE_PHASE_MAX_LIVE_S` | `14400` | ≥60 | Wall-clock ceiling after which the progress heartbeat treats a segment's phase as orphaned: it logs the clear and broadcasts one `idle`. A phase spans a **whole** segment (conditioning → sampling → AV decode → QC), not just sampling — a measured 8 GB segment ran 63 minutes (29 min of 20-step sampling + 34 min decode), so the old 3600 s cut off a render whose GPU was still at 100 %: the panel said "not running" and `elapsed` froze. That is a false report about live work, which is worse than a stale phase lingering. Raise it on slower cards or bigger canvases; the normal path clears the phase in `finally` anyway. |
 | `MARQUEE_SLOW_PHASE_S` | `1800` | ≥60 | After a phase has been live this long, the heartbeat also writes a line to the **text log** (the panel has been broadcasting `elapsed` every 4 s all along; the file used to say nothing between the segment's start and end). The line names what is measured — phase wall-clock, the core's own `step i/N` from `comfy_execution.progress`, and free VRAM — and whether the step counter moved since the previous note. Added after 2026-12-05: segment 3 sampled from 19:50:33 to 21:12:43 with **zero** log lines while it was in fact advancing (VRAM squeezed to 303 MB by other processes made the segment ~11× slower); with nothing in the log, "slow" and "dead" are indistinguishable, and the cost of that guess is interrupting a render that was nearly done. A step reading that cannot be taken is printed as *not measured*, never as step 0. |
@@ -1124,7 +2128,7 @@ shots. Settle the take first, then decorate.
 
 ## It resumes, and that changes how you work
 
-Every finished segment is written to `output/h3_continuous/<剧本名>/<版本名>/`:
+Every finished segment is written to `output/h3_continuous/<剧本名>_vN/`（一级）:
 
 ```
 seg_01.mp4          the segment
@@ -1133,11 +2137,11 @@ seg_01.tail.mp4     the clip segment 2 opens on
 seg_01.tail.wav     that clip's soundtrack, sample-exact
 manifest.json       what was rendered, and the fingerprint of each segment
 storyboard.json     剧本存档节点写的清洗后分镜 JSON
-<版本名>.mp4          the joined cut — 名字永远等于它所在的目录名
+<剧本名>_vN.mp4       the joined cut — 名字永远等于它所在的目录名
 ```
 
-`<剧本名>` 取自 PACK 头部的 `Project`（源视频模式下取视频文件名），`<版本名>` 取自
-会话名控件；会话名留空时自动 `r1`/`r2`…，所以**同一部剧本每次全新渲染都会翻开新的一页**，
+`<剧本名>` 取自 PACK 头部的 `Project`（源视频模式下取视频文件名），`vN` 取自
+会话名控件（填 `v5` 即 `<剧本名>_v5`）；会话名留空时自动取下一号，所以**同一部剧本每次全新渲染都会另开一个 `_vN`**，
 上一版的产出原封不动还在。两个名字都由 `session.resolve_session_dir()` 一次算定。
 
 A sidecar and its mp4 are always written together or not at all, and the join reads a
@@ -1326,10 +2330,9 @@ images are in each folder's `refs/`.
 | **H3 导演** `H3Director` | The one node most workflows use: a script (`shots_json`) plus reference media in, a finished timeline and a single continuous cut out — render, seam, export and report all in a single pass. `refine` and `face_refine` are optional inputs; leave them out and the Director renders exactly as it always did. |
 | **H3 分镜提示词 PACK** `H3PromptPackParser` | Turns a PACK script into `shots_json`, validating it as it goes. |
 | **H3 剧本英译** `H3ScriptTranslate` | Chinese script → one English version, with three fallbacks (self-check → re-translate → salvage) so a failed call never silently drops a line. |
-| **H3 二采精修** `H3Refine` | Optional second sample pass. Wire `sigmas` (a `denoise` < 1 schedule) and its `refine` output into the Director. |
+| **H3 二采精修** `H3Refine` | Optional second sample pass and/or ComfyUI v0.50 native 3D latent upscale (`MiniMaxH3LatentUpscaleWithModel`). Wire `sigmas` (a `denoise` < 1 schedule) and/or `latent_upscale_model` + target `upscale_width`/`upscale_height`, then connect `refine` into the Director. |
 | **H3 脸部修复** `H3FaceRefine` | Optional face pass: tracks and crops each face, re-samples it, stitches it back, and fades the join so the seam does not step. **Quality self-check** is on by default — see below. |
-| **H3 剧本存档** `H3StoryboardSave` | Writes the storyboard to `h3_continuous/<剧本名>/<版本名>/storyboard.json` —— 和渲染**同一个目录**（两个名字都取自 JSON）。 |
-| **H3 剧本读档** `H3StoryboardLoad` | Reads a storyboard back（下拉列出的就是上面那些 JSON 的相对路径）。 |
+| **H3 剧本读写** `H3StoryboardIO` | Unified save/load node (`mode=save` / `mode=load`) for `h3_continuous/<剧本名>_vN/storyboard.json`. |
 
 > `H3 Chain to Video`, `H3 Load Session`, `H3 Shot Board`, `H3 Shot Renderer`,
 > `H3 Segment Timeline`, `H3 Shot Prompt`, `H3 Script Batch Render` and

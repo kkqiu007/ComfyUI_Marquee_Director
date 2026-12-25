@@ -66,10 +66,27 @@ _TAIL_STATE_RE = re.compile(
 #   ``seg_\d+(?:\.[^\\/]+)*\.wav`` —— 那样修复节点写的 ``seg_01.replaced.wav``
 #   备份也会被当成 PCM 永久留下，清理再也删不掉它。
 _SEG_WAV_RE = re.compile(r"^seg_\d+(?:\.remastered)?\.wav$", re.I)
+# 局部重渲（repair_segment / run_segments）写新成片前留下的原成片备份。
+# 命名：<session>.prev-YYYYMMDD_HHMMSS[_N].mp4
+_PREV_FILM_SUFFIX_RE = re.compile(r"^\.prev-\d{8}_\d{6}(?:_\d+)?\.mp4$", re.I)
+# H3Export 使用 filename_suffix 另存的 A/B 交付成片：<session>.export-<suffix>.mp4
+_EXPORT_FILM_SUFFIX_RE = re.compile(r"^\.export-[\w.-]+\.mp4$", re.I | re.UNICODE)
 _TIMELINE_RE = re.compile(r"^h3_timeline_\d+_\.png$", re.I)
 
 _installed = False
 _timer = None
+
+
+def _is_prev_film(name: str, session: str) -> bool:
+    """是否是局部重渲保护生成的原成片备份，或 H3Export 的带后缀导出副本。"""
+    prefix = str(session or "")
+    if not prefix or len(name) <= len(prefix):
+        return False
+    if name[:len(prefix)].lower() != prefix.lower():
+        return False
+    suffix = name[len(prefix):]
+    return bool(_PREV_FILM_SUFFIX_RE.match(suffix)
+                or _EXPORT_FILM_SUFFIX_RE.match(suffix))
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +103,8 @@ _STATE_KEEP_LOWER = {name.lower() for name in STATE_KEEP}
 def _is_keep(name: str, session: str) -> bool:
     """保留交付视频与断点/修复状态；其它文件均为可清理中间产物。"""
     if _SEG_RE.match(name) or _TAIL_STATE_RE.match(name) or _SEG_WAV_RE.match(name):
+        return True
+    if _is_prev_film(name, session):
         return True
     # ``.lufs`` 是 seg_NN.mp4 的响度伴生（每段 7 字节）：成片后的音轨重建
     # （tools/rebuild_film_audio.py）靠它读回每段自己的交付目标。扫掉它就
@@ -146,17 +165,6 @@ def _session_root():
     return root if os.path.isdir(root) else None
 
 
-def _output_root():
-    """ComfyUI 的输出根（时间线 PNG 躺在这里，不在总根里）。
-
-    ★ 同样只经由 ``session.output_root()``：预览与删除必须读同一个根，否则面板
-      列出的文件名和真正删掉的不是同一批 —— 用户照着清单确认，确认错了对象。
-    """
-    from . import session as _sess
-
-    return _sess.output_root()
-
-
 def _session_dirs(root):
     """总根下的会话目录（两层布局的 ``<剧本>/<版本>`` 与老的单层都算）。"""
     try:
@@ -169,16 +177,6 @@ def _session_dirs(root):
         # 但把它当会话又去删文件是另一回事 —— 少扫比错扫安全。
         return [os.path.join(root, entry) for entry in sorted(os.listdir(root))
                 if os.path.isdir(os.path.join(root, entry))]
-
-
-def _script_of(path, root):
-    """会话目录所属的剧本夹名；老单层布局返回 ''，helper 拿不到也返回 ''。"""
-    try:
-        from .session import script_of
-
-        return script_of(path, root)
-    except Exception:
-        return ""
 
 
 def _queue_busy() -> bool:
@@ -270,19 +268,23 @@ def sweep(force: bool = False) -> dict:
             except OSError as exc:
                 log("cleanup: 删不掉 %s (%s)", full, exc)
 
-    # 输出根目录：只清我们自己写出去的时间线缩略图
-    try:
-        out = _output_root()
-        for p in glob.glob(os.path.join(out, "h3_timeline_*.png")):
-            if not _TIMELINE_RE.match(os.path.basename(p)):
-                continue
-            try:
-                os.remove(p)
-                stats["timeline_removed"] += 1
-            except OSError:
-                pass
-    except Exception:
-        pass
+    # 输出根目录：只清我们自己写出去的时间线缩略图。渲染进行中不删 —— 那张图正是
+    # 画布上 Director 节点的预览输出，巡检把它删掉，面板就显示一张裂图。
+    if not busy:
+        try:
+            from . import session as _sess
+
+            out = _sess.output_root()
+            for p in glob.glob(os.path.join(out, "h3_timeline_*.png")):
+                if not _TIMELINE_RE.match(os.path.basename(p)):
+                    continue
+                try:
+                    os.remove(p)
+                    stats["timeline_removed"] += 1
+                except OSError:
+                    pass
+        except Exception:
+            pass
 
     # ★ 2026-12-05：空壳目录单独收一遍。渲染死在**加载模型那一步**（os error 1455
     #   那次就是这样）时，``Session.__init__`` 已经把目录建出来了、一段都没落盘 ——
@@ -337,9 +339,11 @@ def preview(force: bool = False) -> dict:
                               "kb": round(os.path.getsize(full) / 1024, 1)})
             else:
                 keep.append(name)      # 会话没成片 → 全部按"保留"显示
+        from . import session as _sess
+
         out["sessions"].append({
             "session": entry,
-            "script": _script_of(path, root),
+            "script": _sess.script_of(path, root),
             "idle": idle,
             "done": done,
             "skipped": (not done) or busy or (not force and not idle),
@@ -347,16 +351,17 @@ def preview(force: bool = False) -> dict:
             "remove": would,
         })
 
-    try:
-        # ★ 与 sweep() 用同一个根（session.output_root()）。预览和删除各读一套根的
-        #   话，面板列出来的文件名跟真正删掉的不是同一批 —— 用户按清单确认，
-        #   结果确认错了对象。
-        for p in glob.glob(os.path.join(_output_root(),
-                                       "h3_timeline_*.png")):
-            if _TIMELINE_RE.match(os.path.basename(p)):
-                out["timeline"].append(os.path.basename(p))
-    except Exception:
-        pass
+    if not busy:
+        try:
+            from . import session as _sess
+
+            # 与 sweep() 共用 session.output_root()，保证预览与删除同源。
+            for p in glob.glob(os.path.join(_sess.output_root(),
+                                           "h3_timeline_*.png")):
+                if _TIMELINE_RE.match(os.path.basename(p)):
+                    out["timeline"].append(os.path.basename(p))
+        except Exception:
+            pass
 
     # 空壳会话目录：sweep 会 rmdir 的就是这一批，预览必须一起列出来，否则
     # "动手前先看一眼"恰好漏掉它唯一会删的一类东西。
@@ -406,12 +411,14 @@ def install() -> bool:
         atexit.register(_on_exit)          # 1) 关闭 ComfyUI
     except Exception:
         pass
+    # 2) 启动补清 + 3) 定时兜底：_periodic 的第一跳就是启动补清。以前这里先同步
+    #    sweep() 一次、紧接着 _periodic() 又同步 sweep() 一次，在节点加载的主线程
+    #    上把整棵输出树扫两遍。放到后台线程：清理本来就有 busy/idle 两道闸。
+    global _timer
     try:
-        sweep()                             # 2) 启动补清（覆盖重启电脑）
-    except Exception:
-        pass
-    try:
-        _periodic()                         # 3) 定时兜底
+        _timer = threading.Timer(0, _periodic)
+        _timer.daemon = True
+        _timer.start()
     except Exception:
         pass
     return True

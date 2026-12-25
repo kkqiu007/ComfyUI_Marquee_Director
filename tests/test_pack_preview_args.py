@@ -382,6 +382,17 @@ st = routes._session_state("绝无此会话_zzz")
 check(st.get("ok") is False, "会话找不到时 _session_state 应 ok=False")
 check(st.get("debug", {}).get("looked_in"), "会话找不到时要报出找过哪些根目录")
 
+# ★ looked_in 报的是**打算查的根**（候选全集），不只是"此刻存在的那些"（2026-12-21）。
+#   契约里这一栏写的就是"「会话目录不存在」时唯一线索" —— 而"存在的根"那份口径
+#   在新机器上恰好是空集：一个会话目录都还没建过 → 报成 [] → 唯一的线索沉默。
+#   下面按语义钉：候选根必须在，即使那个目录此刻并不存在。
+_cands = st.get("debug", {}).get("looked_in") or []
+check(any(str(r).rstrip("\\/").endswith("h3_continuous") for r in _cands),
+      "looked_in 要报出会话根候选（哪怕它此刻不存在），实得 %s" % (_cands,))
+check(set(_cands) >= set(routes._session_dir_candidates()),
+      "looked_in 至少要覆盖候选全集，实得 %s vs %s"
+      % (_cands, routes._session_dir_candidates()))
+
 # ===========================================================================
 # 4) 段数漂移判据：渲到一半停下 ≠ PACK 改过
 # ===========================================================================
@@ -476,7 +487,7 @@ check(len(_n_on["segments"]) == len(_n_off["segments"]),
       "同源规范化不应改变段数（只改形态/格式）")
 
 # ★ 2026-12-09：会话名统一为「剧本名 + v 序列号」。
-#   目录仍剥回 vN —— 换名字不能让已渲段换目录、全量重渲。
+#   目录 = 会话名（一级 h3_continuous/<剧本名>_vN）。
 _sess_mod = importlib.import_module("marquee_director.session")
 _script = "口径回归剧本"
 _u = _sess_mod.derive_session_name(_script, "v5")
@@ -487,8 +498,8 @@ check(bool(re.match(r"^%s_v\d+$" % re.escape(_script), _auto)),
 check(_sess_mod.derive_session_name(_script, "我的版本") == "我的版本",
       "真·自定义名必须原样尊重")
 _d, _se, _sv = _sess_mod.resolve_session_dir(_u, script=_script)
-check(_sv == "v5" and _se == _script,
-      "统一名必须剥回原目录 <剧本>/v5，实际 %r / %r" % (_se, _sv))
+check(_sv == _u and _se == _script and os.path.basename(_d) == _u,
+      "统一名必须直接作一级目录名，实际 %r / %r / %r" % (_se, _sv, _d))
 _pv_sess = routes._pack_preview(PACK, "v5")["session_name"]
 check(_pv_sess == _sess_mod.derive_session_name("口径回归", "v5"),
       "预览会话名必须与节点同一套推导，实际 %r" % _pv_sess)

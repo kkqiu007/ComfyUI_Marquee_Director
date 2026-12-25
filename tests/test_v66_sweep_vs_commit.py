@@ -101,7 +101,7 @@ class SweepVsCommit(unittest.TestCase):
         fake = types.ModuleType("marquee_director.common")
         fake.log = lambda *args, **kwargs: None
         with mock.patch.object(C, "_session_root", return_value=self.store), \
-                mock.patch.object(C, "_output_root", return_value=self.paths[0]), \
+                mock.patch("marquee_director.session.output_root", return_value=self.paths[0]), \
                 mock.patch.dict(sys.modules, {"marquee_director.common": fake}):
             return C.sweep(force=True), C.preview(force=True)
 

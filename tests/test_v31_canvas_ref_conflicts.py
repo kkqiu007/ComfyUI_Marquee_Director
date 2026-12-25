@@ -37,9 +37,16 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "marquee_director"
 
 DIRECTOR_DEFS = ("_align_canvas", "_resolve_canvas", "_canvas_note",
-                 "_ref_size_conflict_note")
+                 "_ref_size_conflict_note",
+                 # v72.1：_canvas_note 的横竖屏改成按实测比例算，多依赖这一个。
+                 "_orient_label",
+                 # 2026-12-21：告警改成按「导演节点到底预缩没有」分三支，判据要读
+                 # 归一化后的模式名，于是多依赖这两个。漏掉就是 NameError。
+                 "_ref_mode_text")
 DIRECTOR_ASSIGNS = ("CANVAS_STRIDE", "TRAINED_AREA_PIXELS", "REF_SIZE_MATCH",
-                    "_ASPECT_RE")
+                    "_ASPECT_RE",
+                    # 数字预设那一支要列出「哪些选项算数字预设」。
+                    "REF_SIZE_MAX", "REF_SIZE_OPTIONS")
 
 
 def _load(path, names, namespace):
@@ -78,6 +85,7 @@ def _director_namespace():
 NS = _director_namespace()
 resolve_canvas = NS["_resolve_canvas"]
 canvas_note = NS["_canvas_note"]
+orient_label = NS["_orient_label"]
 ref_conflict = NS["_ref_size_conflict_note"]
 MATCH = NS["REF_SIZE_MATCH"]
 
@@ -165,6 +173,40 @@ class CanvasNoteKnob(unittest.TestCase):
         note = canvas_note({"header": {"aspect": "16:9"}},
                            {"width": 544, "height": 960})
         self.assertIn("H3 链路设置", note)
+
+
+class CanvasNoteOrientation(unittest.TestCase):
+    """★ 横竖屏必须按实测数字说（2026-12-24 现场翻车）：PACK 16:9（1.778）对
+    画布 864×480（1.800），两边都是横屏，旧文案却写死「画布按竖屏出像素」——
+    与本包"诊断只报实测事实"的口径直接冲突。
+
+    跑法（ComfyUI 的 python，离线）::
+
+        python tests/test_v31_canvas_ref_conflicts.py
+    """
+
+    def test_landscape_versus_landscape_never_says_portrait(self):
+        note = canvas_note({"header": {"aspect": "16:9"}},
+                           {"width": 864, "height": 480,
+                            "canvas_origin": "导演节点"})
+        self.assertIn("不一致", note)
+        self.assertNotIn("竖屏", note)
+        self.assertIn("两边同为横屏", note)
+        # 锁语义不锁末位数字：1.25% 这类值受 %.1f 的进位边界影响，这里只要求带上量级。
+        self.assertRegex(note, r"差 \d(\.\d)?%")
+
+    def test_genuine_cross_orientation_still_says_both(self):
+        note = canvas_note({"header": {"aspect": "16:9"}},
+                           {"width": 544, "height": 960,
+                            "canvas_origin": "导演节点"})
+        self.assertIn("模型按横屏构图、画布按竖屏出像素", note)
+
+    def test_orient_label_boundaries(self):
+        self.assertEqual(orient_label(16 / 9.0), "横屏")
+        self.assertEqual(orient_label(9 / 16.0), "竖屏")
+        self.assertEqual(orient_label(1.0), "近方")
+        self.assertEqual(orient_label(1.04), "近方")
+        self.assertEqual(orient_label(4 / 3.0), "横屏")
 
 
 class RefSizeConflict(unittest.TestCase):

@@ -19,6 +19,8 @@
    写"包内 `workflows/` 是空的"在当天是对的），事后改它等于伪造历史。
 3. 产物引用（`qc/xxx.json`、`qc/_hist.json`）不算缺陷：文档里写明是"会话工作区"，它们不进仓库。
    但**脚本**引用（`qc/xxx.py`）算 —— 脚本要么进 `tools/`，要么别写路径。
+4. 反引号之外，**markdown 链接** `[文字](相对路径)` 也查（见 `test_relative_links_resolve`）：
+   12-21 包内 `workflows/` 少了一批样例，README 的链接当场变死链，而第 1 条口径看不见它。
 """
 import os
 import re
@@ -36,6 +38,8 @@ PREFIXES = ("marquee_director", "tools", "tests", "docs", "workflows",
 PATH_RE = re.compile(r"`((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.(?:py|md|json))`")
 SCRATCH_SCRIPT_RE = re.compile(r"`qc/([a-z_0-9]+\.py)`")
 IMG_RE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)\)")   # markdown 图片：断链就是读者看到的裂图标
+# 非图片的 markdown 链接（前面的 `!` 用负向后顾排除，避免和 IMG_RE 重复计一条）
+LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)\)")
 
 
 def roots_for(ref):
@@ -146,6 +150,26 @@ class DocPathTests(unittest.TestCase):
                     missing.append("%s → marquee_director/%s" % (fn, rel))
         self.assertEqual([], missing,
                          "探针按不存在的模块路径读源码，一跑就 FileNotFoundError")
+
+
+    def test_relative_links_resolve(self):
+        """非图片的 `[文字](相对路径)` 也必须指向盘上文件（锚点 `#…` 只剥掉再比）。
+
+        钉这条的当天正好用得上：17:51 包内 `workflows/` 少了一批样例 json，README 里
+        指向它们的链接当场变死链 —— 而上面那条 `PATH_RE` 只扫**反引号**路径，markdown
+        链接一条都不看。链接死了渲染看不出来（README 照样排版漂亮），只能专门钉。
+        """
+        dead = []
+        for rel, text in self.docs.items():
+            base = os.path.join(ROOT, os.path.dirname(rel)) or ROOT
+            for src in sorted(set(LINK_RE.findall(text))):
+                if src.startswith(("http://", "https://", "data:", "#", "mailto:")):
+                    continue
+                target = os.path.normpath(os.path.join(base, src.split("#", 1)[0]))
+                if not os.path.exists(target):
+                    dead.append("%s → %s" % (rel, src))
+        self.assertEqual([], dead,
+                         "文档链接指向盘上不存在的文件：要么把文件补回来，要么改成纯文本")
 
 
 if __name__ == "__main__":

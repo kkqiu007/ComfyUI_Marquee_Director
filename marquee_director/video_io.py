@@ -15,6 +15,7 @@ need. Audio already solved this with the WAV sidecar; this is the video half.
 
 import math
 import os
+import time
 from fractions import Fraction
 
 import av
@@ -87,6 +88,14 @@ AV1_CRF = env_float("MARQUEE_AV1_CRF", 14.0, lo=0.0, hi=63.0)
 #: （comfy_extras/nodes_video.py:62 ``stream.options["preset"] = "6"``）。
 #: 0--4 在 1080p 级别会慢到不像同一条链，12 明显更糊（见上面的实测）。
 AV1_PRESET = env_int("MARQUEE_AV1_PRESET", 6, lo=0, hi=12)
+#: SVT-AV1 清晰度与细节保留参数：默认关闭 PSNR 过度平滑，开启 variance boost 与
+#: sharpness=2（2026-12-25 实测 32 帧 seg_01 FFV1 lap=90.40：无参数 crf10 p6 掉到
+#: 84.71 / crf14 p6 掉到 81.66，加此参数后 crf10 p6 恢复至 90.87）。
+#: 设为空串 ``MARQUEE_AV1_SVT_PARAMS=""`` 可回退 SVT-AV1 默认行为。
+AV1_SVT_PARAMS = str(
+    os.environ.get("MARQUEE_AV1_SVT_PARAMS",
+                   "tune=0:enable-variance-boost=1:sharpness=2")
+).strip()
 
 #: 成片原本是 crf14。降到 10 与段缓存同档，少一代量化；仍可用 Director 的
 #: 「成片画质」控件或 MARQUEE_JOIN_CRF 覆盖。
@@ -170,6 +179,8 @@ def _encode_video(path, images, audio, fps=FPS, crf=SEGMENT_CRF,
             "g": str(gop),
             "keyint_min": str(gop),
         }
+        if codec in ("libsvtav1", "av1") and AV1_SVT_PARAMS:
+            options["svtav1-params"] = AV1_SVT_PARAMS
         # ★ 刻意**不传** ``film_grain`` / ``sc_threshold`` / ``log_complexity``：
         #   实测这三个在 PyAV 19 + libavcodec 63 上"不报错但也不改变任何观测结果"，
         #   而 PyAV 遇到未知私有选项只打日志、不抛异常（静默生效失败）。
@@ -768,6 +779,18 @@ def _cleanup_temp(path):
         pass
 
 
+def _replace_with_retry(src, dst, attempts=6):
+    """Windows 上缩略图服务/杀毒扫描可能短暂占用目标文件导致 os.replace 报 PermissionError。"""
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt >= attempts - 1:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
 def _remove_sidecar(path):
     """Remove a disabled sidecar before committing its replacement mp4."""
     try:
@@ -801,7 +824,9 @@ def save_clip(path, images, audio, fps=FPS, crf=SEGMENT_CRF, exact_audio=False,
     before the mp4; disabled sidecars are removed before that final replace.
     A commit marker makes readers ignore sidecars until the mp4 is in place.
     """
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     lufs_target = None
     if audio is not None and master_audio:
         audio, lufs_target = _master_audio(audio)
@@ -873,8 +898,15 @@ def save_clip(path, images, audio, fps=FPS, crf=SEGMENT_CRF, exact_audio=False,
         for sidecar_path in dict.fromkeys(stale):
             _remove_sidecar(sidecar_path)
         for sidecar_tmp, sidecar_path in pending:
-            os.replace(sidecar_tmp, sidecar_path)
-        os.replace(tmp, path)
+            _replace_with_retry(sidecar_tmp, sidecar_path)
+        for _attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if _attempt >= 5:
+                    raise
+                time.sleep(0.05 * (_attempt + 1))
         _cleanup_temp(marker)
         commit_started = False
     except BaseException:
@@ -1099,26 +1131,96 @@ def read_audio(path):
             "sample_rate": int(stream.sample_rate or 1)}
 
 
+#: A frame this far below its own segment's median level is inside a fade, not at
+#: the exposure the stabiliser should be aiming the chain at. See ``_drift_anchor``.
+DRIFT_ANCHOR_FADE_RATIO = 0.65
+
+
+def _rgb_luma(rgb):
+    """[..., 3] RGB -> [...] Rec.709 相对亮度（避免误把 R 通道当亮度）。"""
+    return 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+
+
+def _drift_anchor(smooth, first_frames):
+    """The level the whole chain gets anchored to, from segment 1 alone.
+
+    Segment 1 is the only shot rendered from the prompt and the reference alone, so
+    it is the one place in a chain that has not yet drifted -- but *where a timeline
+    happens to start* is not the same as *what that shot looks like*. Taking the mean
+    of the opening frames trusts the first couple of seconds to be representative,
+    and a chain that opens on a fade-in or on a held dark frame has no such thing.
+
+    Measured on the 2026-12-21 ``曹贼的性价比v12`` run: segment 1 opened on a fade, its
+    first 24 frames sat at luma 0.247 with warmth (V-U) +0.016 against the same
+    segment's own median 0.310 / +0.037, so every later frame was multiplied down to
+    the clamp (luma gain 0.797..0.886, warmth 0.40..0.75) and the whole second half of
+    the film went grey and cold. The same code on the v9 take -- whose opening frames
+    *were* its median (0.288 vs 0.286) -- produced a flat, harmless curve, which is
+    why the failure looked random instead of structural.
+
+    So the anchor is the **median** of segment 1's smoothed curve, with frames still
+    inside a fade dropped from the estimate. Median handles the common case (a fade
+    covering a minority of the segment); the fade filter handles the case where the
+    fade is most of the opening. Returns ``(anchor, used, dropped)``.
+    """
+    head = smooth[:max(3, min(int(first_frames), int(smooth.shape[0])))]
+    luma = _rgb_luma(head)
+    keep = luma >= float(luma.median()) * DRIFT_ANCHOR_FADE_RATIO
+    if int(keep.sum()) >= 3:
+        return (head[keep].median(dim=0).values, int(keep.sum()),
+                int(head.shape[0] - keep.sum()))
+    return head.median(dim=0).values, int(head.shape[0]), 0
+
+
+def _fade_weight(smooth, anchor, window):
+    """Frames that may be corrected at all: 1.0 outside a fade, 0.0 inside one.
+
+    A fade is authored, not drift. Left alone the gain curve lifts a fade-from-black
+    toward the anchor and the opening dissolve simply disappears (measured on v12's
+    tail: the source's last second sits at luma 0.144, a full-strength gain of 1.25
+    took it to 0.164 -- the clamp is the only reason it was not worse). So the
+    correction is faded out over the fade itself and ramped back in over ``window``
+    frames, which keeps the curve continuous -- no step at the edge of the exemption.
+
+    Only *deep* excursions count as fades: below ``DRIFT_ANCHOR_FADE_RATIO`` of the
+    anchor level. A shot that merely opens a little dark and settles within a second
+    is exactly what the stabiliser exists for, and the two cannot be told apart from
+    the smoothed curve alone. Returns ``(weight, faded_frames)``.
+    """
+    luma = _rgb_luma(smooth)
+    frames = int(luma.shape[0])
+    weight = torch.ones(frames)
+    floor = float(_rgb_luma(anchor)) * DRIFT_ANCHOR_FADE_RATIO
+    if floor <= 0 or frames < 4:
+        return weight, 0
+    head = 0
+    while head < frames and float(luma[head]) < floor:
+        head += 1
+    tail = frames - 1
+    while tail > head and float(luma[tail]) < floor:
+        tail -= 1
+    if head == 0 and tail == frames - 1:
+        return weight, 0
+    ramp = max(2, int(window))
+    if head:
+        weight[:head] = 0.0
+        for k in range(head, min(frames, head + ramp)):
+            weight[k] = (k - head + 1) / float(ramp)
+    if tail < frames - 1:
+        weight[tail + 1:] = 0.0
+        for k in range(max(head + ramp, tail + 1 - ramp), tail + 1):
+            weight[k] = min(float(weight[k]), (tail + 1 - k) / float(ramp))
+    return weight, head + (frames - 1 - tail)
+
+
 def drift_profile(parts, strength, window_seconds=2.0, fps=FPS, clamp=0.25):
-    """Per-frame gains that flatten a chain's slow exposure/colour drift.
+    """Per-frame gains that flatten a chain's slow cross-segment exposure/colour drift.
 
-    A chained take slides away from its own opening -- steadily darker, steadily
-    less saturated -- without any single join showing it. That trend is slow by
-    definition, which is exactly what makes it separable: smooth each channel's
-    per-frame mean over a couple of seconds and what is left is the drift, with
-    gestures, blinks and real lighting flicker averaged out of it.
-
-    The correction is a **gain** per frame per channel, aimed at the smoothed level
-    of the first segment. Gains preserve black, so nothing is lifted into a milky
-    shadow the way an offset would. Because the curve it is built from is smooth,
-    the correction is continuous across the joins by construction -- there is no
-    step at a cut, which is the whole reason to do this on the finished timeline
-    rather than per segment.
-
-    ``clamp`` bounds it. What this cannot tell apart from drift is a shot that is
-    legitimately darker because the light changed, and a real lighting change is
-    large. Bounding the gain means such a change survives, mostly, while
-    accumulated drift -- which is small -- is removed.
+    2026-12-25 重构（段级锚定 + 接缝平滑 + 色彩保真限幅）：
+    旧版用 2 秒滑窗跨过段内硬切逐帧拉平并无约束独立缩放 R/G/B，在 `v18` 首段内部就把
+    明亮的人物特写压出 `[R:0.881, G:0.842, B:0.835]` 增益（单段清晰度 −8.5%、肤色发黄）。
+    新版首段段增益恒为 1.0，后续每段按自身稳健中位电平对齐到首段并限制单通道相对色偏比，
+    再只在段边界做 `window` 宽度的平滑过渡，既消跨段漂移又保留段内镜头光影与肤色通透度。
 
     Returns None when there is nothing to do, so the caller can skip pass two.
     """
@@ -1136,6 +1238,8 @@ def drift_profile(parts, strength, window_seconds=2.0, fps=FPS, clamp=0.25):
     series = torch.cat(means, dim=0)  # [frames, 3]
     if series.shape[0] < 3:
         return None
+    if len(means) == 1:
+        return torch.ones_like(series)
 
     window = max(3, int(round(window_seconds * fps)) | 1)
     padded = torch.cat([series[:1].repeat(window // 2, 1), series,
@@ -1146,15 +1250,51 @@ def drift_profile(parts, strength, window_seconds=2.0, fps=FPS, clamp=0.25):
                                    kernel.view(1, 1, -1)).view(-1)
         for c in range(series.shape[1])], dim=1)
 
-    # The target is the opening's own smoothed level: segment 1 is the only shot
-    # rendered from the prompt and the reference alone, so it is the one place in a
-    # chain that has not yet drifted.
-    target = smooth[:max(3, window // 2)].mean(dim=0)
-    gains = target.view(1, -1) / smooth.clamp_min(1e-4)
-    gains = 1.0 + (gains - 1.0) * float(strength)
+    # The target is segment 1's own level, robustly: see ``_drift_anchor`` for why the
+    # opening frames are not it.
+    seg0_len = int(means[0].shape[0])
+    target, used, dropped = _drift_anchor(smooth, seg0_len)
+    target_luma = _rgb_luma(target).clamp_min(1e-4)
+    chroma_cap = min(0.06, float(clamp) * 0.4)
+
+    raw_gains = torch.ones_like(series)
+    offset = seg0_len
+    for seg_means in means[1:]:
+        seg_len = int(seg_means.shape[0])
+        if seg_len <= 0:
+            continue
+        seg_smooth = smooth[offset:offset + seg_len]
+        seg_med, _, _ = _drift_anchor(seg_smooth, seg_len)
+        raw_g = target / seg_med.clamp_min(1e-4)
+        luma_g = target_luma / _rgb_luma(seg_med).clamp_min(1e-4)
+        chroma_ratio = (raw_g / luma_g.clamp_min(1e-4)).clamp(
+            1.0 - chroma_cap, 1.0 + chroma_cap)
+        raw_gains[offset:offset + seg_len] = (luma_g * chroma_ratio).view(1, -1)
+        offset += seg_len
+
+    # 仅在段边界处做 window 宽度的连续过渡，段内远离接缝处保持平坦不压平镜头反差。
+    pad_g = torch.cat([raw_gains[:1].repeat(window // 2, 1), raw_gains,
+                       raw_gains[-1:].repeat(window // 2, 1)], dim=0)
+    smooth_gains = torch.stack([
+        torch.nn.functional.conv1d(pad_g[:, c].view(1, 1, -1),
+                                   kernel.view(1, 1, -1)).view(-1)
+        for c in range(series.shape[1])], dim=1)
+
+    gains = 1.0 + (smooth_gains - 1.0) * float(strength)
+    demanded = gains
     gains = gains.clamp(1.0 - clamp, 1.0 + clamp)
+    weight, faded = _fade_weight(smooth, target, window)
+    gains = 1.0 + (gains - 1.0) * weight.view(-1, 1)
+    # 顶到钳位 = 链子的真实漂移比 ``clamp`` 允许的还大，画面会留下没修完的台阶。
+    # 这一行以前只有 gain 区间，看不出区间是被钳位剪出来的还是量出来的。
+    clamped = int(((demanded <= 1.0 - clamp) | (demanded >= 1.0 + clamp)).sum())
     log("drift stabiliser: gain %.4f..%.4f across %d frames",
                  float(gains.min()), float(gains.max()), gains.shape[0])
+    log("drift stabiliser: 锚点取第 1 段 luma %.4f / 色温偏移 %+.4f（%d 帧参与%s），"
+        "另有 %d/%d 帧的需求超出 ±%.2f 钳位，%d 帧按淡入淡出豁免不修",
+        float(_rgb_luma(target)), float(target[0] - target[2]), used,
+        "，已排除 %d 帧淡入淡出" % dropped if dropped else "",
+        clamped, gains.shape[0], float(clamp), faded)
     return gains
 
 
@@ -1166,9 +1306,16 @@ class _StreamedFrames:
     Eight 8-second segments at 768x1344 would otherwise be about 12 GB of float32.
     """
 
-    def __init__(self, parts, height, width, gains=None):
+    def __init__(self, parts, height, width, gains=None, chroma_offsets=None):
         self.parts = parts  # [(path, skip_frames)]
         self.gains = gains
+        # P0 · LAB 色度逐段对齐：逐帧 [da, db] 偏移，None = 关闭（零成本）。
+        self.chroma_offsets = chroma_offsets
+        # 每帧一次 LAB 往返，别把 import 放在迭代体里（1161 帧查 1161 次 sys.modules）。
+        self._chroma_apply = None
+        if chroma_offsets is not None:
+            from . import color_align
+            self._chroma_apply = color_align.apply_chroma_offset
         self.total = 0
         self._counts = []
         for path, skip in parts:
@@ -1176,14 +1323,25 @@ class _StreamedFrames:
             self._counts.append(n)
             self.total += n
         self.shape = (self.total, height, width, 3)
+        # 两条逐帧表都按 ``load_clip`` 实际解码出来的帧序数编号，而 ``self.total``
+        # 读的是容器头。FFV1 边车被截短时两者会差几帧 —— 差了就等于整条校正往后
+        # 错位，必须说出来，不能让人以为稳像是按帧对齐的。
+        for _name, _prof in (("亮度稳定", gains),
+                             ("lab 色度对齐", chroma_offsets)):
+            if _prof is not None and int(_prof.shape[0]) != self.total:
+                warn("join: %s 的逐帧表长 %d 与拼接帧数 %d 不一致（有段实际解码的帧数"
+                     "和容器头不一样），校正会从某段起错位。",
+                     _name, int(_prof.shape[0]), self.total)
 
     def __len__(self):
         return self.total
 
     def _apply(self, frame, index):
-        if self.gains is None or index >= self.gains.shape[0]:
-            return frame
-        return (frame * self.gains[index].to(frame.dtype)).clamp(0.0, 1.0)
+        if self.gains is not None and index < self.gains.shape[0]:
+            frame = (frame * self.gains[index].to(frame.dtype)).clamp(0.0, 1.0)
+        if self.chroma_offsets is not None and index < self.chroma_offsets.shape[0]:
+            frame = self._chroma_apply(frame, self.chroma_offsets[index])
+        return frame
 
     def __iter__(self):
         index = 0
@@ -1361,8 +1519,51 @@ def resolve_join_points(parts, fps=FPS):
     return aligned, notes
 
 
+def _seam_times(parts, fps):
+    """Seconds at which each seam lands in the joined timeline.
+
+    Part 0 contributes ``frames - skip`` frames; the seam in front of part *i*
+    sits at the sum of everything before it. ``skip`` is the replay window the
+    join trims off the front of every segment after the first.
+    """
+    out = []
+    at = 0
+    for i, (path, skip) in enumerate(parts):
+        if i:
+            out.append(at / float(fps))
+        try:
+            at += max(0, frame_count(path) - int(skip))
+        except Exception:
+            pass
+    return out
+
+
+def _film_audio_report(parts, audio, total_frames, fps):
+    """Measure the finished film's audio track. Read-only; never fails a join.
+
+    Every other audio check in this package ran on a *segment*. The film is
+    assembled afterwards -- trimmed by frame, re-welded at each seam, mastered
+    as a whole -- so those numbers describe the parts, not the deliverable.
+    A failing probe must never lose a finished render, so every error here is
+    swallowed and reported as "not measured".
+    """
+    if not audio:
+        return None
+    try:
+        return audio_master.film_audio_report(
+            audio["waveform"], audio["sample_rate"],
+            seam_seconds=_seam_times(parts, fps),
+            picture_seconds=(float(total_frames) / float(fps))
+            if total_frames else None)
+    except Exception as exc:
+        warn("成片音轨体检没跑成（%s: %s）—— 成片照常发布",
+             type(exc).__name__, exc)
+        return None
+
+
 def join(parts, out_path, fps=FPS, crf=None, stabilize=0.0,
-         gop=None, bframes=None, preset=None, report=None, codec="h264"):
+         gop=None, bframes=None, preset=None, report=None, codec="h264",
+         lab_align=0.0):
     """Concatenate segments, dropping each one's replayed opening.
 
     ``parts`` is ``[(path, skip_frames), ...]``. Segment N opens on an exact replay
@@ -1372,6 +1573,13 @@ def join(parts, out_path, fps=FPS, crf=None, stabilize=0.0,
 
     ``stabilize`` additionally flattens the chain's slow drift away from its own
     opening; see ``drift_profile``. It costs one extra decoding pass and no GPU.
+
+    ``lab_align`` (P0, default 0 = off) additionally aligns each segment's CIELAB
+    a*/b* chroma to the previous segment's anchor tail; see ``color_align``. It
+    only moves chroma, never L*, so it composes with ``stabilize`` without double
+    correcting brightness -- and it is measured on the *stabilised* frames, which
+    is why ``drift_profile`` runs first. Costs one extra decoding pass (no GPU).
+    Off by default: zero cost and byte-identical output.
 
     ``report`` is an optional dict filled in place with what the join learned, so
     the caller can put it in the run report instead of leaving it in the log:
@@ -1424,11 +1632,39 @@ def join(parts, out_path, fps=FPS, crf=None, stabilize=0.0,
         height, width = int(probe.shape[1]), int(probe.shape[2])
         del probe
 
-    audio = _join_audio(parts, fps)
-    frames = _StreamedFrames(parts, height, width,
-                             gains=drift_profile(parts, stabilize, fps=fps))
+    # 顺序是**先稳像定全局、再按校正后的帧估色度**：drift_profile 的逐通道 RGB gain
+    # 本身就会顺带搬色度，lab 必须看同一批真正要写出去的帧，否则两道校正各修一半、
+    # 在接缝上互相拉扯。两者都不动采样，只多解一遍盘上的段。
+    gains = drift_profile(parts, stabilize, fps=fps)
+    chroma_offsets = None
+    if float(lab_align or 0.0) > 0.0:
+        from . import color_align
+        lab_stats = {}
+        chroma_offsets = color_align.lab_chroma_profile(
+            parts, lab_align, loader=load_clip, gains=gains, stats=lab_stats)
+        note = color_align.lab_align_report(chroma_offsets, lab_stats)
+        if not note:
+            # 开着却什么都没做必须说清楚是哪种情况，不能留一个空串让人自己猜。
+            note = "lab 色度对齐：开着，但没有要搬的偏色（单段链，或各段色度已在阈值内）"
+        log("join: %s" % note)
+        if report is not None:
+            report["lab_align"] = note
 
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    audio = _join_audio(parts, fps)
+    frames = _StreamedFrames(parts, height, width, gains=gains,
+                             chroma_offsets=chroma_offsets)
+    # The film is the only thing that ships, and it is assembled here -- so the
+    # audio checks that ran on the segments say nothing about it. Measure the
+    # joined track once, before the muxer, and put the numbers in the report.
+    audio_report = _film_audio_report(parts, audio, frames.total, fps)
+    if audio_report is not None:
+        note = audio_master.film_audio_note(audio_report)
+        if note:
+            log("%s", note)
+
+    out_parent = os.path.dirname(out_path)
+    if out_parent:
+        os.makedirs(out_parent, exist_ok=True)
     tmp = out_path + ".tmp.mp4"
     # _save_h264 既支持惰性 _StreamedFrames，也支持真 tensor，所以不再需要
     # 先 components 再 save_to 那一层；失败时它自己回落到 ComfyUI 官方路径。
@@ -1440,7 +1676,7 @@ def join(parts, out_path, fps=FPS, crf=None, stabilize=0.0,
     try:
         _save_clip_codec(tmp, frames, audio, fps, crf, codec,
                          gop=gop, bframes=bframes, preset=preset)
-        os.replace(tmp, out_path)
+        _replace_with_retry(tmp, out_path)
     except BaseException:
         _cleanup_temp(tmp)
         raise
@@ -1456,6 +1692,8 @@ def join(parts, out_path, fps=FPS, crf=None, stabilize=0.0,
         report["frames"] = int(frames.total)
         report["width"] = int(width)
         report["height"] = int(height)
+        if audio_report is not None:
+            report["audio"] = audio_report
     return out_path, frames.total
 
 

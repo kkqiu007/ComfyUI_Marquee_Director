@@ -18,12 +18,25 @@ So this checks the graph the way the server will read it:
 1. **Links.** Every link's two ends resolve to a node and a slot that exist, the
    slot types line up, no socket is fed twice, no output index runs off the end.
 2. **Widgets.** The positional array and the named object are compared against
-   the schema *and against each other*.
+   the schema *and against each other*. For node types that are **not** from this
+   pack (core nodes like ``BlockSparseAttention``) there is no local schema, so
+   that same two-copy agreement is checked through the installed
+   ``comfy_cli_slim.workflow_to_api`` converter against ``/object_info``; if the
+   converter or the server is unavailable the tool **says so** instead of passing
+   silently — a silent pass is exactly the shape of the miss this closes.
+
 3. **Sockets.** Every wired input on one of this pack's nodes matches the type
    that node declares.
 4. **Wasted model links.** A model socket the node will not read (its own switch
    is off) still drags the whole file into the commit charge. See
    ``MODEL_WIRING``.
+5. **Reference files still on disk.** Every ``LoadImage`` / ``LoadImageMask``
+   filename is looked up in the ComfyUI input directory (``--input`` /
+   ``COMFY_INPUT_DIR`` / ``<root>/input``, in that order). A sample workflow that
+   bakes in a one-off filename is a sample that fails at validation with
+   ``Invalid image file`` before a single step runs -- that is how the shipped
+   v5/v6 samples were found to be unrunnable on this machine. If the input
+   directory cannot be resolved the check **says so** rather than passing.
 
 ``--fix`` fills missing widget defaults into both copies: into the **named** copy
 by name, and into the positional array at the slot the schema gives that widget
@@ -41,6 +54,10 @@ import sys
 
 WIDGET_TYPES = {"INT", "FLOAT", "STRING", "BOOLEAN", "COMBO"}
 
+#: 只在这些节点的 ``image`` 控件上做"文件还在不在"的核对。别的节点的字符串控件
+#: 长得像文件名但不是输入目录里的图（LoRA 名、模型名），查它们只会误报。
+IMAGE_NODES = {"LoadImage", "LoadImageMask"}
+
 # 本包**以前**注册过、现在已改名的节点 ID。2026-10-10 统一命名时不留别名，
 # 所以旧图里的 ``type`` 会直接变成红色 missing node —— 而更坏的情况是它并不红：
 # 另一个已安装的包 ``Comfyui-MinimaxH3-Ref2VA-Auto-Video`` 恰好也注册这两个 ID，
@@ -52,8 +69,13 @@ WIDGET_TYPES = {"INT", "FLOAT", "STRING", "BOOLEAN", "COMBO"}
 # 旧 ID 才是我们的（旧 Director 图必然整串都用本包）；一张都不剩，就是别人家的
 # 图，闭嘴。
 RETIRED_IDS = {
-    "MinimaxH3SaveJson": "H3StoryboardSave",
-    "MinimaxH3LoadJson": "H3StoryboardLoad",
+    "MinimaxH3SaveJson": "H3StoryboardIO",
+    "MinimaxH3LoadJson": "H3StoryboardIO",
+    "H3StoryboardSave": "H3StoryboardIO",
+    "H3StoryboardLoad": "H3StoryboardIO",
+    "H3SigmaRefine": "H3ChainSettings",
+    "H3VideoShotSplit": "H3Director",
+    "H3Preflight": "H3Director",
 }
 
 # ---------------------------------------------------------------------------
@@ -303,20 +325,49 @@ def load_schemas():
     out = {}
     for cls in classes:
         schema = cls.define_schema()
-        widgets, sockets = [], []
+        widgets, raw_widgets, sockets = [], [], []
         for item in schema.inputs:
             io_type = getattr(item, "io_type", "")
             if io_type in WIDGET_TYPES and not getattr(item, "force_input", False):
-                widgets.append(item)
+                raw_widgets.append(item)
             else:
                 sockets.append(item)
+        # ComfyUI create_input_dict_v1 把 required 排在 optional 之前。
+        req_w = [w for w in raw_widgets if not getattr(w, "optional", False)]
+        opt_w = [w for w in raw_widgets if getattr(w, "optional", False)]
+        widgets = req_w + opt_w
         out[schema.node_id] = {
             "display": schema.display_name,
             "widgets": widgets,
+            "raw_widgets": raw_widgets,
             "sockets": sockets,
             "outputs": list(schema.outputs or []),
         }
     return out
+
+
+def schema_order_problems(schemas):
+    """检查节点 schema 是否存在 required widget 排在 optional widget 之后的倒挂。"""
+    problems = []
+    for node_id in sorted(schemas):
+        info = schemas[node_id]
+        raw = info.get("raw_widgets") or info.get("widgets") or []
+        ordered = info.get("widgets") or []
+        if [w.id for w in raw] == [w.id for w in ordered]:
+            continue
+        seen_opt = None
+        inverted = []
+        for w in raw:
+            if getattr(w, "optional", False):
+                if seen_opt is None:
+                    seen_opt = w.id
+            elif seen_opt is not None:
+                inverted.append("%s(在 optional %s 之后)" % (w.id, seen_opt))
+        problems.append(
+            "schema %s: required widget 排在 optional widget 之后 —— ComfyUI 会把 "
+            "required 提到前面导致 widgets_values 整体错位：%s"
+            % (node_id, "、".join(inverted) or [w.id for w in ordered]))
+    return problems
 
 
 def widget_default(item):
@@ -417,10 +468,11 @@ def check_file(path, schemas, fix=False):
                 ntype = new
         schema = schemas.get(ntype)
         if schema is None:
-            # 别家包的节点：没有 schema 就还原不出槽位序，两副本谁对谁错判不了。
-            # ★ 已知盲区 —— 10 步图 node 59 (BlockSparseAttention) 的命名副本长期
-            #   落后于数组，就是因为这一格直接跳过。宁可不报也不瞎猜（见 README
-            #   v31「校验器的边界」），所以**改过别家包的控件后手工对一遍两副本**。
+            # 别家包的节点：本包的 schema 还原不出槽位序，这里判不了。
+            # ★ 但"两副本互不一致"这一维**不再漏**：`cross_copy_problems()` 借装机自带的
+            #   官方转换器按 /object_info 对账，专补这一格（2026-12-21 实测：v6 对照档
+            #   的 `min_tokens` 数组 1048576 / 命名副本仍是 20000，旧版在这里 continue
+            #   于是整份文件报 ok —— 一份"每步 dense"的对照图可以悄悄跑成稀疏上场）。
             continue
 
         # socket types, matched by name because slot order is not stable
@@ -539,11 +591,161 @@ def check_file(path, schemas, fix=False):
     return problems, fixed
 
 
+def cross_copy_problems(path, pack_types):
+    """**别家包节点**的两副本对账 —— 补 ``check_file`` 里那格 ``continue`` 的盲区。
+
+    ★ 为什么要单独走一条通道（2026-12-21 实测逼出来的）：`check_file` 只认**本包**
+      的 schema，`BlockSparseAttention` 这类核心节点在上面直接 `continue`，于是
+      v6 对照档出现了"数组 1048576 / 命名副本仍是 20000"而校验器报 **ok** ——
+      一份号称 dense 的对照图很可能悄悄跑成稀疏上场。
+
+    不自己推槽位序：装机自带的官方转换器 ``comfy_cli_slim.workflow_to_api`` 已经
+    按 ``/object_info`` 做了这件事（DynamicCombo 的子控件也算得对），而且它**本来就
+    会 warn** 两副本不一致。这里把它的 logger 记录收回来当本工具的发现，
+    只留"别家包节点"那几条（本包节点的同一件事由 schema 路径报，避免重复）。
+
+    ★ 拿不到东西时**必须说话**：转换器不在、服务没起、转换抛异常 —— 都当成一条
+      发现打印出来，绝不静默通过（静默通过正是这次漏判的形状）。
+    """
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    foreign = {str(n["id"]): n.get("type") for n in data.get("nodes", [])
+               if n.get("type") and n.get("type") not in pack_types}
+    if not foreign:
+        return []
+    try:
+        import logging
+        import urllib.parse
+        import urllib.request
+
+        from comfy_cli_slim.workflow_to_api import convert_ui_to_api
+    except Exception as exc:                                     # noqa: BLE001
+        return ["跨副本对账**没跑**：导入 comfy_cli_slim 失败（%s）" % exc]
+
+    base = os.environ.get("COMFY_API", "http://127.0.0.1:8188")
+    obj = {}
+    for t in sorted({v for v in foreign.values()}):
+        quoted = urllib.parse.quote(t, safe="")
+        fetched = False
+        for path_tpl in ("%s/api/object_info/%s", "%s/object_info/%s"):
+            url = path_tpl % (base, quoted)
+            try:
+                with urllib.request.urlopen(url, timeout=20) as r:
+                    obj.update(json.loads(r.read().decode("utf-8")))
+                fetched = True
+                break
+            except Exception:                                    # noqa: BLE001
+                continue
+        if not fetched:
+            return ["跨副本对账**没跑**：拿不到 /api/object_info（%s 未响应？）" % base]
+
+    records = []
+
+    class _Cap(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    logger = logging.getLogger("comfy_cli_slim.workflow_to_api")
+    handler = _Cap(level=logging.WARNING)
+    logger.addHandler(handler)
+    try:
+        convert_ui_to_api(data, obj)
+    except Exception as exc:                                     # noqa: BLE001
+        return ["跨副本对账**没跑完**：转换抛了 %s: %s" % (type(exc).__name__, exc)]
+    finally:
+        logger.removeHandler(handler)
+
+    out = []
+    for msg in records:
+        if "disagrees with widgets_values" not in msg:
+            continue
+        nid = ""
+        head = msg.split()
+        if len(head) >= 2 and head[1].isdigit():
+            nid = head[1]
+        if nid in foreign:
+            out.append("node %s (%s，非本包节点) 两副本不一致 —— %s"
+                       % (nid, foreign.get(nid, "?"), msg))
+    return out
+
+
+def resolve_input_dir(cli_value=None):
+    """参考图存在性检查要在哪个目录里查 —— **拿不准就大声说**，不许静默通过。
+
+    优先级：``--input`` > 环境变量 ``COMFY_INPUT_DIR`` > ``<ComfyUI 根>/input``。
+    本机 Desktop 是用 `--input-directory D:\\input` 起的，所以默认那条**不是**本机真值；
+    查错目录会把"文件其实存在"报成缺失，比不查更糟。
+    """
+    cand = cli_value or os.environ.get("COMFY_INPUT_DIR") or \
+        os.path.join(_comfy_root(), "input")
+    cand = os.path.abspath(cand)
+    return cand, os.path.isdir(cand)
+
+
+def missing_image_problems(path, input_dir, dir_ok):
+    """样例里焊死的 ``LoadImage`` 文件名是否真的还在输入目录里。
+
+    16:5x 实测踩过：v5/v6 的四个 ``LoadImage`` 指向已经不在 `D:\\input` 的图，
+    直接投 `/prompt` 得到的是校验阶段的 ``Invalid image file`` ×4 —— 图**根本跑不起来**。
+    这一条查的就是那种"样例在自己机器上才成立"的焊死路径。
+    """
+    if not dir_ok:
+        return ["查不到输入目录 ``%s``：这一项**没有核对**（用 ``--input`` 或 "
+                "``COMFY_INPUT_DIR`` 指到真值，别信默认推导）" % input_dir]
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):                     # API 格式：{id: {class_type, inputs}}
+        out = []
+        for nid, node in (data or {}).items():
+            if not isinstance(node, dict):
+                continue
+            if str(node.get("class_type", "")).split("/")[-1] not in IMAGE_NODES:
+                continue
+            val = (node.get("inputs") or {}).get("image")
+            out += _one_image_problem(nid, val, input_dir)
+        return out
+    out = []
+    for node in nodes:
+        if str(node.get("type", "")).split("/")[-1] not in IMAGE_NODES:
+            continue
+        named = node.get("widgets_values_named")
+        vals = node.get("widgets_values") or []
+        if isinstance(named, dict) and "image" in named:
+            val = named["image"]
+            if isinstance(vals, list) and vals and isinstance(vals[0], str) \
+                    and vals[0] != val:
+                # 两份副本各说各话时，转换器读的是 named —— 说清读哪份，别让人猜。
+                out.append("节点 %s（%s）两份副本不一致：named=%r vs widgets_values[0]=%r"
+                           "（官方转换器优先读 named，实际生效的是前者）"
+                           % (node.get("id"), node.get("type"), val,
+                              vals[0] if vals else None))
+        else:
+            val = vals[0] if vals and isinstance(vals[0], str) else None
+        out += _one_image_problem(node.get("id"), val, input_dir)
+    return out
+
+
+def _one_image_problem(nid, val, input_dir):
+    if not isinstance(val, str) or not val.strip():
+        return []
+    if val in ("<BILLED>", "<None>", "None"):
+        return []
+    full = os.path.join(input_dir, *str(val).replace("\\", "/").split("/"))
+    if os.path.isfile(full):
+        return []
+    return ["节点 %s 的参考图 ``%s`` **不在输入目录** ``%s`` 里 —— 投 /prompt 会得到"
+            " ``Invalid image file``，这一趟根本跑不起来（换文件名或把图放进目录）"
+            % (nid, val, input_dir)]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("paths", nargs="*", help="workflow JSON(s); default workflows/*.json")
     ap.add_argument("--fix", action="store_true",
                     help="append missing widget defaults to both copies")
+    ap.add_argument("--input", default=None,
+                    help="ComfyUI input directory for the LoadImage existence check")
     args = ap.parse_args()
 
     here = os.path.dirname(os.path.abspath(__file__))
@@ -554,12 +756,25 @@ def main():
     ]
 
     schemas = load_schemas()
-    print("pack nodes: %s\n" % ", ".join(sorted(schemas)))
+    pack_types = set(schemas)
+    print("pack nodes: %s\n" % ", ".join(sorted(pack_types)))
+    input_dir, dir_ok = resolve_input_dir(args.input)
+    print("input dir: %s%s\n" % (input_dir, "" if dir_ok else "   ← **查不到这个目录**"))
 
     bad = 0
+    order_errs = schema_order_problems(schemas)
+    if order_errs:
+        print("== schema order")
+        for line in order_errs:
+            print("   ! %s" % line)
+        print("")
+        bad += len(order_errs)
     for path in paths:
         path = os.path.abspath(path)
         problems, fixed = check_file(path, schemas, fix=args.fix)
+        if not args.fix:
+            problems = list(problems) + cross_copy_problems(path, pack_types)
+            problems += missing_image_problems(path, input_dir, dir_ok)
         print("== %s" % os.path.basename(path))
         for line in problems:
             print("   ! %s" % line)

@@ -525,6 +525,26 @@ def _session_dirs():
     的同一条推导式，**同样是配置派生，不是写死**；``base_path`` 又是
     ``--base-directory`` 或 ComfyUI 安装目录本身。没传 ``--output-directory``
     的实例正好落在这里，所以它能覆盖「裸 CLI 时代」的产物。
+
+    根的推导只有 :func:`_session_dir_candidates` 这一份，这里只做"只扫存在的"
+    这一层过滤 —— 推导写两处必然分叉。
+    """
+    return [root for root in _session_dir_candidates() if os.path.isdir(root)]
+
+
+def _session_dir_candidates():
+    """会话目录根的**候选全集**（不管此刻在不在盘上）。
+
+    ★ 为什么与 :func:`_session_dirs` 分开（2026-12-21）：查找只需要扫**存在**的
+      根，但"会话目录不存在"那条诊断必须报出**打算查**的那些根 —— 恰好在一台
+      还没渲过任何段的新机器上，"存在的根"是空集，于是 ``looked_in`` 报成
+      ``[]``。而 API 契约里那个字段写的就是"**「会话目录不存在」时唯一线索**"
+      —— 它在最需要开口的时候恰好什么都不说（本机实测：输出目录改指
+      ``D:\\output`` 之后，离线测试里它就是空的）。
+
+    查得到查不到照旧由 :func:`_session_dirs` 决定（只扫存在的）；这里只负责
+    "打算查哪儿"这份清单。根的推导只有这一份 —— 推导写两处必然分叉，而分叉
+    出来的分叉正是"会话找不到"这类症状的常见来源。
     """
     try:
         import folder_paths
@@ -540,25 +560,7 @@ def _session_dirs():
                 roots.append(legacy)
     except Exception:
         return []
-    return [root for root in roots if os.path.isdir(root)]
-
-
-def _is_session_dir(path):
-    """这个目录**本身**是不是一个会话目录（而不是包着若干版本的剧本夹）。
-
-    ★ 2026-12-05：判据不再在本模块里抄第二份 —— 直接读
-      ``session.is_session_dir(..., allow_empty=True)``。以前这里"没子目录就当
-      会话"、那里"没产物就不算会话"，两边对**空目录**判得不一样：渲染死在加载
-      模型那一步时目录已经建好、一段都没落盘，于是面板说"这是个会话、0 段"，
-      而清理扫描说"这不是会话" —— 那个空壳永远留在磁盘上。
-
-    ``allow_empty=True`` 是面板该用的口径：刚开始渲、一段都还没落盘的新会话正是
-    这个形态，判成剧本夹的话面板对一个正在渲的会话永远显示不出目录。清理扫描用
-    默认的严格口径（见 ``cleanup.sweep``，它另外单独收空壳）。
-    """
-    from . import session as _sess
-
-    return _sess.is_session_dir(path, allow_empty=True)
+    return roots
 
 
 def _session_name_candidates(name: str):
@@ -673,7 +675,9 @@ def _find_session(name: str):
                 #   面板于是 done=0、缩略图全空，而真实的段就在下一层。
                 #   实测：name='汴京军议_EP002_牵羊' 返回剧本夹本身、
                 #   disk_count=0，而它底下的 EP02v3 里有 3 段。
-                if _is_session_dir(path):
+                from . import session as _sess
+
+                if _sess.is_session_dir(path, allow_empty=True):
                     return os.path.normpath(path)
                 hit = _nested_session(root, cand, match_parent=True)
                 if hit:
@@ -778,22 +782,16 @@ def _view_subfolder(path):
         return os.path.basename(path)
 
 
-def _script_of(session_dir):
-    """会话目录所属的剧本夹名；老单层布局或 helper 不可用时返回 ''。"""
-    try:
-        from . import session as _sess
-
-        return _sess.script_of(session_dir)
-    except Exception:
-        return ""
-
-
 #: manifest 里「这段质检没放过」的判决 → 下发给面板的 ASCII 标记。
-#: 只列**不干净**的三态；``clean`` 与「字段缺失」都是不用吭的（缺字段 = 门控没开
+#: 只列**不干净**的判决（字幕 skipped / exhausted / copy，语音 skipped / mismatch /
+#: exhausted）；``clean`` 与「字段缺失」都是不用吭的（缺字段 = 门控没开
 #: 或这条路径没验过，见 ``subtitle_qc`` / ``dialogue_qc`` 的三态约定）。
 QC_BAD_FLAGS = {
     ("subtitle_qc", "skipped"): "subtitle_skipped",
     ("subtitle_qc", "exhausted"): "subtitle_exhausted",
+    # 2026-12-24 第四态：扫到了、认出来是**本段台词被画进画面**、按
+    # MARQUEE_SUBTITLE_QC_COPY 止损不再重烧 —— 带病交付，必须让面板出声。
+    ("subtitle_qc", "copy"): "subtitle_copy",
     ("dialogue_qc", "skipped"): "dialogue_skipped",
     ("dialogue_qc", "mismatch"): "dialogue_mismatch",
     ("dialogue_qc", "exhausted"): "dialogue_exhausted",
@@ -831,7 +829,12 @@ def _session_state(name: str, planned_segs=None) -> dict:
         return {"ok": False, "error": "会话目录不存在：%s" % name,
                 "error_code": SESSION_NOT_FOUND, "segments": [],
                 # 查过哪些根：面板只按 error_code 分支，这几个路径是给人看的。
-                "debug": {"looked_in": _session_dirs()}}
+                # ★ 报**候选全集**而不是"当前存在的那些"（2026-12-21）：新机器上一个
+                #   会话目录都还没建时，存在的那批根是空集 → 报成 []，而这一栏正是
+                #   「会话目录不存在」时唯一的线索，不能在最需要它开口时沉默。
+                "debug": {"looked_in": _session_dir_candidates()}}
+    from . import session as _sess
+
     manifest = None
     mpath = os.path.join(path, "manifest.json")
     try:
@@ -853,6 +856,10 @@ def _session_state(name: str, planned_segs=None) -> dict:
             continue
         index = int(match.group(1))
         full = os.path.join(path, fn)
+        try:
+            st = os.stat(full)
+        except OSError:
+            continue
         # ★ 面板只吃 index / url / mtime（+ file 给人看）。这里曾经还下发
         #   prompt / speakers / planned_seconds（来自一个按段读
         #   panel.json / storyboard.json）与 seconds（ffprobe 现测）：
@@ -867,8 +874,8 @@ def _session_state(name: str, planned_segs=None) -> dict:
             "file": fn,
             "url": "/view?filename=%s&subfolder=%s&type=output"
                    % (fn, _view_subfolder(path)),
-            "mtime": round(os.path.getmtime(full), 3),
-            "size": os.path.getsize(full),
+            "mtime": round(st.st_mtime, 3),
+            "size": st.st_size,
             # 质检不干净的标记（空列表 = 没有需要人工复核的判决）。列表而不是可选
             # 键：段条目结构不随质检状态变形，前端不用防"这个键今天有没有"。
             "qc": _segment_qc_flags(rec_of.get(index - 1)),
@@ -943,7 +950,7 @@ def _session_state(name: str, planned_segs=None) -> dict:
         "debug": {
             "session": os.path.basename(path),
             # 剧本名（两层布局的上一级夹）；老的单层布局为空字符串。
-            "script": _script_of(path),
+            "script": _sess.script_of(path),
             "dir": path,
             "joined": (os.path.basename(joined)
                        if os.path.exists(joined) else ""),
@@ -1118,7 +1125,14 @@ def _cross_site(request) -> bool:
             host = str(origin).split("://", 1)[-1].split("/", 1)[0].split(":")[0]
         except Exception:
             return True
-    return bool(host) and host.lower() != str(request.host).split(":")[0].lower()
+    if not host:
+        return True
+    raw_req_host = str(request.host or "")
+    if raw_req_host.startswith("["):
+        req_host = raw_req_host[1:].split("]", 1)[0]
+    else:
+        req_host = raw_req_host.split(":", 1)[0]
+    return host.lower() != req_host.lower()
 
 
 def register() -> bool:
@@ -1153,7 +1167,7 @@ def register() -> bool:
         try:
             report = await asyncio.to_thread(pf.collect)
             _preflight_state["data"] = report
-            _preflight_state["stamp"] = now
+            _preflight_state["stamp"] = time.monotonic()
             return web.json_response({"ok": True, "cached": False, "report": report})
         except Exception as exc:
             log("preflight: 体检失败：%s", exc)
@@ -1475,12 +1489,17 @@ def register() -> bool:
             def _row(nid, node, matched_by):
                 ins = node.get("inputs") or {}
                 session_name = str(ins.get("session_name") or "")
+                raw_rep = ins.get("repair_segment")
+                try:
+                    rep_seg = int(raw_rep or 0) if not isinstance(raw_rep, (list, dict)) else 0
+                except (TypeError, ValueError):
+                    rep_seg = 0
                 # 面板只用 node_id（对号）与 repair_segment（"第 N 段在跑"）；
                 # 其余三个是队列里那份输入的快照，排查"点的是断点、跑的是子集"
                 # 时拿它对照 —— 归进 debug，前端不许读。
                 return {
                     "node_id": str(nid),
-                    "repair_segment": int(ins.get("repair_segment") or 0),
+                    "repair_segment": rep_seg,
                     "debug": {"session_name": session_name,
                               "matched_by": matched_by,
                               "resume": bool(ins.get("resume", True)),
@@ -1549,7 +1568,10 @@ def register() -> bool:
                         })
             history = queue.get_history(max_items=max_history) or {}
             for prompt_id, record in history.items():
-                prompt_dict = (record or {}).get("prompt", [None, None, {}])[2]
+                prompt_tuple = (record or {}).get("prompt")
+                prompt_dict = (prompt_tuple[2]
+                               if isinstance(prompt_tuple, (list, tuple)) and len(prompt_tuple) > 2
+                               else {})
                 found = _match(prompt_dict)
                 if not found:
                     continue
@@ -1668,11 +1690,14 @@ def register() -> bool:
         FileResponse/sendfile 会 200 + 空 body，存出来是 0 字节损坏包。"""
         from . import pack as pack_mod
 
-        name = request.query.get("name", "")
-        if pack_mod.PACK_SUFFIX not in name or "/" in name or "\\" in name:
+        name = str(request.query.get("name", "") or "")
+        if (not name or os.path.basename(name) != name or ".." in name
+                or any(ch in name for ch in ('"', "\r", "\n", "\x00"))
+                or not name.endswith(pack_mod.PACK_SUFFIX)):
             return web.Response(status=400, text="Bad pack name.")
-        path = pack_mod._export_root() / name
-        if not path.is_file():
+        root = pack_mod._export_root().resolve()
+        path = (root / name).resolve()
+        if path.parent != root or not path.is_file():
             return web.Response(status=404, text="Pack not found or expired.")
         size = path.stat().st_size
         if size <= 0:

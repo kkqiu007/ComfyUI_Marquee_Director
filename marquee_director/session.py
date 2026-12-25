@@ -17,7 +17,7 @@ them in a session folder is what makes the pack usable:
     <ComfyUI 输出目录>/h3_continuous/<会话名>/              升级前的单层布局
 
 剧本名取 PACK 头部的 Project（或「H3 链路设置」上显式填的「剧本名称」），
-版本名取「会话名」控件；版本名留空时自动 ``r1``/``r2``…，所以同一部剧本每次
+会话名取「会话名」控件（裸 ``vN`` 补成 ``<剧本名>_vN``）；留空时自动取下一号，所以同一部剧本每次
 **全新渲染**（复用关掉）都开一个新文件夹，上一版的产出原封不动还在。
 
 ★ 老的单层目录**原位沿用、不搬**。缓存键算的是内容而不是路径，但段文件躺在
@@ -99,7 +99,7 @@ def is_session_dir(path, allow_empty=False):
     """这个目录本身是一个会话的产出目录吗（而不是「剧本」那层分组夹）？
 
     判据只看产物，不看名字：有 manifest.json、有任一 ``seg_NN.*``、或者有和
-    目录同名的成片，就算。剧本夹里只有 ``r1``/``r2`` 子目录，没有这些文件，
+    目录同名的成片，就算。剧本夹里只有 ``vN`` 子目录，没有这些文件，
     于是不会被误当成会话 —— 一旦误认，清理扫描会把整部剧本的产出当"没成片
     的中间文件"扫掉。
 
@@ -211,10 +211,15 @@ def iter_session_dirs(root=None):
 
 
 def script_of(session_dir, root=None):
-    """会话目录归属的剧本夹名；老的单层布局没有这一层，返回 ''。"""
-    parent = os.path.dirname(os.path.normpath(str(session_dir)))
+    """会话目录归属的剧本名。
+
+    现行一级布局 ``<剧本名>_vN`` 从目录名里剥；老的两层布局取上一层；
+    老的单层、自定义名取不出来，返回 ''。
+    """
+    path = os.path.normpath(str(session_dir))
+    parent = os.path.dirname(path)
     if os.path.normcase(parent) == os.path.normcase(root or store_root()):
-        return ""
+        return split_v_serial(os.path.basename(path))[0]
     return os.path.basename(parent)
 
 
@@ -234,11 +239,7 @@ def is_placeholder_session(name) -> bool:
 
 
 def split_v_serial(name):
-    """``<剧本名>_v5`` → ``(剧本名, 'v5')``；``v5`` → ``('', 'v5')``。
-
-    目录布局仍用 ``v5``（``resolve_session_dir`` 会把前缀剥掉），
-    所以改成统一名字**不会**让现有会话换目录、不会触发全量重渲。
-    """
+    """``<剧本名>_v5`` → ``(剧本名, 'v5')``；``v5`` → ``('', 'v5')``。"""
     text = str(name or "").strip()
     m = _PLAIN_V_RE.match(text)
     if m:
@@ -249,16 +250,37 @@ def split_v_serial(name):
     return "", ""
 
 
-def derive_session_name(script, explicit="", fresh=False):
-    """统一的会话名：**剧本名 + v 序列号**，一处算法、三个调用点共用。
+def _highest_serial(script):
+    """该剧本已有的最大 v 序列号：一级 ``<剧本>_vN`` 与老两层 ``<剧本>/vN`` 都算。"""
+    highest = 0
+    store = store_root()
+    try:
+        flat = os.listdir(store) if os.path.isdir(store) else []
+    except OSError:
+        flat = []
+    for entry in flat:
+        ps, serial = split_v_serial(entry)
+        if serial and ps == script and os.path.isdir(os.path.join(store, entry)):
+            highest = max(highest, int(serial[1:]))
+    legacy = os.path.join(store, script)
+    try:
+        subs = os.listdir(legacy) if os.path.isdir(legacy) else []
+    except OSError:
+        subs = []
+    for sub in subs:
+        m = _PLAIN_V_RE.match(sub) or _V_SERIAL_RE.match(sub)
+        if m and os.path.isdir(os.path.join(legacy, sub)):
+            highest = max(highest, int(m.group("no")))
+    return highest
 
-    规则（优先级从高到低）：
+
+def derive_session_name(script, explicit="", fresh=False):
+    """统一的会话名 = 目录名 = 成片名：**剧本名 + v 序列号**。
 
     1. 用户填了**明确的自定义名**（不是占位、也不是裸 ``vN``）→ 原样 sanitize；
-    2. 用户填的是裸 ``vN``（本机工作流里的 ``v5``）→ ``<剧本名>_vN``；
-       目录仍旧是 ``h3_continuous/<剧本名>/vN/``（见 ``resolve_session_dir`` 的剥前缀）；
-    3. 没填 / 占位（``PROJECT_NAME_FIX3``）→ 扫该剧本已有的 ``vN`` 目录，取下一个号：
-       ``<剧本名>_v(N+1)``；``fresh=True``（复用关掉）永远另开一号。
+    2. 填的是裸 ``vN`` 或 ``<剧本名>_vN`` → ``<剧本名>_vN``；
+    3. 没填 / 占位 → 取该剧本已有的最大序列号接着用，``fresh=True``（复用关掉）
+       永远另开下一号。
 
     ``script`` 为空时退回 ``explicit``（源视频切分 / 手搓 JSON，没处取剧本名）。
     """
@@ -267,95 +289,47 @@ def derive_session_name(script, explicit="", fresh=False):
     explicit_clean = sanitize(raw) if raw else ""
 
     if explicit_clean and not is_placeholder_session(raw):
-        _, serial = split_v_serial(explicit_clean)
+        serial = split_v_serial(explicit_clean)[1]
         if serial:
             return ("%s_%s" % (s, serial)) if s else serial
         return explicit_clean                     # 真·自定义名，尊重用户
 
     if not s:
         return explicit_clean or UNNAMED
-    # 下一个可用的 vN：既认 ``<剧本>/vN``（现行），也认 ``<剧本>/<剧本>_vN``。
-    highest = 0
-    script_dir = os.path.join(store_root(), s)
-    if os.path.isdir(script_dir):
-        try:
-            for sub in os.listdir(script_dir):
-                if not os.path.isdir(os.path.join(script_dir, sub)):
-                    continue
-                m = _PLAIN_V_RE.match(sub) or _V_SERIAL_RE.match(sub)
-                if m and m.group("no"):
-                    highest = max(highest, int(m.group("no")))
-        except OSError:
-            pass
-    # 复用开着就接在最新那一版上（断点续渲）；关掉才另开一号。
-    n = highest + (1 if fresh or highest == 0 else 0)
-    return "%s_v%d" % (s, n)
-
-
-def next_version(script_dir, fresh=False):
-    """剧本目录下下一个该用的版本名。
-
-    ``fresh``（复用关掉）才**另开一页**：``r1`` 渲完了，照同一部剧本再渲一版
-    就落到 ``r2``，上一版一个字节都不动。``fresh=False`` 时接在最新那一版上
-    —— 断点续渲要的就是这个：任何情况下都不能因为版本名换了而整条重渲。
-    """
-    highest = 0
-    if os.path.isdir(script_dir):
-        try:
-            for sub in os.listdir(script_dir):
-                match = re.match(r"^%s(\d+)$" % VERSION_PREFIX, sub)
-                if match and os.path.isdir(os.path.join(script_dir, sub)):
-                    highest = max(highest, int(match.group(1)))
-        except OSError:
-            pass
-    if highest == 0:
-        return "%s1" % VERSION_PREFIX
-    return "%s%d" % (VERSION_PREFIX, highest + (1 if fresh else 0))
+    highest = _highest_serial(s)
+    return "%s_v%d" % (s, highest + 1 if fresh or highest == 0 else highest)
 
 
 def resolve_session_dir(version="", script="", fresh=False):
-    """``(会话名, 剧本名)`` -> ``(目录, 生效的剧本名, 生效的版本名)``。
+    """``(会话名, 剧本名)`` -> ``(目录, 生效的剧本名, 生效的会话名)``。
 
-    三条规矩，按优先级：
+    现行布局只有一级：``h3_continuous/<剧本名>_vN/``，成片 ``<剧本名>_vN.mp4``。
+    老布局**原位沿用、不搬**（搬了等于已渲段全部失效、整条重渲），除非本次
+    明确重开一轮（``fresh``）：
 
-    1. **旧单层目录原位沿用**（除非本次明确重开一轮）。升级前
-       ``h3_continuous/<会话名>/`` 是唯一布局，里面有已渲好的段；把它并进两层
-       布局的话，本轮新段写进新目录、旧段留在旧目录，断点续渲立刻退化成整条
-       重渲。所以旧目录只要有产出，就一直用旧目录。
-    2. **知道剧本名** -> ``h3_continuous/<剧本名>/<版本名>/``。版本名留空（或跟
-       剧本名撞成同一个词）就按 :func:`next_version` 自动取 ``r1``/``r2``…
-    3. **只有会话名**（源视频切分、手搓 JSON，没处取剧本名）-> 维持单层
-       ``h3_continuous/<会话名>/``。
+    1. 老单层 ``h3_continuous/<会话名>/`` 有产出 → 沿用；
+    2. 老两层 ``h3_continuous/<剧本名>/vN/`` 有产出 → 沿用；
+    3. 否则 ``h3_continuous/<derive_session_name(...)>/``。
     """
     v = sanitize(version) if str(version or "").strip() else ""
     s = sanitize(script) if str(script or "").strip() else ""
     store = store_root()
-    # ★ 统一会话名 ``<剧本名>_vN`` 只是**对外显示名**；目录仍用 ``vN``。
-    #   这样把 Chain Settings 从 PROJECT_NAME_FIX3 改成统一名字时，
-    #   h3_continuous/<剧本>/vN/ 原位不动，已渲段全部命中缓存。
     if s and v:
         _ps, _serial = split_v_serial(v)
         if _serial and (_ps == s or not _ps):
             v = _serial
 
+    name = derive_session_name(s, v, fresh)
     if not fresh:
         for cand in (v, s):
-            if not cand:
-                continue
-            legacy = os.path.join(store, cand)
+            if cand and is_session_dir(os.path.join(store, cand)):
+                return os.path.join(store, cand), "", cand
+        serial = split_v_serial(name)[1]
+        if s and serial:
+            legacy = os.path.join(store, s, serial)
             if is_session_dir(legacy):
-                return legacy, "", cand
-
-    if not s and not v:
-        return os.path.join(store, UNNAMED), "", UNNAMED
-    if not s:
-        # 只有会话名（源视频切分、手搓 JSON，剧本名没处取）：维持单层，
-        # 不硬造 ``<会话名>/<会话名>/`` 这种套娃目录。
-        return os.path.join(store, v), "", v
-    if not v or v == s:
-        # 版本没填，或者跟剧本名撞成同一个词 —— 都交给自动版本号。
-        v = next_version(os.path.join(store, s), fresh)
-    return os.path.join(store, s, v), s, v
+                return legacy, s, serial
+    return os.path.join(store, name), (s if split_v_serial(name)[1] else ""), name
 
 
 # 每个 CPU 块最多搬运/转换的元素数。直接 ``cpu().numpy().tobytes()`` 会为整段
@@ -615,6 +589,9 @@ RENDER_PIPELINE_ID = None
 # session.py 不 import engine（避免循环依赖），所以在这里再写一遍。
 SEAM_REDRAW_DEFAULT = 0.10
 
+# 接缝端释放量的默认值，必须与 engine.REPLAY_EXIT_MASK 一致（同上，理由相同）。
+SEAM_RELEASE_DEFAULT = 0.80
+
 
 def payload_ctx(settings):
     """把本模块的摘要后端交给载荷层，免得 ``contracts`` 反向 import 回来成环。"""
@@ -669,6 +646,8 @@ def segment_key(settings, segment, handoff, previous_key):
     # 一旦填了，它改的是参考行进 Transformer 的数值 → 必须进键，否则改了还拿旧片。
     if settings.get("visual_cond_aug") is not None:
         payload["visual_cond_aug"] = round(float(settings["visual_cond_aug"]), 4)
+    if settings.get("audio_cond_aug") is not None:
+        payload["audio_cond_aug"] = round(float(settings["audio_cond_aug"]), 4)
     if "handoff_remask" in settings:
         payload["handoff_remask"] = bool(settings["handoff_remask"])
     # seam_redraw 默认 0.10（== engine.SEAM_MIN_MASK）。**等于默认值时不并入
@@ -679,6 +658,12 @@ def segment_key(settings, segment, handoff, previous_key):
         seam = settings.get("seam_min_mask")          # 旧名兼容
     if seam is not None and abs(float(seam) - SEAM_REDRAW_DEFAULT) > 1e-6:
         payload["seam_redraw"] = round(float(seam), 4)
+    # 接缝端释放量：与 seam_redraw 同一条规矩 —— **等于默认值时不并入 payload**。
+    # 控件是 2026-12-21 才加的，H3ChainSettings 现在总是传出这个键；无条件并入会让
+    # 所有既有会话的段 2..N 全部重渲。真的调过才进键、才触发重渲。
+    release = settings.get("seam_release")
+    if release is not None and abs(float(release) - SEAM_RELEASE_DEFAULT) > 1e-6:
+        payload["seam_release"] = round(float(release), 4)
     # TeaCache 阈值（H3 链路设置）：**等于 0（默认=关）时不并入** ——
     # H3ChainSettings 现在总是传出这个键，无条件并入会让所有既有会话的段
     # 全量重渲。开了之后改阈值会正确触发重渲：它改变成片本身（被跳过的
@@ -698,8 +683,20 @@ def segment_key(settings, segment, handoff, previous_key):
     # import 本模块。逐字节等价由 tests/test_segment_key_golden.py 钉住。
     ctx = payload_ctx(settings)
     refine = from_wire(Refine, settings.get("refine"))
-    if refine is not None and refine.sigmas is not None:
-        payload["refine"] = cache_view(refine, ctx)
+    has_upscale = (
+        refine is not None
+        and refine.latent_upscale_model is not None
+        and int(refine.upscale_width or 0) > 0
+        and int(refine.upscale_height or 0) > 0
+    )
+    if refine is not None and (refine.sigmas is not None or has_upscale):
+        ref_payload = cache_view(refine, ctx) if refine.sigmas is not None else {}
+        if has_upscale:
+            ref_payload["upscale"] = {
+                "model": model_digest(refine.latent_upscale_model),
+                "size": [int(refine.upscale_width), int(refine.upscale_height)],
+            }
+        payload["refine"] = ref_payload
     # 脸部修复（H3 脸部修复）：与 refine 同一条规则 —— 只在接了且给了噪声表时
     # 才并入。它改的是本段解码后的像素（贴回的人脸特写），段间锚点仍来自未修的
     # latent，所以**不会**连带影响下一段；改修脸参数只需要本段重渲。
@@ -822,7 +819,7 @@ class Session:
 
         两层布局以后，光凭"会话名"三个字推不出目录 —— 还差剧本名那一层。
         chain 里既然已经带了 ``dir``，就照它来，不再重新解析一遍：重算的每一次
-        机会都是一次分叉（渲染写 ``<剧本>/r2``、读档去 ``<剧本>/r1``）。
+        机会都是一次分叉（渲染写 ``<剧本>_v2``、读档去 ``<剧本>_v1``）。
         """
         self = cls.__new__(cls)
         self.dir = os.path.normpath(str(path))

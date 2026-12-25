@@ -264,9 +264,50 @@ class ClassifyModeNote(unittest.TestCase):
         self.assertEqual(
             mode_note('[{"slot":1,"kind":"角色","name":"王总"}]'), "")
 
+    def test_counts_rows_not_distinct_mode_names(self):
+        """2026-12-24 现场：8 行 mode=auto，槽 5–8 的 kind 空着 → 该报「4 行」并点名槽位。
+
+        旧写法把 ``unresolved`` 做成 mode 名的去重集合再取长度，无论几行没填都只报
+        「1 行」—— 数量说错，且用户不知道是哪几个槽。
+        """
+        live = "[" + ",".join(
+            '{"slot":%d,"kind":"%s","name":"x","mode":"auto"}' % (i, "人物")
+            if i <= 4 else
+            '{"slot":%d,"kind":"","name":"","mode":"auto"}' % i
+            for i in range(1, 9)) + "]"
+        note = mode_note(live)
+        self.assertIn("4 行", note)
+        self.assertNotIn("1 行", note)
+        for slot in ("5", "6", "7", "8"):
+            self.assertIn(slot, note)
+        # 多种 mode 名仍然要各自列出来，但行数照数
+        multi = ('[{"slot":1,"kind":"","mode":"auto"},'
+                 '{"slot":2,"kind":"","mode":"guess"},'
+                 '{"slot":3,"kind":"","mode":"auto"}]')
+        note = mode_note(multi)
+        self.assertIn("3 行", note)
+        self.assertIn("auto", note)
+        self.assertIn("guess", note)
+
     def test_empty_mode_stays_silent(self):
         self.assertEqual(
             mode_note('[{"slot":1,"kind":"","name":"","mode":""}]'), "")
+
+    def test_unwired_slots_are_ignored_when_wired_slots_given(self):
+        live = "[" + ",".join(
+            '{"slot":%d,"kind":"%s","name":"x","mode":"auto"}' % (i, "人物")
+            if i <= 4 else
+            '{"slot":%d,"kind":"","name":"","mode":"auto"}' % i
+            for i in range(1, 9)) + "]"
+        self.assertEqual(
+            mode_note(live, wired_slots={1: "a", 2: "b", 3: "c", 4: "d"}), "")
+        partial = ('[{"slot":1,"kind":"人物","name":"x","mode":"auto"},'
+                   '{"slot":2,"kind":"","name":"","mode":"auto"},'
+                   '{"slot":5,"kind":"","name":"","mode":"auto"}]')
+        note = mode_note(partial, wired_slots={1: "a", 2: "b"})
+        self.assertIn("1 行", note)
+        self.assertIn("2", note)
+        self.assertNotIn("5", note)
 
     def test_garbage_and_empty_stay_silent(self):
         self.assertEqual(mode_note(""), "")

@@ -61,6 +61,7 @@ import json
 import math
 import os
 import re
+import shutil
 import time
 
 import numpy as np
@@ -121,7 +122,7 @@ from .storyboard import (
     session_name as _storyboard_session_name,
 )
 
-CATEGORY = "ComfyUI_Marquee_Director"
+CATEGORY = "ComfyUI_Marquee_Director/1 · 核心流程"
 
 H3Settings = io.Custom("H3_SETTINGS")
 H3Chain = io.Custom("H3_CHAIN")
@@ -178,6 +179,15 @@ def _load_pack_info(raw, asset, settings):
 _ASPECT_RE = re.compile(r"(\d{1,2})\s*[:：xX*]\s*(\d{1,2})")
 
 
+def _orient_label(ratio):
+    """画幅读法：>1.05 记横屏、<0.95 记竖屏，其余算近方。"""
+    if ratio > 1.05:
+        return "横屏"
+    if ratio < 0.95:
+        return "竖屏"
+    return "近方"
+
+
 def _canvas_note(info, settings):
     """PACK 声明的画幅 vs H3 链路设置 的画布，不一致就说一句。
 
@@ -214,11 +224,21 @@ def _canvas_note(info, settings):
     else:
         knob = "要改画幅请改 PACK 剧本头部的 Aspect 行；要改画布请改「H3 链路设置」" \
                "的 width/height。"
+    # 横竖屏必须按实测数字算：2026-12-24 现场 16:9（1.778）对 864×480（1.800），
+    # 两边都是横屏，旧文案却写死"画布按竖屏出像素" —— 与本包"只报实测事实"的口径冲突。
+    pack_orient, canvas_orient = _orient_label(want), _orient_label(got)
+    if pack_orient == canvas_orient:
+        clash = ("两边同为%s，差的是比例本身（%.3f 对 %.3f，差 %.1f%%）—— "
+                 "模型按 PACK 那行的口径构图，像素按画布出。"
+                 % (pack_orient, want, got, abs(got - want) / want * 100.0))
+    else:
+        clash = ("模型按%s构图、画布按%s出像素，两边都拿不到自己那一份。"
+                 % (pack_orient, canvas_orient))
     return ("PACK 画幅 %s（%.3f）与画布 %d×%d（%.3f）不一致 —— "
             "成片会是后者，而 PACK 头部那行「Aspect / 画幅」是**照原文喂给模型**的，"
-            "模型按横屏构图、画布按竖屏出像素，两边都拿不到自己那一份。"
+            "%s"
             "二选一改：改画幅文字以匹配成片，或改画布以匹配画幅。%s"
-            % (aspect, want, width, height, got, knob))
+            % (aspect, want, width, height, got, clash, knob))
 
 
 def _aspect_label(ratio):
@@ -379,7 +399,7 @@ def _pool_labels(slots, ref_classify):
     return ref_images_mod.slot_labels(slots, ref_classify)
 
 
-def _ref_classify_mode_note(ref_classify):
+def _ref_classify_mode_note(ref_classify, wired_slots=None):
     """``ref_classify`` 里的 ``mode`` 字段是**空实现** —— 用了就要说出来。
 
     ★ 2026-12-04 实测：正在渲的工作流把八行都写成
@@ -410,20 +430,34 @@ def _ref_classify_mode_note(ref_classify):
     #   后端 slot_labels 只读 kind —— 那些行其实**已经生效**，再报"mode 不生效"
     #   是前后端口径不一致造成的假警告，用户按提示去手填反而把自动结果改坏。
     #   只有 mode 非空**且 kind 仍空**才是真没生效（老工作流 / 前端没跑过自动识别）。
-    unresolved = sorted({
-        str(row.get("mode") or "").strip().lower()
-        for row in rows
-        if isinstance(row, dict)
-        and str(row.get("mode") or "").strip()
-        and not str(row.get("kind") or "").strip()
-    })
-    if not unresolved:
+    # ★ 计数要数**行**，不是数去重后的 mode 名：8 行里 4 行没填 kind 时旧写法只报
+    #   「1 行」（2026-12-24 现场），把该补的槽位数量说少了一大截。
+    active = ({str(k).strip() for k in wired_slots}
+              if wired_slots is not None else None)
+    pending = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if not str(row.get("mode") or "").strip():
+            continue
+        if str(row.get("kind") or "").strip():
+            continue
+        slot_str = str(row.get("slot")).strip()
+        if active is not None and slot_str not in ("", "None") and slot_str not in active:
+            continue
+        pending.append(row)
+    if not pending:
         return ""
-    return ("参考图分类的 mode=%s 有 %d 行**不生效**（这些行的 kind 是空的）："
+    unresolved = sorted({str(row.get("mode") or "").strip().lower()
+                         for row in pending})
+    slots = sorted({str(row.get("slot")).strip() for row in pending
+                    if str(row.get("slot")).strip() not in ("", "None")})
+    where = ("槽 " + "、".join(slots) if slots else "这些行的 kind 是空的")
+    return ("参考图分类的 mode=%s 有 %d 行**不生效**（%s）："
             "本包只认 kind / name，不会根据 mode 自动识别哪张是人物、哪张是场景。"
             "请在「参考图分类」里直接给这些行填 kind 与 name；"
             "角色/场景对不对得上由开工检查另报。"
-            % ("、".join(unresolved), len(unresolved)))
+            % ("、".join(unresolved), len(pending), where))
 
 
 def _check_ref_slots(info, shots, slots, warnings):
@@ -493,6 +527,125 @@ def _check_ref_slots(info, shots, slots, warnings):
     return info
 
 
+_SPARSE_CALLBACK_KEY = "block_sparse_attention"
+
+
+def _sparse_patch_of(model):
+    """摸出 ``BlockSparseAttention`` 挂在模型上的那个 patch —— **只读**，摸不到返回 ``None``。
+
+    核心不暴露读数口：patch 只存在于两个回调 lambda 的闭包里
+    （comfy_extras/nodes_sparse_attention.py:464-467 ``add_callback_with_key``）。
+    所以这里从 ``ON_CLEANUP`` 的回调闭包 cell 里按**属性组合**认它（duck-typing，
+    不 import 那个模块、不比对类名），认不出就安静。
+
+    ★ 为什么要读它：本机 2026-12-21 15:30 那一趟，用户以为在跑「退回 Sol-Attn」的
+      工作流，报错栈却是 Spark 独有的 ``_group_rows → torch.linalg.eigh``
+      （cusolver 失败）—— 白烧一趟重启。稀疏方法**不在 Director 的面板上**，
+      它挂在图里另一个节点上，所以开工前唯一能确定"实际生效的是哪种"的办法
+      就是读这个 patch。
+    """
+    try:
+        callbacks = model.get_callbacks("on_cleanup", _SPARSE_CALLBACK_KEY)
+    except Exception:
+        return None
+    for fn in callbacks or []:
+        for cell in getattr(fn, "__closure__", None) or ():
+            try:
+                obj = cell.cell_contents
+            except Exception:
+                continue
+            if (hasattr(obj, "spark_attn") and hasattr(obj, "vsa")
+                    and hasattr(obj, "min_tokens")):
+                return obj
+    return None
+
+
+def sparse_method_note(model):
+    """开工检查里的一行：这次真正挂上的稀疏注意力是哪种、参数是什么。
+
+    ★ 判据来自 ``BlockSparseAttention.execute`` 的映射（nodes_sparse_attention.py:561-574）：
+      ``vsa`` 看 ``vsa`` 位、``spark-attn`` 看 ``spark_attn`` 位、剩下
+      ``topk_ratio == 0`` 的是 sol-attn，非 0 的是 sla。没有别的组合。
+    """
+    patch = _sparse_patch_of(model)
+    if patch is None:
+        return ""
+    if getattr(patch, "vsa", False):
+        name = "vsa"
+    elif getattr(patch, "spark_attn", False):
+        name = "spark-attn"
+    elif not float(getattr(patch, "topk_ratio", 0.0) or 0.0):
+        name = "sol-attn"
+    else:
+        name = "sla"
+    knobs = []
+    if name == "sol-attn":
+        knobs.append("tau=%s" % getattr(patch, "tau", "?"))
+    else:
+        # ★ 只有 sol-attn 读 tau。其余三种走 keep_percent，而 execute 那句是
+        #   ``tau=selection.get("tau", 1.3)`` —— 非 sol 时这个属性根本不在选项里，
+        #   照原样打印会把核心的**默认值**报成本机设过（15:54 实测：图里 keep_percent
+        #   是 20，日志却打出 tau=1.3）。换算回 keep_percent 才能和面板逐字对得上。
+        ratio = getattr(patch, "topk_ratio", None)
+        try:
+            knobs.append("keep_percent=%g" % (float(ratio) * 100.0))
+        except (TypeError, ValueError):
+            knobs.append("keep_percent=%s" % ratio)
+    if name in ("sol-attn", "sla"):
+        # 控件说明原话：extra_tokens "Used by sol-attn and sla; ignored by
+        # spark-attn and vsa" —— 对 spark/vsa 报它同样是假读数。
+        knobs.append("extra_tokens=%s" % getattr(patch, "extra_tokens", "?"))
+    sink_mode = getattr(patch, "sink_conditioning", None)
+    if sink_mode:
+        knobs.append("sink=%s" % sink_mode)
+    dense_blocks = getattr(patch, "dense_blocks", None)
+    if dense_blocks:
+        try:
+            knobs.append("dense_blocks=%d" % len(dense_blocks))
+        except TypeError:
+            pass
+    min_tokens_val = getattr(patch, "min_tokens", "?")
+    knobs.append("min_tokens=%s" % min_tokens_val)
+    line = ("⚠ 图里挂的稀疏注意力实际是 **%s**：%s 窗口 sigma %s→%s。"
+            "Director 面板上看不见这一项，它由图里的 BlockSparseAttention 节点决定。" % (
+                name, " ".join(knobs),
+                getattr(patch, "sigma_start", "?"), getattr(patch, "sigma_end", "?")))
+    if name == "spark-attn":
+        line += (" ★ 本机在它自己的 key 相似度分组（comfy_kitchen ``_group_rows`` → "
+                 "``torch.linalg.eigh`` → cusolver）上崩过两趟（14:52 / 15:30）。")
+    is_dense_control = False
+    try:
+        if int(getattr(patch, "min_tokens", 0) or 0) >= (1 << 20):
+            line += " ★ min_tokens 已拉到上限 ⇒ 本次每步都走 dense（这是对照档）。"
+            is_dense_control = True
+    except (TypeError, ValueError):
+        pass
+    if (name in ("sol-attn", "sla") and sink_mode == "exact_kv_and_rows"
+            and not is_dense_control):
+        line += (" 提示：多参考图场景可在 v0.50 BlockSparseAttention 中将 "
+                 "sink_conditioning 改为 text_and_audio（文本/音频保持精确，参考图随视频走稀疏以提速）。")
+    try:
+        dm = model.get_model_object("diffusion_model")
+    except Exception:
+        dm = None
+    if dm is not None:
+        blocks = getattr(dm, "blocks", None)
+        if blocks:
+            try:
+                first_attn = getattr(blocks[0], "attn", None)
+                has_gate = getattr(first_attn, "to_gate_compress", None) is not None
+                if name == "vsa" and not has_gate:
+                    line += " ★ 当前权重未带 VSA 粗分支（to_gate_compress=None）。"
+                elif name != "vsa" and has_gate:
+                    line += " 提示：当前权重带 to_gate_compress，支持原生 vsa。"
+            except Exception:
+                pass
+        pdd_steps = getattr(getattr(dm, "final_layer", None), "pdd_steps", None)
+        if isinstance(pdd_steps, int) and not isinstance(pdd_steps, bool) and pdd_steps > 1:
+            line += " PDD=%d 步蒸馏头。" % pdd_steps
+    return line
+
+
 def _emit_start_warnings(info, warnings):
     """关键配置异常必须在采样前进入日志；最终报告在异常退出时根本到不了用户。
 
@@ -504,6 +657,22 @@ def _emit_start_warnings(info, warnings):
         note = "⚠ " + canvas
         if note not in warnings:
             warnings.append(note)
+    # ★ 先报"本进程第几次执行"：崩在采样里时，"新进程的第一个 job"与"同进程后面的
+    #   job"是两种完全不同的现场。17:08 实测踩过这个坑 —— 与 dense 那趟只差
+    #   min_tokens 的稀疏对照死在第 1 步的 dense 窗口里，而它已经是本进程第二个
+    #   job，于是这趟既不能给稀疏定罪、也不能给它洗清。计数挂在函数属性上：
+    #   本函数被离线测试按 AST 抠出来单独执行，模块级常量它拿不到。
+    import os as _os
+    import time as _time
+    pid = _os.getpid()
+    stamp = getattr(_emit_start_warnings, "_proc", None)
+    if not stamp or stamp[0] != pid:
+        stamp = [pid, 0, _time.strftime("%H:%M:%S")]
+    stamp[1] += 1
+    _emit_start_warnings._proc = stamp
+    log("开工检查：本进程第 %d 次执行（pid %d，包在 %s 第一次看到这个进程）"
+        "—— 判崩溃归因时，第 1 次与第 N 次不是同一种现场。",
+        stamp[1], pid, stamp[2])
     for note in warnings[:20]:
         log("开工检查：%s", note)
 
@@ -637,18 +806,14 @@ def _node_id(cls):
 
 
 def _phase_text(cls, text) -> None:
-    """Push a human-readable status line onto the node in the UI."""
-    node_id = _node_id(cls)
-    if not node_id or not text:
-        return
-    try:
-        from server import PromptServer
+    """No-op: H3Director has its own M3 status bar fed by h3.director.progress.
 
-        srv = PromptServer.instance
-        if srv is not None:
-            srv.send_progress_text(str(text), node_id)
-    except Exception:                                            # pragma: no cover
-        pass
+    Calling PromptServer.send_progress_text() makes ComfyUI v0.50 Vue nodes
+    mount a dynamic ``$$node-text-preview`` (WidgetTextPreview) overlay that
+    stacks directly over the storyboard video preview. Keep the helper symbol
+    for callers/tests while suppressing the duplicate overlay.
+    """
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -890,6 +1055,82 @@ def _repair_reseed(settings, index):
     return (base * 1103515245 + 12345) % (1 << 63)
 
 
+def _resolve_ref_image_size(own_mode, settings):
+    """消除「导演节点数字预设 + H3 链路设置=match」的静默抵消。
+
+    只针对这一种**确定无风险**的组合出手：导演节点已经把参考图长边封顶在
+    数字预设（512/768/1024/1536 ≤ 2048）上，核心再按 match（画布面积、只降不升）
+    压一次只会把用户的显式选择完全抵消；此时把传给核心的 ``ref_image_size``
+    提升为 ``max``，核心那一次缩放（2048 短边、只降不升）便不再二次压缩。
+
+    * ``own_mode == match`` 或两边一致：原样返回，缓存键与行为逐比特不变。
+    * ``own_mode == max`` + ``chain == match``：刻意**不**静默放大到 2048 短边
+      （8 GB 显卡可能突然 OOM），继续交给 ``_ref_size_conflict_note`` 告警。
+    """
+    chain_raw = str((settings or {}).get("ref_image_size") or "").strip()
+    own_raw = str(own_mode or "").strip()
+    if not chain_raw or not own_raw:
+        return settings, ""
+    chain = _ref_mode_text(chain_raw)
+    own = _ref_mode_text(own_raw)
+    numeric = [opt.lower() for opt in REF_SIZE_OPTIONS
+               if opt not in (REF_SIZE_MATCH, REF_SIZE_MAX)]
+    if own in numeric and chain == REF_SIZE_MATCH:
+        updated = dict(settings, ref_image_size=REF_SIZE_MAX)
+        note = ("参考图尺寸已自动放行：导演节点=%s、「H3 链路设置」=%s，已将传给核心的 "
+                "ref_image_size 自动升为 max（2048 短边、只降不升），避免导演节点预缩后的"
+                "参考图被核心二次压回画布面积。无需再手动改「H3 链路设置」。"
+                % (own, chain))
+        return updated, note
+    return settings, ""
+
+
+def _backup_joined_film(out_path):
+    """局部重渲前备份既有成片，避免修复/单段对照把原成片静默覆盖丢失。
+
+    返回备份路径；没有旧文件或备份失败返回 ``""``（不阻断拼接）。
+    命名 ``<stem>.prev-YYYYMMDD_HHMMSS[_N]<ext>``，已登记进 ``cleanup._is_prev_film``。
+    """
+    if not out_path or not os.path.isfile(out_path):
+        return ""
+    try:
+        if os.path.getsize(out_path) <= 0:
+            return ""
+        stem, ext = os.path.splitext(out_path)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        cand = "%s.prev-%s%s" % (stem, stamp, ext)
+        n = 2
+        while os.path.exists(cand) and n < 1000:
+            cand = "%s.prev-%s_%d%s" % (stem, stamp, n, ext)
+            n += 1
+        shutil.copy2(out_path, cand)
+        return cand
+    except OSError as exc:
+        log("director: 局部重渲备份原成片失败（%s）—— 继续拼接", exc)
+        return ""
+
+
+def _validate_run_segments_syntax(text):
+    """校验 ``run_segments`` 语法（不依赖总段数），非法时返回错误文案。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if not tokens:
+        return "run_segments（选择渲染段）：格式无效 %r —— 请留空或写成如 \"1,3,5-7\"。" % text
+    for tok in tokens:
+        if "-" in tok:
+            parts = tok.split("-", 1)
+            a_s, b_s = parts[0].strip(), parts[1].strip()
+            if not (a_s.isdigit() and b_s.isdigit() and int(a_s) >= 1 and int(b_s) >= 1):
+                return ("run_segments（选择渲染段）：区间 %r 无效 —— 需为正整数区间，"
+                        "如 \"1,3,5-7\"。" % tok)
+        elif not (tok.isdigit() and int(tok) >= 1):
+            return ("run_segments（选择渲染段）：段号 %r 无效 —— 需为正整数或区间，"
+                    "如 \"1,3,5-7\"。" % tok)
+    return None
+
+
 def _ref_size_conflict_note(own_mode, settings):
     """两个同名「参考图尺寸」控件打架时的那句告警；一致 / 缺一边就返回空串。
 
@@ -906,17 +1147,59 @@ def _ref_size_conflict_note(own_mode, settings):
 
     仓库工作流两边都是 match，上游没接时 ``settings`` 里也没有这个键，两种情况都返回
     空串：既有工作流升级后行为逐比特不变。
+
+    ★ 2026-12-21 修正第二档的文案。原来只有"导演节点=match"与"导演节点≠match"两支，
+      于是**数字预设**（512/768/1024/1536）也被当成了"导演节点不预缩"那一支 ——
+      那一句是假的：``_ref_edge_limit`` 对数字预设是**长边封顶**，它预缩了。后果是
+      告警把 1024 说成"实际效果等同 max"，还建议"把「H3 链路设置」也改成 1024" ——
+      链路设置那个控件只有 match / max 两档，**照着改不了**。
+      真实行为（对着核心 ``nodes_minimax_h3.py:318-325`` 与本机 2048×1280 四视图、
+      画布 768×448 实算）：
+
+        导演节点      链路设置   进模型的尺寸
+        match         match      736×448
+        1024          match      736×448      ← 预设被完全抵消
+        1024          max        1024×640     ← 预设生效
+        max           match      736×448      ← 实际等同 match
+        max           max        2048×1280
+
+      所以现在按三支写：**数字预设 + 链路设置=max 是没有冲突的**（核心那一档是
+      2048 短边、只降不升，导演节点压完它就不再动），不报。
     """
-    chain = str((settings or {}).get("ref_image_size") or "").strip()
-    own = str(own_mode or "").strip()
-    if not chain or not own or chain.lower() == own.lower():
+    chain_raw = str((settings or {}).get("ref_image_size") or "").strip()
+    own_raw = str(own_mode or "").strip()
+    # ★ 「缺一边」要按**原值**判，不能用归一化后的值：``_ref_mode_text(None)`` 回落到
+    #   "match"（那是"读不出合法预设"的兜底），而"没接上游"必须与"确实是 match"
+    #   分开 —— 前者不报，后者要报。
+    if not chain_raw or not own_raw:
         return ""
-    if own.lower() == REF_SIZE_MATCH:
+    chain = _ref_mode_text(chain_raw)
+    own = _ref_mode_text(own_raw)
+    if chain == own:
+        return ""
+    numeric = [opt.lower() for opt in REF_SIZE_OPTIONS
+               if opt not in (REF_SIZE_MATCH, REF_SIZE_MAX)]
+    if own == REF_SIZE_MATCH:
         return ("参考图尺寸不一致：导演节点=%s、「H3 链路设置」=%s —— 实际生效的是"
                 "**%s**。导演节点会先把参考图长边压到画布长边，核心那一缩只降不升，"
                 "链路设置上的 %s 救不回来。要真的用 %s，把**导演节点**上的"
                 "「参考图尺寸」也改成 %s（代价是显存与时间）。"
                 % (own, chain, own, chain, chain, chain))
+    if own in numeric:
+        # 导演节点预缩到长边上限；核心只降不升 —— 链路设置=max 时核心那一次缩放
+        # 根本不会动（2048 短边 > 导演压完的尺寸），预设如实生效，**没有冲突**，
+        # 不报。链路设置=match 才会把它按画布面积再压一次（实测等于 match，
+        # 预设被完全抵消），那一档才要说话。
+        if chain == REF_SIZE_MAX:
+            return ""
+        return ("参考图尺寸不一致：导演节点=%s、「H3 链路设置」=%s —— 导演节点已经把"
+                "参考图长边压到 %s，但核心按 %s 又按画布面积压了一次（**只降不升**），"
+                "实测 2048×1280 的四视图在画布 768×448 下两种写法都落到 **736×448**，"
+                "预设被完全抵消。要真的用 %s，把**「H3 链路设置」**上的「参考图尺寸」"
+                "改成 **max** —— 核心那一档是 2048 短边、同样只降不升，导演节点压完"
+                "它就不再动了。"
+                % (own, chain, own, chain, own))
+    # own == max：导演节点不预缩，核心那一档说了算。
     return ("参考图尺寸不一致：导演节点=%s、「H3 链路设置」=%s —— 导演节点不预缩，"
             "但核心会按链路设置的 %s 把参考图压到画布面积，实际效果等同 %s，"
             "多花的显存与时间换不来细节。要真的用 %s，把**「H3 链路设置」**上的"
@@ -1642,6 +1925,163 @@ def _ref_role_notes(raw_slots, info, labels=None):
     return notes
 
 
+# 「参考图分类」的 ``kind`` 是作者手填或前端 ``autoKind`` 写的自由文本。词表跟
+# 前端 ``KIND_WORDS`` 同语义但不是同一个集合（v15 实测的工作流里写的是「人物」，
+# 前端现在产出的规范值是「角色」），所以只做归类、不比对全等；认不出来的当没填。
+_REF_KIND_PERSON = ("角色", "人物", "主角", "主人公", "演员", "肖像",
+                    "character", "person", "portrait", "subject", "cast", "actor")
+_REF_KIND_SCENE = ("场景", "背景", "环境", "布景", "空镜",
+                   "scene", "background", "environment", "location", "interior",
+                   "exterior")
+_REF_KIND_PROP = ("道具", "物品", "物件", "产品",
+                  "prop", "object", "item", "product")
+
+
+def _ref_kind_class(kind_text):
+    """``kind`` 文本 → ``"person" / "scene" / "prop" / ""``（认不出→空，不猜）。
+
+    英文按**词边界**匹配，否则 ``"man"`` 命中 ``"human"``、``"set"`` 命中
+    ``"settings"``；中文没有词边界，短标签直接走子串。跟前端 ``compileMatcher``
+    是同一个坑，所以用同一套语义。
+    """
+    import re
+    text = str(kind_text or "").strip().lower()
+    if not text:
+        return ""
+    for cls, words in (("person", _REF_KIND_PERSON),
+                       ("scene", _REF_KIND_SCENE),
+                       ("prop", _REF_KIND_PROP)):
+        for word in words:
+            if word.isascii():
+                if re.search(r"(^|[^a-z0-9])%s(s|es)?($|[^a-z0-9])" % word, text):
+                    return cls
+            elif word in text:
+                return cls
+    return ""
+
+
+def _ref_classify_role_notes(ref_classify, info, raw_slots=None, labels=None):
+    """作者的两份输入互相对账：「参考图分类」的 ``kind`` vs 剧本的 ``<Picture N>``。
+
+    ★ 为什么 :func:`_ref_role_notes` 挡不住这一类（2026-12-24，v15 正在渲的图）：
+      那个函数只遍历 ``role.get("scene")`` 为真的槽，判据是**那一槽接进来的图**
+      是不是白底 —— 也就是只查「剧本说是场景，图却是白底人物照」这一个方向，
+      而且只在图真的对不上时才报。v15 的实际状态是剧本写 ``<Picture 3>`` = Subject 3
+      人物、``<Picture 4>`` = 卧室场景，而「参考图分类」填的是 slot3=「场景·古卧室」、
+      slot4=「人物·Subject 3」—— 两份输入正好互换，但槽 4 的图量出来纯色背景占比
+      极低（它确实是场景图），旧判据在它自己那一侧找不到矛盾，另一侧（作者手填的
+      kind）压根没进比较，于是**一条都不报**。
+
+      这条补的就是「剧本与分类表互相矛盾」—— 它跟接没接对图无关，图接对了也照样
+      该报，因为矛盾本身说明其中一份是旧的。
+
+    ★ 说清楚后果的边界（别夸大）：``ref_classify`` 的 ``kind`` / ``name`` 只拼进显示
+      标签（``ref_images.slot_labels`` 里 ``"·".join((kind, name))``），**不进提示词**，
+      模型看到的仍然只有剧本。所以这条是元数据自相矛盾、会让作者在面板与报告里
+      看到标错的角色，不是「成片会变糊」那一类。文案只报三份实测值，判谁的锅留给作者。
+
+    只在**两边都明确声明、且归一化之后确实互斥**（人物 ↔ 场景）时才报；任一边空着、
+    词不认识、剧本没声明这一槽，一律返回空列表 —— 既有工作流的报告与日志逐字节不变。
+    道具 ↔ 人物**不报**：一张「服装/道具」参考被剧本认领给某个 Subject 是正常写法。
+    """
+    roles = {}
+    try:
+        raw = (info or {}).get("ref_roles")
+        if isinstance(raw, dict):
+            roles = raw
+    except AttributeError:
+        return []
+    if not roles:
+        return []
+
+    try:
+        import json
+        rows = json.loads(str(ref_classify or "").strip() or "null")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(rows, list):
+        return []
+
+    kinds = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            slot = int(row.get("slot"))
+        except (TypeError, ValueError):
+            continue
+        cls = _ref_kind_class(row.get("kind"))
+        text = str(row.get("kind") or "").strip()
+        if cls and text:
+            kinds[slot] = (cls, text)
+    if not kinds:
+        return []
+
+    measured = {}
+    for slot, tensor in (raw_slots or {}).items():
+        frac = _white_background_fraction(tensor)
+        if frac is not None:
+            measured[int(slot)] = frac
+
+    def _label(slot):
+        if isinstance(labels, dict) and labels.get(slot):
+            return str(labels[slot])
+        try:
+            return ref_images_mod.slot_label(slot)
+        except Exception:                                # noqa: BLE001
+            return "图片%s" % slot
+
+    def _role_of(slot):
+        role = roles.get(str(slot), roles.get(slot))
+        if not isinstance(role, dict):
+            return ""
+        if role.get("scene"):
+            return "scene"
+        return "person" if role.get("subject") else ""
+
+    script_scene = sorted(s for s in kinds if _role_of(s) == "scene")
+    classify_scene = sorted(s for s, (c, _) in kinds.items() if c == "scene")
+
+    notes = []
+    for slot in sorted(kinds):
+        cls, kind_text = kinds[slot]
+        declared = _role_of(slot)
+        if declared not in ("person", "scene") or cls not in ("person", "scene"):
+            continue
+        if declared == cls:
+            continue
+        side = {"person": "人物", "scene": "场景"}[declared]
+        filled = {"person": "人物", "scene": "场景"}[cls]
+        # 实测统计量只作旁证：白底占比高确实是定妆照/多视图板的特征，量不出来或落在
+        # 中间带就不写这一段，绝不拿"看不见"当证据，也不替作者判定哪一份是旧的。
+        frac = measured.get(slot)
+        proof = ""
+        if frac is not None:
+            if frac >= _WHITE_BG_SCENE_LIMIT:
+                looks = "白底人物图/多视图定妆照的特征"
+                agrees = "「参考图分类」" if cls == "person" else "剧本"
+            elif frac < _WHITE_BG_SCENE_LIMIT / 4.0:
+                looks = "几乎整幅都是画面，更像场景图"
+                agrees = "剧本" if declared == "scene" else "「参考图分类」"
+            else:
+                agrees = ""
+            if agrees:
+                proof = " 实测%s的纯色背景占 %.0f%% —— %s，与%s那侧一致。" % (
+                    _label(slot), 100.0 * frac, looks, agrees)
+        swap = ""
+        if len(script_scene) == 1 and len(classify_scene) == 1 and script_scene != classify_scene:
+            swap = (" 「参考图分类」把**场景**标在%s，剧本的**场景**声明在%s ——"
+                    " 这两行看着像整组填反了。" % (
+                        _label(classify_scene[0]), _label(script_scene[0])))
+        notes.append(
+            "参考图自相矛盾：剧本声明 <Picture %d> 是**%s**参考，「参考图分类」却把%s"
+            "填成「%s」。两份输入不可能同时成立，说明其中一份是旧的：剧本会原样进"
+            "提示词（模型只认这一份），分类表只决定面板与报告上的标注（不进提示词）。"
+            "请核对后改成一致 —— 接线错了就换 LoadImage 的槽位，标注错了就改「参考图分类」。%s%s"
+            % (slot, side, _label(slot), filled, proof, swap))
+    return notes
+
+
 def _colour_authority_notes(plans, labels, info, raw_slots=None, settings=None):
     """剧本把整镜的「光 / 色」交给了某张参考图 → 每镜报一条（**只报，不改**）。
 
@@ -2001,9 +2441,39 @@ def _seam_block(notes):
     return lines
 
 
-# ---------------------------------------------------------------------------
-# Images / timelines
-# ---------------------------------------------------------------------------
+def _audio_block(report):
+    """成片音轨体检 → 报告里的几行。量不到就返回空（不出空表）。
+
+    ★ 只列**测到的数**，不写结论：接缝两侧的内容本来就几乎不相关（实测互相关
+      −0.16 ~ +0.01），所以一个电平台阶是母带造成的还是下一镜本身更小声，
+      这份数据分不出来。
+    """
+    if not isinstance(report, dict) or not report:
+        return []
+    lines = ["", "── 成片音轨 ──────────────────────────────────────"]
+    lufs = report.get("lufs")
+    lines.append("  整片    %s LUFS    真峰 %s dBTP    削顶 %s 样本"
+                 % ("%.1f" % lufs if lufs == lufs else "?",
+                    "%+.1f" % report["true_peak_dbtp"]
+                    if report.get("true_peak_dbtp") == report.get("true_peak_dbtp")
+                    else "?",
+                    report.get("clipped_samples") or 0))
+    delta = report.get("av_delta_ms")
+    if delta is not None:
+        lines.append("  音画    音轨比画面长 %+.0f ms" % float(delta))
+    seams = [s for s in (report.get("seams") or []) if isinstance(s, dict)]
+    if seams:
+        lines.append("  接缝    位置        电平台阶    零区宽度    样本跳变/全片 p99.9")
+        for seam in seams:
+            step = seam.get("level_step_db")
+            ratio = seam.get("jump_ratio")
+            lines.append("          %8.3fs    %9s    %9s    %13s"
+                         % (float(seam.get("at_s") or 0.0),
+                            ("%+.1f dB" % step) if step is not None else "-",
+                            ("%.1f ms" % seam["zero_gap_ms"])
+                            if seam.get("zero_gap_ms") is not None else "-",
+                            ("%.1fx" % ratio) if ratio is not None else "-"))
+    return lines
 def _pil_to_tensor(img):
     arr = np.asarray(img).astype(np.float32) / 255.0
     return torch.from_numpy(arr)[None]
@@ -2033,7 +2503,8 @@ def _timeline_image(session_dir, records, thumb_width=160, gap=10,
                     show_status=True, show_duration=True):
     """Build the same strip the old H3SegmentTimeline node produced, inline."""
     existing = [r for r in records
-                if os.path.exists(os.path.join(session_dir, r["file"]))]
+                if isinstance(r, dict) and r.get("file")
+                and os.path.exists(os.path.join(session_dir, r["file"]))]
     if not existing:
         return _blank("暂无完成片段")
 
@@ -2071,8 +2542,7 @@ def _timeline_image(session_dir, records, thumb_width=160, gap=10,
     if show_status:
         canvas.paste(Image.new("RGB", (total_width, status_h), color=(35, 45, 60)),
                      (0, 0))
-        done = sum(1 for r in existing
-                   if os.path.exists(os.path.join(session_dir, r["file"])))
+        done = len(existing)
         draw.text((10, 8),
                   "已完成 %d 段 · 待渲染 %d 段" % (done, max(0, len(records) - done)),
                   fill=(140, 220, 160), font=_font(12))
@@ -2375,7 +2845,10 @@ def _export_segments(chain, label=""):
 
     written = 0
     for index, record in enumerate(chain["segments"]):
-        src = os.path.join(chain["dir"], record["file"])
+        fn = record.get("file") if isinstance(record, dict) else None
+        if not fn:
+            continue
+        src = os.path.join(chain["dir"], fn)
         if not os.path.exists(src):
             continue
         try:
@@ -2900,7 +3373,9 @@ class H3DirectorNode(io.ComfyNode):
                 "before it is decoded, and the handoff tail is cut from that "
                 "refined result — so the next segment anchors on refined frames "
                 "and no quality step lands at a join. Unwired (or wired without "
-                "a sigma schedule) one sample per segment, exactly as before."
+                "a sigma schedule) one sample per segment, exactly as before.\n\n"
+                "内置源视频自动切分（`source=源视频自动切分`）；只调 CRF/AV1/"
+                "稳像/导出时优先使用独立的「H3Export」接 `chain`，避免重跑本节点。"
             ),
             hidden=[io.Hidden.unique_id],
             inputs=[
@@ -2926,8 +3401,8 @@ class H3DirectorNode(io.ComfyNode):
                             "（项目 / 模式 / 总时长 / 段数 / 画幅），"
                             "并把 PACK 声明的画幅和 H3 链路设置 的画布对账。"),
                 io.Video.Input(
-                    "video", display_name="源视频", optional=True,
-                    tooltip="「源视频自动切分」模式下使用。留空则用 video_path。"),
+                    "video", display_name="源视频", optional=True, advanced=True,
+                    tooltip="「源视频自动切分」兼容模式下使用。新工作流建议改用独立节点「H3 源视频切分」。"),
                 io.String.Input(
                     "global_prompt", display_name="全局提示词", default="",
                     multiline=True, optional=True,
@@ -2935,9 +3410,8 @@ class H3DirectorNode(io.ComfyNode):
                             "非空时覆盖 JSON 自带的 global_prompt。"),
                 io.String.Input(
                     "prompt_lines", display_name="分镜提示词（一行一个）",
-                    default="", multiline=True, optional=True,
-                    tooltip="仅「源视频自动切分」生效：一行对应一个镜头。"
-                            "行数不够时用缺省提示词顶上。"),
+                    default="", multiline=True, optional=True, advanced=True,
+                    tooltip="仅「源视频自动切分」兼容模式生效：一行对应一个镜头。新工作流建议改用独立节点「H3 源视频切分」。"),
                 io.Combo.Input(
                     "sensitivity", display_name="切点灵敏度",
                     options=["low", "medium", "high"], default="medium",
@@ -2994,7 +3468,7 @@ class H3DirectorNode(io.ComfyNode):
                             "（例如 40GB 内存）务必设 0 —— 实测会在重载时 100% CPU 空转卡死。"
                             "设为 0 时每段仍做 gc / 死槽清理 / 清显存，只是不丢权重。"),
                 io.Float.Input(
-                    "crf", default=10.0, min=0.0, max=51.0, step=1.0, optional=True,
+                    "crf", default=10.0, min=0.0, max=63.0, step=1.0, optional=True,
                     advanced=True,
                     tooltip="拼接成片的质量；0=无损，越低越大。\n\n"
                             "默认 10（与段缓存同档）：成片只经过这一次必要的编码，"
@@ -3356,6 +3830,46 @@ class H3DirectorNode(io.ComfyNode):
                     return "最短镜头（%s 秒）不能大于最长镜头（%s 秒）。" % (lo, hi)
             except (TypeError, ValueError):
                 pass
+        # ── P0 排队前拦截：只拦确定错的输入，连线给 None 时一律放行 ────────
+        raw_w, raw_h = kwargs.get("width"), kwargs.get("height")
+        axes = {}
+        for label, raw in (("输出宽度", raw_w), ("输出高度", raw_h)):
+            if raw is None or (isinstance(raw, str) and not raw.strip()):
+                continue
+            try:
+                val = int(raw)
+            except (TypeError, ValueError):
+                return "%s必须是整数（0 = 跟随上游）。" % label
+            if val < 0:
+                return "%s不能为负数（当前 %d）。" % (label, val)
+            axes[label] = val
+        if len(axes) == 2 and (bool(axes["输出宽度"]) != bool(axes["输出高度"])):
+            return ("输出宽度与高度要么都填正数，要么都留 0（跟随上游），"
+                    "当前 width=%d, height=%d。" % (axes["输出宽度"], axes["输出高度"]))
+        for key, label in (("repair_segment", "单段修复段号"),
+                           ("max_shots", "最多渲染分镜")):
+            raw = kwargs.get(key)
+            if raw is None or (isinstance(raw, str) and not raw.strip()):
+                continue
+            try:
+                val = int(raw)
+            except (TypeError, ValueError):
+                return "%s必须是整数（当前 %r）。" % (label, raw)
+            if val < 0:
+                return "%s不能为负数（当前 %d）。" % (label, val)
+        raw_handoff = kwargs.get("handoff_seconds")
+        if raw_handoff is not None and not (isinstance(raw_handoff, str) and not raw_handoff.strip()):
+            try:
+                hv = float(raw_handoff)
+            except (TypeError, ValueError):
+                return "回放衔接（秒）必须是数字（当前 %r）。" % raw_handoff
+            if hv < 0.0:
+                return "回放衔接（秒）不能为负数（当前 %s）。" % raw_handoff
+        raw_run = kwargs.get("run_segments")
+        if raw_run is not None and str(raw_run).strip():
+            run_err = _validate_run_segments_syntax(raw_run)
+            if run_err:
+                return run_err
         return True
 
     @classmethod
@@ -3495,7 +4009,7 @@ class H3DirectorNode(io.ComfyNode):
             sess_name, script=script_name or _declared_script,
             fresh=not bool(resume))
         settings = dict(settings, session_name=_sess_eff,
-                        script_name=_script_eff)
+                        script_name=_script_eff, _ref_vae_cache={})
         # 无损段缓存开关：从控件并进 settings，由渲染/修复节点在每次 save_clip 时读。
         # ★ **故意不进** session.segment_key 的 payload（见 frames_cache.enabled_for）：
         #   这个开关不改变一段的**内容**，只改变它落盘的精度。并进 payload 会让所有
@@ -3507,27 +4021,30 @@ class H3DirectorNode(io.ComfyNode):
         if ref_anchor is not None:
             settings = dict(settings, visual_cond_aug=ref_anchor)
         session_name_note = ""
-        # 分歧的双方是「Chain Settings 上写的」和「本轮真正拿到的那个名字」。
-        # 自动版本号（r1/r2…）属于布局细节，不算分歧 —— 拿它去比会每次误报。
-        _declared = session_mod.derive_session_name(
-            script_name or _declared_script, _declared_session)
-        _wanted = session_mod.sanitize(sess_name) if str(sess_name).strip() else ""
-        # ``v5`` 与 ``剧本名_v5`` 是同一个会话（目录都剥回 vN）；链路上写的
-        # 是占位名时也按 PACK 的来。面板会在解析后自动把统一名字同步到
-        # Chain Settings，所以正常流里两边逐字相同。
-        if _declared and _wanted and _declared != _wanted:
-            session_name_note = (
-                "会话名不一致：H3 链路设置 写的是「%s」，本次实际使用「%s」"
-                "（取自 PACK 头部 Project / 分镜 JSON 的 session_name）。"
-                "面板解析后会自动把统一名字「<剧本名>_vN」同步到链路设置。"
-                % (_declared_session, _wanted))
-            log("%s", session_name_note)
+        # 仅当「H3 链路设置」显式填写了非占位会话名时才做一致性对账；
+        # 留空或占位（如 auto / PROJECT_NAME_FIX3）交由 PACK 自动推导，不误报不一致。
+        if (_declared_session
+                and not session_mod.is_placeholder_session(_declared_session)):
+            _declared = session_mod.derive_session_name(
+                script_name or _declared_script, _declared_session)
+            _wanted = session_mod.sanitize(sess_name) if str(sess_name).strip() else ""
+            if _declared and _wanted and _declared != _wanted:
+                session_name_note = (
+                    "会话名不一致：H3 链路设置 写的是「%s」，本次实际使用「%s」"
+                    "（取自 PACK 头部 Project / 分镜 JSON 的 session_name）。"
+                    "面板解析后会自动把统一名字「<剧本名>_vN」同步到链路设置。"
+                    % (_declared_session, _wanted))
+                log("%s", session_name_note)
         # 二采精修（外接 H3 二采精修）。只在**接了并且给了噪声表**时才并进
         # settings —— 不并的话 segment_key 的 payload 与旧版字节一致，既有会话
         # 不会因为多了这个功能而全量重渲；并了之后改任何二采参数都会正确重渲。
         # 二采发生在每段一采之后、解码之前，所以段间锚点与成片同源（见
         # engine.render_segment）——接缝不会出现画质跳变。
-        if isinstance(refine, dict) and refine.get("sigmas") is not None:
+        if isinstance(refine, dict) and (
+                refine.get("sigmas") is not None
+                or (refine.get("latent_upscale_model") is not None
+                    and int(refine.get("upscale_width") or 0) > 0
+                    and int(refine.get("upscale_height") or 0) > 0)):
             settings = dict(settings, refine=refine)
         # 同 refine 的规则：只在「真的接了且给了 sigmas」时才并进 settings。
         # 没接 / 接了没给噪声表 -> settings 里没有 face_refine 这个键，
@@ -3568,6 +4085,10 @@ class H3DirectorNode(io.ComfyNode):
                 "mp4 再编 10-bit AV1，**10-bit 的暗部收益被段缓存那一代量化吃掉了**。"
                 "把「段缓存像素」设成 ffv1（额外写一份无损边车；不进 segment_key，"
                 "不会让已渲好的段重渲，但只对本次真重渲的段生效）才吃得到。")
+        settings, _ref_auto_note = _resolve_ref_image_size(ref_image_size, settings)
+        if _ref_auto_note:
+            warnings.append(_ref_auto_note)
+            log("%s", _ref_auto_note)
         _ref_conflict = _ref_size_conflict_note(ref_image_size, settings)
         if _ref_conflict:
             warnings.append(_ref_conflict)
@@ -3628,13 +4149,17 @@ class H3DirectorNode(io.ComfyNode):
         if canvas_range_note:
             warnings.append(canvas_range_note)
         pool_labels = _pool_labels(raw_slots, ref_classify)
-        _mode_note = _ref_classify_mode_note(ref_classify)
+        _mode_note = _ref_classify_mode_note(ref_classify, raw_slots)
         if _mode_note:
             warnings.append(_mode_note)
         # ★ 剧本声明的 <Picture N> 角色 ↔ 实际接进来的图（2026-12-04 实测槽 3/4
         #   接反）。必须放在 ``_prepare_ref_images`` **之前**：那张图一旦被预缩放，
         #   统计量就跟着变了；这里要的是用户接进来的**原图**。
         warnings.extend(_ref_role_notes(raw_slots, info, labels=pool_labels))
+        # ★ 剧本 vs「参考图分类」的 kind 双向对账（2026-12-24 v15：两份输入正好互换，
+        #   上面那条一个都没报——它只看图，不看作者填的 kind）。同样只报不改。
+        warnings.extend(_ref_classify_role_notes(
+            ref_classify, info, raw_slots=raw_slots, labels=pool_labels))
         # ★ 剧本把整镜的「光 / 色」交给了某张参考图（2026-12-12 实测：人物肤色被
         #   场景色带走）。同样只报不改 —— 改剧本是作者的事，节点不替作者创作。
         warnings.extend(_colour_authority_notes(
@@ -3664,6 +4189,11 @@ class H3DirectorNode(io.ComfyNode):
 
         # 参考图对账：提示词要 N 张、实际接了几张，差一张就会有人物换脸。
         info = _check_ref_slots(info, shots, raw_slots, warnings)
+        # 稀疏方法读的是模型 patcher 上的回调，不看面板 —— 面板上根本没有这一项。
+        sparse_note = sparse_method_note((settings or {}).get("model"))
+        if sparse_note:
+            warnings.append(sparse_note)
+        info["sparse_note"] = sparse_note
         _emit_start_warnings(info, warnings)
 
         # ★ 段数账一律按 ``len(plans)`` 算，不按 ``len(shots)``：12-11 拆段让两者不等，
@@ -3721,6 +4251,15 @@ class H3DirectorNode(io.ComfyNode):
             if recovered:
                 log("resume: %s 磁盘上发现 %d 段 manifest 未记录的已完成分镜，本次直接复用",
                     sess.name, recovered)
+                # ★ 2026-12-24：补齐结果当场落盘。以前只留在局部变量里，而循环里
+                #   每段的 execute_prepared 都重新 ``sess.load()`` —— 读回的仍是旧
+                #   manifest（缺这些记录），于是每一段都再 reconcile 一次、把同一批
+                #   已补齐的段再 OCR 一遍。12-24 现场同一批扫了 8 遍（每遍 ~90 s），
+                #   渲染前干等 11 分钟、GPU 全程 P8/3W。写盘后节点侧 load() 直接
+                #   看到补齐记录（含 OCR 判决），不再重扫。
+                sess.save(manifest.get("segments") or [],
+                          extra={k: v for k, v in manifest.items()
+                                 if k not in ("version", "session", "segments")})
         # 用磁盘上真实存在的「从 seg_01 起连续」的段数，而不是 manifest 的
         # 记录条数。两者会不一致：manifest 有记录但文件被删、或文件在但记录
         # 没补上。用记录条数会让面板的「已渲 X/Y」显示成磁盘上并不存在的数。
@@ -3934,10 +4473,20 @@ class H3DirectorNode(io.ComfyNode):
         # 二采进报告：它改变的是成片本身，报告里不说就等于让用户去猜画质从哪来。
         if isinstance(settings.get("refine"), dict):
             _ref = settings["refine"]
-            header.append("二采   %d 遍 · %s · %s"
-                          % (int(_ref.get("passes") or 1),
-                             "跟随一采模型" if _ref.get("model") is None else "二采模型",
-                             _ref.get("seed_mode") or "跟随一采"))
+            _up_note = ""
+            if (_ref.get("latent_upscale_model") is not None
+                    and int(_ref.get("upscale_width") or 0) > 0
+                    and int(_ref.get("upscale_height") or 0) > 0):
+                _up_note = " · 放大 %dx%d" % (
+                    int(_ref["upscale_width"]), int(_ref["upscale_height"]))
+            if _ref.get("sigmas") is not None:
+                header.append("二采   %d 遍 · %s · %s%s"
+                              % (int(_ref.get("passes") or 1),
+                                 "跟随一采模型" if _ref.get("model") is None else "二采模型",
+                                 _ref.get("seed_mode") or "跟随一采",
+                                 _up_note))
+            elif _up_note:
+                header.append("二采   仅 3D 潜空间放大%s" % _up_note)
         # 修脸同样进报告：它改的是成片像素，而且「检测到脸才修」—— 报告里不说，
         # 用户看到一部分段被修了、一部分没修，只会以为是 bug。
         if isinstance(settings.get("face_refine"), dict):
@@ -4067,6 +4616,9 @@ class H3DirectorNode(io.ComfyNode):
                 session=sess_name)
             pbar.update(index + 1)
 
+        if isinstance(settings.get("_ref_vae_cache"), dict):
+            settings["_ref_vae_cache"].clear()
+
         # 链尾释放：unload_every>0 时，整条链渲完无条件卸一次模型。
         # 这一条是旧行为的保留项 —— 以前每段都卸，末段自然也卸，而末段之后紧接着
         # 就是拼接 / 编码，显存留给它更稳。unload_every=0（从不卸载）时连这里也不卸。
@@ -4100,6 +4652,18 @@ class H3DirectorNode(io.ComfyNode):
             # 与 Session.joined_path 是同一条公式的两份副本 —— 布局一改就要记得
             # 改两处，漏一处的后果是拼片写到会话目录外面去。
             out_path = sess.joined_path()
+            # ★ P0 保护：局部重渲（只重渲部分段）且旧成片已存在时，先备份原成片
+            #   再写新成片，避免像 Run A 那样重刷第 1 段就把原交付成片永久覆盖。
+            #   备份文件命名符合 cleanup._is_prev_film 白名单，不会被巡检清理掉。
+            if repair_indices is not None and len(repair_indices) < total:
+                _bak = _backup_joined_film(out_path)
+                if _bak:
+                    _bak_name = os.path.basename(_bak)
+                    _segs_str = ",".join(str(i + 1) for i in repair_indices)
+                    _bak_msg = ("局部重渲（第 %s 段 / 共 %d 段）：原成片已备份至 %s"
+                                % (_segs_str, total, _bak_name))
+                    log("director: %s", _bak_msg)
+                    header.append("保护   %s" % _bak_msg)
             # join_report：把拼接测到的每道接缝差异带回来，进报告（见 _seam_block）。
             # 以前 join 只在日志里写一行，成片里哪一道接缝跳了没人说得清。
             join_report = {}
@@ -4122,6 +4686,9 @@ class H3DirectorNode(io.ComfyNode):
             # 接缝表进报告。header 是列表，_format_report 在后面才消费它，
             # 所以在拼接点追加是安全的（成片尺寸/帧数也只有这时候才知道）。
             header.extend(_seam_block(join_report.get("seams")))
+            # 成片音轨体检（2026-12-21）：段级检查量的是段，成片是拼接之后才有的
+            # 东西 —— 它的电平与接缝从来没被量过。这一块把那一次测量列进报告。
+            header.extend(_audio_block(join_report.get("audio")))
             # ★ 2026-12-08：修复时钉了纯画面结尾锚的段，它的下一段开头回放的是
             #   **被替换掉的那一版**的声音（实测 v2 seg_01：声音相关 -0.061，画面
             #   PSNR 20.29 dB，而其余各段是 0.73~0.99 / 45.7~46.7 dB）。这条接缝
@@ -4192,7 +4759,7 @@ class H3DirectorNode(io.ComfyNode):
                 idx = int(r.get("index", -1))
             except (TypeError, ValueError):
                 continue
-            if start_index <= idx < start_index + total and \
+            if start_index <= idx < start_index + total and r.get("file") and \
                     os.path.exists(os.path.join(chain_dir, r["file"])):
                 done += 1
         progress = "已渲染 %d / %d 段，会话：%s" % (done, total, sess.name)

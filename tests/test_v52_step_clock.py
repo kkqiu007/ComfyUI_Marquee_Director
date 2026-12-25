@@ -145,7 +145,13 @@ class ClockTests(unittest.TestCase):
         self.assertIsNotNone(line)
         self.assertIn("倍", line)
         self.assertIn("剩下 17 步", line)
-        self.assertIn("页面文件", line)
+        # 2026-12-24：这里原先钉的是「权重在物理内存与页面文件之间来回搬」。本机
+        # 计数器证伪了那句：Pages Input/sec ≈ 0、Pages Output = 0，而进程私有
+        # 27–29 GB 对驻留只有 2.7–2.9 GB —— 内存是被**钉住**（pinned host buffer），
+        # 不是被换出换回来。断言改钉现在这句实测读数，并反向钉住那句假话不许回来。
+        self.assertIn("此刻实测", line)
+        self.assertIn("pinned", line)
+        self.assertNotIn("页面文件", line)
         self.assertIsNone(S.verdict(st), "一次渲染只许 ⚠ 一次")
 
     def test_7_note_always_reports_numbers(self):
@@ -239,13 +245,13 @@ class SingleCalibreTests(unittest.TestCase):
         t[0] = 44.0
         step()
         self.assertEqual(state.tokens, 54549, "视频 token 量错了：%d" % state.tokens)
-        self.assertTrue(any("成本" in line and "换页门槛" in line for line in heard),
+        self.assertTrue(any("成本" in line and "陡增门槛" in line for line in heard),
                         "首个慢步开始前必须报出换页估算：%r" % (heard,))
         t[0] = 100.0
         step()
         joined = "\n".join(heard)
         self.assertIn("成本", joined)
-        self.assertIn("换页门槛", joined, "54 549 token 是实测炸过的那一档，必须点名：%r" % (heard,))
+        self.assertIn("陡增门槛", joined, "54 549 token 是实测炸过的那一档，必须点名：%r" % (heard,))
 
     def test_15_a_stubborn_shape_never_breaks_sampling(self):
         """拿不到形状（None、怪对象）时不许牵连采样，也不许报错。"""

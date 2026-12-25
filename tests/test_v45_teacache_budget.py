@@ -33,6 +33,9 @@ import torch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+# 低噪补步那条用例要跑真节点函数，``sigma_refine`` 顶层 import ``comfy_api``，
+# 所以 ComfyUI 根目录也得在路径上（与 tests/run_all.py 注入的 PYTHONPATH 同口径）。
+sys.path.insert(0, os.path.dirname(os.path.dirname(ROOT)))
 
 _spec = importlib.util.spec_from_file_location(
     "tc_budget", os.path.join(ROOT, "marquee_director", "teacache.py"))
@@ -47,6 +50,8 @@ def _load_sampler_note():
     engine.py 顶层 import 依赖 ComfyUI，这里只把被测的两个 def 搬出来，
     ``teacache_mod`` 注入**真模块** —— 桩会把这条 ⚠ 替成"永不触发"，
     那正是本用例要验的东西本身。
+
+    返回整个命名空间：``_sampler_label`` 的读数也要被测（低噪补步那条）。
     """
     path = os.path.join(ROOT, "marquee_director", "engine.py")
     with open(path, encoding="utf-8") as fh:
@@ -60,7 +65,7 @@ def _load_sampler_note():
     exec(compile(ast.fix_missing_locations(
         ast.Module(body=[defs[n] for n in wanted], type_ignores=[])),
         path, "exec"), ns)
-    return ns["_sampler_risk_note"]
+    return ns
 
 
 class ReuseBoundTests(unittest.TestCase):
@@ -129,7 +134,9 @@ class ReuseWarningTests(unittest.TestCase):
 
 class PreflightNoteTests(unittest.TestCase):
     def setUp(self):
-        self.note = _load_sampler_note()
+        self.ns = _load_sampler_note()
+        self.note = self.ns["_sampler_risk_note"]
+        self.label = self.ns["_sampler_label"]
 
     def test_default_off_chains_stay_silent(self):
         """"没这个控件的老工作流"必须一个字都不多（settings 缺键 / 0 / 写坏）。"""
@@ -180,6 +187,43 @@ class PreflightNoteTests(unittest.TestCase):
                     "sigmas": torch.linspace(14.6, 0.0, 9),
                     "teacache_thresh": 0.2}
         self.assertIn("TurboFusion", self.note(settings))
+
+    def test_euler_guard_survives_low_noise_supplement(self):
+        """★ 低噪补步不许把「euler + 8 步」这条**实测**判据数没了。
+
+        补 2 步把表长从 9 抬到 11；按表长数步数就成了"euler + 10 步"—— 那条
+        TurboFusion w6a8 整段 NaN 的警告静默消失，而风险一模一样（补的是低噪尾段）。
+        判据按张量上挂的**标称**步数命中，读数里同时把实跑步数写清楚。
+        """
+        from marquee_director import sigma_refine
+
+        def sample_euler(*args, **kwargs):
+            return None
+
+        base = torch.linspace(14.6, 0.0, 9)          # 标称 8 步
+        sig = sigma_refine.refine_sigmas(base, extra_steps=2, start_at_sigma=7.6)
+        self.assertEqual(len(sig), 11)               # 实跑 10 步
+        self.assertEqual(int(sig.h3_sigma_nominal_steps), 8)
+        self.assertEqual(int(sig.h3_sigma_extra_steps), 2)
+        settings = {"sampler": types.SimpleNamespace(sampler_function=sample_euler),
+                    "sigmas": sig, "teacache_thresh": 0.0}
+        self.assertIn("TurboFusion", self.note(settings),
+                      "补步后 euler+8 的 NaN 警告被表长数没了")
+        text = self.label(settings)
+        self.assertIn("标称 8 步 + 低噪补 2 点", text)
+        self.assertIn("10 步", text)
+
+    def test_label_without_provenance_is_unchanged(self):
+        """不接补步节点 = 读数一个字都不多（既有会话与既有测试口径）。"""
+        settings = {"sampler": None, "sigmas": torch.linspace(14.6, 0.0, 21),
+                    "teacache_thresh": 0.15}
+        text = self.label(settings)
+        self.assertNotIn("标称", text)
+        self.assertIn("20 步", text)
+        # 标称丢失（张量过了一道 .to()）→ 退回按表长数，等于补步前的行为
+        sig = torch.linspace(14.6, 0.0, 11)
+        self.assertNotIn("标称", self.note({"sampler": None, "sigmas": sig,
+                                           "teacache_thresh": 0.15}) or "")
 
 
 if __name__ == "__main__":

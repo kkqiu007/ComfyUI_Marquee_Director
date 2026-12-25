@@ -63,14 +63,17 @@ def _segment():
 
 
 def test_widget_is_appended_and_defaults_off():
-    """① 末尾追加 + 默认 False。"""
-    ids = [i.id for i in R.H3RefineNode.define_schema().inputs]
-    assert ids[-1] == "clear_vram", ids
-    assert ids[:-1] == ["sigmas", "refine_model", "passes", "sampler",
-                        "seed_mode", "refine_seed"], ids
-    field = R.H3RefineNode.define_schema().inputs[-1]
+    """① clear_vram 位置不变且默认 False；v0.50 3D 放大控件严格追加在其后且 optional。"""
+    inputs = R.H3RefineNode.define_schema().inputs
+    ids = [i.id for i in inputs]
+    assert ids[:7] == ["sigmas", "refine_model", "passes", "sampler",
+                       "seed_mode", "refine_seed", "clear_vram"], ids
+    assert ids[7:] == ["latent_upscale_model", "upscale_width", "upscale_height"], ids
+    field = inputs[6]
     assert field.default is False, field.default
-    print("PASS ① clear_vram 追加在末尾，默认关")
+    for extra in inputs[7:]:
+        assert extra.optional is True, extra.id
+    print("PASS ① clear_vram 位置未变且默认关，3D 放大控件追加在末尾且均为 optional")
 
 
 def test_pack_carries_the_flag():

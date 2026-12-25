@@ -10,29 +10,31 @@
 **节点 ID ↔ 中文名 ↔ 产出目录**（目录都相对 ComfyUI 自己的输出目录；
 ``session.output_root()`` 是全包唯一解析它的地方）：
 
-* ``H3ChainSettings``   = 「H3 链路设置」 —— 不写盘
-* ``H3PromptPackParser`` = 「H3 分镜提示词 PACK」 —— 不写盘（定下剧本名/会话名）
-* ``H3ScriptTranslate`` = 「H3 剧本英译」 —— 不写盘
-* ``H3Director``        = 「H3 导演」 —— ``h3_continuous/<剧本名>/<版本名>/``
-  （段 mp4、manifest.json、成片、时间线）；开「逐段导出」时另写
-  ``h3_seg_export/<时间戳>/``，**故意在总根之外**（那是交付物，清理不碰）
-* ``H3StoryboardSave``  = 「H3 剧本存档」 —— 同会话目录下的 ``storyboard.json``
-* ``H3StoryboardLoad``  = 「H3 剧本读档」 —— 只读
-* ``H3Refine``          = 「H3 二采精修」 —— 不写盘
-* ``H3FaceRefine``      = 「H3 脸部修复」 —— 不写盘
+* ``1 · 核心流程``
+  - ``H3ChainSettings``   = 「H3 链路设置」（含内置低噪补步） —— 不写盘
+  - ``H3PromptPackParser`` = 「H3 分镜提示词 PACK」（含内置自动存档） —— 可选写 ``storyboard.json``
+  - ``H3Director``        = 「H3 导演」 —— ``h3_continuous/<剧本名>_vN/``
+    （段 mp4、manifest.json、成片、时间线）；开「逐段导出」时另写
+    ``h3_seg_export/<时间戳>/``，**故意在总根之外**（那是交付物，清理不碰）
+* ``2 · 画质与剧本增强``
+  - ``H3Refine``          = 「H3 二采精修」（含可选 3D Latent 放大） —— 不写盘
+  - ``H3FaceRefine``      = 「H3 脸部修复」 —— 不写盘
+  - ``H3ScriptTranslate`` = 「H3 剧本英译」 —— 不写盘
+* ``3 · 独立工具``
+  - ``H3StoryboardIO``    = 「H3 剧本读写（存档/读档合一）」 —— 读写 ``h3_continuous/<剧本名>_vN/storyboard.json``
+  - ``H3Export``          = 「H3 成片导出」 —— 独立拼接 / 编码 / 稳像 / 质检导出
+
 * ``H3RenderSegment`` / ``H3RepairSegment`` = 「H3 渲染单段」/「H3 修复单段」 ——
   **引擎类，不注册**：``H3Director`` 直接调它们的 ``execute_prepared()``，所以类留在包里，
   但"一个镜头接一个节点"那种接线范式已经没有了。修复单段写回同一个会话目录。
 
-已删除的旧节点（``H3ScriptBatchRender`` / ``H3ScriptRepairSegment`` /
+已下线的旧节点（2026-09-20）：``H3ScriptBatchRender`` / ``H3ScriptRepairSegment`` /
 ``H3ChainToVideo`` / ``H3LoadSession`` / ``H3SegmentTimeline`` /
-``H3ShotPrompt`` / ``H3ShotsBoard`` / ``H3ShotRenderer``，2026-09-20）全部被
-``H3Director`` 取代。
-
-``H3StoryboardSave`` / ``H3StoryboardLoad`` 原名 ``MinimaxH3SaveJson`` /
-``MinimaxH3LoadJson``。**改名是必须的而不是为了整齐**：另一个已安装的包
-``Comfyui-MinimaxH3-Ref2VA-Auto-Video`` 也注册这两个 ID，谁先加载谁赢，
-于是「② 剧本存档」节点会静默变成别人家的那个（槽位完全不同）。
+``H3ShotPrompt`` / ``H3ShotsBoard`` / ``H3ShotRenderer``；
+以及已整合移除的重复节点：``H3StoryboardSave`` / ``H3StoryboardLoad``（合并为 ``H3StoryboardIO``）、
+``H3SigmaRefine``（内置进 ``H3ChainSettings``）、
+``H3VideoShotSplit``（保留在 ``H3Director`` 源视频自动切分）、
+``H3Preflight``（统一由前端诊断面板与 ``/h3/preflight`` 提供）。
 
 Every ``H3RenderSegment`` is its own node execution, so its ``video`` output
 populates -- and can feed a Preview Video node, or anything else -- the moment
@@ -42,6 +44,7 @@ every segment's own execute() returns, not once at the end of a run that might
 not reach one.
 """
 
+import gc
 import os
 import shutil
 import time
@@ -99,10 +102,11 @@ from .engine import (
     unload_every_int,
 )
 from . import wardrobe as wardrobe_mod
-from .h3.vram import vram_pressure_note
+from .core.env import env_int
+from .h3.vram import residency_line, vram_pressure_note
 from .storyboard import segment_frames
 
-CATEGORY = "ComfyUI_Marquee_Director"
+CATEGORY = "ComfyUI_Marquee_Director/1 · 核心流程"
 
 #: 防字幕质检不可用的告警**整条链只出一次**（每段都刷会盖掉真正的日志）。
 #: 状态本身每段都记进 manifest（subtitle_qc=skipped），所以不靠刷屏也不会丢。
@@ -335,6 +339,23 @@ SEAM_REDRAW_TOOLTIP = (
     "改动会进缓存键，相关段会重渲。"
 )
 
+SEAM_RELEASE_TOOLTIP = (
+    "交接窗**贴着接缝那一端**的放行幅度（接缝端释放量）。\n\n"
+    "★ 2026-12-21 新增。这个值原来是 engine.REPLAY_EXIT_MASK 这个写死的常量，"
+    "面板上动不了 —— 而观众看到的那一刀（段一末帧 → 段二第 39 帧，整窗已裁掉）"
+    "恰恰由它决定：窗尾那几帧交给模型多少自由，就等于接缝有多松。\n\n"
+    "  · 0.80（默认）= 现在这条链实测过的值。窗内 mask 从「重绘幅度」沿余弦升到 "
+    "0.80，窗尾留 20% 的锚。\n"
+    "  · 调低 → 窗尾更贴住上一段的真末帧，接缝更紧（但模型续写的余地也变小，"
+    "接缝后那记运动突跳可能来得更急）。\n"
+    "  · 调高 → 窗尾更早交给模型，接缝更松、动作更连贯（但模型更容易另起一笔）。\n\n"
+    "★ 本机只测过 0.80 这一档 —— 其余取值**没有**本机实测支撑，请当成 A/B 旋钮用，"
+    "拿同一颗种子渲两遍比接缝，别凭观感下结论。\n\n"
+    "仅在 handoff_mode='latent' 时生效（走 apply_latent_continue 的 noise_mask）；"
+    "pixel 模式没有这条窗。\n\n"
+    "改动会进缓存键，相关段会重渲。"
+)
+
 SEAM_REMASK_TOOLTIP = (
     "逐 step 重绘掩码（借鉴 ComfyUI_MiniMaxH3_Director 的 _PrefixRemask）。\n\n"
     "关（默认）：整个采样过程用同一张 noise_mask —— 第 1 步和最后 1 步对回放区的"
@@ -483,7 +504,7 @@ class H3ChainSettingsNode(io.ComfyNode):
                 io.String.Input(
                     "session_name", display_name="会话名（版本）", default="",
                     multiline=False,
-                    tooltip="落盘第二层文件夹名：output/h3_continuous/<剧本名称>/<会话名>/。\n\n"
+                    tooltip="落盘文件夹名（一级）：output/h3_continuous/<剧本名称>_vN/，成片同名。填 v5 即 <剧本名称>_v5，留空自动取下一号。\n\n"
                             "Live here, not on each H3RenderSegment, because a chain only "
                             "ever has one session no matter how many segment nodes are wired "
                             "into it -- the first segment (the one with chain_state "
@@ -496,10 +517,11 @@ class H3ChainSettingsNode(io.ComfyNode):
                             "头部的 Project）。要换会话目录，改 PACK 头部的 Project，"
                             "别改这里 —— 两边不一致时日志与运行报告里会明确告警。"),
                 io.Combo.Input("ref_image_size", options=["match", "max"], default="match",
-                               tooltip="'match' scales reference images to the generation's "
-                                       "pixel area; 'max' uses a 2048px short edge for the "
-                                       "best identity fidelity and is several times slower, "
-                                       "because reference tokens ride through every step."),
+                               tooltip="核心侧的参考图缩放档位（仅影响直接传给核心的那一次缩放，只降不升）。\n\n"
+                                       "'match' 按生成画布像素面积缩放；'max' 使用 2048 短边。\n\n"
+                                       "★ 单一真源说明：接「H3 导演」时，若在导演节点选了数字预设（512/768/1024/1536），"
+                                       "导演节点会自动将核心侧放行至 'max'，避免预设被二次压缩抵消；"
+                                       "若导演节点选的是 'match' 或 'max'，请保持两处一致。"),
                 io.Combo.Input("handoff_mode", options=["latent", "pixel"], default="latent",
                                advanced=True, tooltip=HANDOFF_MODE_TOOLTIP),
                 io.Float.Input("drift_arrest", default=0.0, min=0.0, max=1.0, step=0.05,
@@ -518,15 +540,15 @@ class H3ChainSettingsNode(io.ComfyNode):
                 # 已存工作流 widgets_values 的对齐顺序，插在中间会让既有控件整体错位
                 # 一格（advanced 也一样）。
                 io.String.Input(
-                    "script_name", display_name="剧本名称（落盘第一层）", default="",
+                    "script_name", display_name="剧本名称（目录/成片名前缀）", default="",
                     multiline=False, advanced=True,
-                    tooltip="output/h3_continuous/<剧本名称>/<会话名>/ 的第一层。\n\n"
+                    tooltip="目录与成片名的前缀：output/h3_continuous/<剧本名称>_vN/。\n\n"
                             "接「H3 导演」时通常**不用填**：剧本名自动取 PACK 头部的 "
                             "Project（源视频模式下自动取视频文件名），中文片名直接就是文件夹名。\n"
                             "这里留空且上游也没给名字时，产出落在 "
                             "output/h3_continuous/<会话名>/（升级前的单层布局）。\n\n"
-                            "★ 会话名留空时，全新渲染（复用关掉）会在剧本夹里自动开 "
-                            "r1/r2…，上一版产出一个字节都不动 —— 这就是「同一部剧本的多条 "
+                            "★ 会话名留空时，全新渲染（复用关掉）会自动开下一号 "
+                            "_v2/_v3…，上一版产出一个字节都不动 —— 这就是「同一部剧本的多条 "
                             "take 分开放」的入口。"),
                 # TeaCache 时间步缓存（融合 Icyoung/ComfyUI-MiniMaxH3-TeaCache，MIT）：
                 # 输入 rel-L1 累积量低于阈值时复用上一步输出，跳过真实的 DiT forward。
@@ -557,6 +579,32 @@ class H3ChainSettingsNode(io.ComfyNode):
                                        "（如 turbo 4 步链）自动不启用。\n"
                                        "★ 它改变成片本身：开关与阈值都进 segment_key，"
                                        "切换会让相关段重渲。"),
+                # 接缝端释放量：交接窗贴着接缝那一端的放行幅度。
+                # ★ 必须挂在列表**最末尾**（teacache_thresh 之后）：本节点全 required 段，
+                #   widget 顺序即 schema 顺序，插在中间会让已存工作流的 widgets_values
+                #   整体错位。
+                io.Float.Input(
+                    "seam_release", display_name="接缝端释放", default=0.80,
+                    min=0.0, max=0.95, step=0.05, round=False, advanced=True,
+                    tooltip=SEAM_RELEASE_TOOLTIP),
+                # 吸收 H3SigmaRefine 高频低噪补步（严格追加在末尾且 optional，旧图零错位）。
+                io.Int.Input(
+                    "sigma_extra_steps", display_name="低噪补步数（0=关）",
+                    default=0, min=0, max=15, step=1, optional=True,
+                    advanced=True,
+                    tooltip="内置低噪补步（替代独立 H3SigmaRefine 节点）："
+                            "0 = 原 sigma 表逐字节直通；>0 时仅在低噪区加密采样步，"
+                            "高噪区一步不动。典型配方：simple 8 步 + 补 1 步 cosine / 0.7。"),
+                io.Float.Input(
+                    "sigma_refine_start", display_name="补步起始 sigma",
+                    default=0.7, min=0.05, max=1.0, step=0.05, round=False,
+                    optional=True, advanced=True,
+                    tooltip="仅当「低噪补步数」> 0 时生效：sigma ≤ 该阈值的尾部区间被加密。"),
+                io.Combo.Input(
+                    "sigma_refine_spacing", display_name="补步分布",
+                    options=["cosine", "linear"], default="cosine",
+                    optional=True, advanced=True,
+                    tooltip="仅当「低噪补步数」> 0 时生效：cosine 尾段更密，linear 均匀分布。"),
             ],
             outputs=[H3Settings.Output(display_name="settings")],
         )
@@ -604,7 +652,18 @@ class H3ChainSettingsNode(io.ComfyNode):
     def execute(cls, model, clip, vae, audio_vae, sampler, sigmas, width, height,
                 chain_seed, session_name, ref_image_size, handoff_mode="latent",
                 drift_arrest=0.0, seam_redraw=0.10, seam_remask=False,
-                script_name="", teacache_thresh=0.0) -> io.NodeOutput:
+                script_name="", teacache_thresh=0.0,
+                seam_release=0.80, sigma_extra_steps=0,
+                sigma_refine_start=0.7, sigma_refine_spacing="cosine") -> io.NodeOutput:
+        extra_steps = int(sigma_extra_steps or 0)
+        if extra_steps > 0 and sigmas is not None:
+            from . import sigma_refine as _sigma_refine
+            sigmas = _sigma_refine.refine_sigmas(
+                sigmas,
+                extra_steps=extra_steps,
+                start_at_sigma=float(0.7 if sigma_refine_start is None else sigma_refine_start),
+                spacing=str(sigma_refine_spacing or "cosine"),
+            )
         return io.NodeOutput({
             "model": model, "clip": clip, "vae": vae, "audio_vae": audio_vae,
             "sampler": sampler, "sigmas": sigmas,
@@ -615,6 +674,7 @@ class H3ChainSettingsNode(io.ComfyNode):
             "seam_redraw": float(seam_redraw),
             "seam_remask": bool(seam_remask),
             "teacache_thresh": float(teacache_thresh or 0.0),
+            "seam_release": float(seam_release),
         })
 
 
@@ -949,9 +1009,8 @@ class H3RenderSegmentNode(io.ComfyNode):
             # ★ 防字幕质检换过的种子要**从 manifest 领回来**：segment_key 含种子，
             #   不领回的话本次解析出的永远是原始种子，key 对不上，已通过质检的段
             #   每次队列都被判为失效、白白重烧（2026-09-30）。
-            _recs = (manifest or {}).get("segments") or []
-            if index < len(_recs):
-                _rec = _recs[index] or {}
+            _rec = _manifest_record(manifest, index)
+            if _rec:
                 if (_rec.get("seed_qc") or _rec.get("nan_reseed")) and _rec.get("seed"):
                     segment["resolved_seed"] = int(_rec["seed"])
                     key = _segment_cache_key(
@@ -1007,6 +1066,19 @@ class H3RenderSegmentNode(io.ComfyNode):
         #: 没有判决的记录，和「OCR 缺失没扫过」在旧数据里长得一模一样 —— 正是
         #: 2026-12-04 那批坏片被静默复用的原因，所以三态必须都落成字段。
         _qc_stamp = None
+        # ★ 2026-12-24 台词复现型烧字（见下面 dialogue_copy 那一段）的两个标记。
+        #   与 ``_qc_stamp`` 同一条纪律：**必须**落在无条件块里 —— ``_sub_stop`` 一旦
+        #   只在渲染分支赋值，命中缓存的段在 record 组装处就 UnboundLocalError
+        #   （test_director_flow_v21 的续渲用例当场就撞上了）。
+        #   两个名字分开：``_sub_copy`` = 认出了这一类（旋钮关着也认），
+        #   ``_sub_stop`` = 真的按 MARQUEE_SUBTITLE_QC_COPY 止损交付了。
+        #   判决只能反映盘上那段片子的事实，拿前者当凭据等于把"报了警但继续重烧"
+        #   也标成"不烧了"。
+        _sub_copy = False
+        _sub_stop = False
+        _sub_stop_detail = None
+        #: 复用段从旧记录带下去的 ``subtitle_qc_copy`` 明细（见下面的复用判决沿用段）。
+        _qc_copy_detail = None
         # ★ 用**字典容器**而不是 `global` 布尔量：写 `global _QC_SKIP_WARNED` 也能修，
         #   但下次有人在这儿再写一个同名赋值、忘了 global，就又是同一个坑
         #   （2026-12-04 10:16 实测崩在这里：函数体里赋值会让整个函数把该名字当局部，
@@ -1045,8 +1117,8 @@ class H3RenderSegmentNode(io.ComfyNode):
         #   **不允许静默复用** —— v25 实证：QC 重渲途中队列被取消时，烧字段留在
         #   盘上且 manifest 带标，下一次续渲会不扫描直接拿去拼成片。命中即强制
         #   重走质检循环（成功后新记录会覆盖掉 exhausted 标）。
-        _seg_recs = (manifest or {}).get("segments") or []
-        _qc_flag = ((_seg_recs[index].get("subtitle_qc") or _seg_recs[index].get("qc")) if index < len(_seg_recs) else None)
+        _rec0 = _manifest_record(manifest, index)
+        _qc_flag = (_rec0.get("subtitle_qc") or _rec0.get("qc")) if _rec0 else None
         if _qc_flag == "exhausted":
             log("segment %d: ⚠ 上次字幕质检耗尽仍烧字 —— 不复用旧文件，强制重渲",
                 index + 1)
@@ -1055,19 +1127,19 @@ class H3RenderSegmentNode(io.ComfyNode):
             # 悄悄进成片。OCR 仍然缺失时不强制重渲（否则每次续渲都白烧一遍）。
             log("segment %d: ⚠ 上次记录 subtitle_qc=skipped（当时 OCR 不可用，"
                 "这段从没扫过）—— 现在能扫了，不复用旧文件，强制重渲", index + 1)
-        # ★ 语音侧的旧判决。``exhausted`` = 上次重渲用尽仍与剧本不一致，绝不静默
-        #   复用（理由与字幕那条相同）。只有 mode 2 才会重渲，所以 mode<=1 时
-        #   不强制重渲 —— 走下面「缓存段补扫」那条路，只核对、只报告。
-        _dlg_flag = (_seg_recs[index].get("dialogue_qc")
-                     if index < len(_seg_recs) else None)
+        # ★ 语音侧同样的补扫，但**只补扫、不因为扫不动就重渲**：语音核对是 CPU 侧
+        #   十几秒的事，而重渲一段是 7-13 分钟显卡；补扫失败（解码/内存/模型问题）
+        #   重渲也未必能解决，还白烧一段好片。所以失败只记 skipped 并照常复用，
+        #   下次 resume 还会再试一次。只有 mode 2 且真的扫出「与剧本不一致」才拒收。
+        #   已标 clean 的段不重复扫（判决已经写死，和字幕那条同一条纪律）。
+        _dlg_flag = _rec0.get("dialogue_qc") if _rec0 else None
         if _dlg_flag == "exhausted" and _dlg_mode == 2:
             log("segment %d: ⚠ 上次语音质检重渲用尽仍与剧本不一致 —— "
                 "不复用旧文件，强制重渲", index + 1)
         # ★ 键一致而渲染身份不一致 = 这段是**旧版渲染代码**的产物（三路中值解码之前
         #   烧出来的花屏段）。不写出来的话，用户看到的是"缓存没生效、整片重烧"，
         #   而真相恰恰相反：缓存一直生效着，只是它护着的就是坏文件（2026-12-02）。
-        if resume and index < len(_seg_recs):
-            _rec0 = _seg_recs[index] or {}
+        if resume and _rec0:
             if (_rec0.get("key") == key and not _rec0.get("recovered")
                     and _rec0.get("render") != render_id):
                 log("segment %d: ⚠ 缓存键一致，但这段的渲染代码身份已变 —— "
@@ -1103,10 +1175,15 @@ class H3RenderSegmentNode(io.ComfyNode):
         #   subtitle_qc/qc 全为 None，而 seg_02 第 60 帧就烧着「汝与曹贼何异」——
         #   装上 OCR 后直接 resume，烧字段会被原样拼进成片，用户看到的正是
         #   「质检装好了却没拦住字幕」。
-        #   修法：对**没有判决**的缓存段补扫一次。补扫是 CPU 侧 16-33s（实测），
-        #   比重渲一段（7-13 分钟显卡）便宜两个数量级；干净就当场补标 clean，
-        #   此后续渲不再重复扫。
-        if _cache_hit and _qc_ready and _qc_flag != "clean":
+        #   修法：对**没有判决**的缓存段补扫一次。补扫是 CPU 侧（2026-12-04 实测
+        #   16-33s；2026-12-24 把检测输入从 3168×736 改回 736×171 后实测 3.3-5.2s/段，
+        #   见 subtitle_qc._ocr），比重渲一段（7-13 分钟显卡）便宜两个数量级；干净就
+        #   当场补标 clean，此后续渲不再重复扫。
+        # ★ 2026-12-24：``copy`` 与 clean 一样**不重扫**。这条门的本意是"没判决的段
+        #   别当成干净"，而 copy 是有判决的 —— 判决就是"这段烧着台词，人工选择交付"。
+        #   重扫必然再命中 → 拒绝复用 → 整段重烧（12-24 实测单段 27–51 分钟），
+        #   等于每一次 resume 都把用户明确要求止损的那一刀再砍一遍。
+        if _cache_hit and _qc_ready and _qc_flag not in ("clean", "copy"):
             try:
                 _qc_recheck = subtitle_qc.scan(sess.segment_path(index))
             except Exception as exc:
@@ -1130,6 +1207,17 @@ class H3RenderSegmentNode(io.ComfyNode):
                     _qc_stamp = "clean"
                     log("segment %d: 缓存段补做字幕质检（OCR 现已可用）：干净 —— "
                         "照常复用，manifest 补标 subtitle_qc=clean", index + 1)
+        # ★ 2026-12-24：复用段重写记录时把已有判决带下去。上面的"补扫"只在**没判决**
+        #   的段上赋 ``_qc_stamp``，而本来就是 clean / copy 的段走复用直接跳过那段，
+        #   记录组装只认 ``_qc_stamp`` / ``_sub_stop`` —— 于是新记录把 ``subtitle_qc``
+        #   字段整个丢掉：下一次 resume 又看到"缺字段"补扫一遍；``copy`` 更糟，重扫
+        #   必命中 → 拒收 → 整段重烧（正是 12-24 花了一下午才修掉的那一刀）。
+        #   判决是盘上那段片子的事实，复用不改变它，所以原样沿用。
+        if _cache_hit and _qc_stamp is None and _qc_flag in ("clean", "copy"):
+            _qc_stamp = _qc_flag
+            if _qc_flag == "copy":
+                _qc_copy_detail = _manifest_record(manifest, index).get(
+                    "subtitle_qc_copy")
         # ★ 语音侧同样的补扫，但**只补扫、不因为扫不动就重渲**：语音核对是 CPU 侧
         #   十几秒的事，而重渲一段是 7-13 分钟显卡；补扫失败（解码/内存/模型问题）
         #   重渲也未必能解决，还白烧一段好片。所以失败只记 skipped 并照常复用，
@@ -1286,6 +1374,51 @@ class H3RenderSegmentNode(io.ComfyNode):
                                 index + 1, qc_retries)
                     break
                 _last_hits = _hits
+                # ★ 2026-12-24：**先分诊再花钱**。OCR 命中的字若是本段台词的复现
+                #   （12-24 段 2 实测：烧出「汝与曹贼何异」，本段台词行正是
+                #   ``<d>[Chinese] 汝与曹贼何异？</d>``），那重渲是在赌一次随机性，
+                #   不是在修一个缺陷 —— 本包模块头早写着"H3 把 <d> 台词当字幕画进画面"，
+                #   12-24 那趟为这句话付了账：段 3、段 4 各连烧 4 次，每刀 30--90 分钟。
+                #   但同是复现型的段 2 **第 1 次重渲就好了**，所以默认**不砍预算**
+                #   （砍了等于把本可修好的段直接交付成烧字段），只做三件事：
+                #   ① 明写这一类是台词复现、② 用**这一次尝试的实测步时**报剩下几次要花
+                #   多久、③ 给止损旋钮 MARQUEE_SUBTITLE_QC_COPY=1。
+                _copy = subtitle_qc.dialogue_copy(_hits, _orig_prompt) if _sub_bad else []
+                if _copy:
+                    _sub_copy = True
+                    # 单价取**这一次尝试自己**的步时账：engine 在每趟采样结束时把中位
+                    # 秒/步记进 stepclock 的会话账（engine.py 的 ``_clock_note``），所以
+                    # 走到这里拿到的就是刚烧完的这一版的价格。不用本段累计墙钟除以次数
+                    # —— 那正好把"越重渲越贵"这个真信号摊平（12-24 同一段实测
+                    # 50.6 → 82.8 → 152.7 秒/步）。也不在这里另开一次计时读数：本包的
+                    # 段墙钟账（``_wall0`` → ``_wall``）只允许那两个读数，多一个就把
+                    # 已有用例里"一段 = 一次时钟步进"的模型打歪。
+                    _step_secs, _step_calls = stepclock_mod.latest_price()
+                    _left = max(0, _sub_budget - _sub_used)
+                    _take = (_step_secs * _step_calls / 60.0
+                             if _step_secs and _step_calls else 0.0)
+                    if _take:
+                        _price = ("本次尝试实测 %.1f 秒/步 × %d 次调用 ≈ %.0f 分钟，"
+                                  "剩下 %d 次重渲按这个价 ≈ %.0f 分钟"
+                                  % (_step_secs, _step_calls, _take, _left,
+                                     _take * _left))
+                    else:
+                        _price = ("本次尝试的步时没记进账（采样包装未接上），报不出这一刀"
+                                  "多久；预算还剩 %d 次" % _left)
+                    log("segment %d: 烧出来的字就是本段台词：%s —— 这是 H3 把 <d> 台词当"
+                        "字幕画进画面，换种子只挪位置、不保证消掉。%s。要止损设 "
+                        "MARQUEE_SUBTITLE_QC_COPY=1；要真修得改这一句的写法（缩短 / 改"
+                        "口语 / 把当面说改成画外），后期遮罩是另一条路。",
+                        index + 1,
+                        "；".join("画面「%s」←台词「%s」" % (c["text"], c["line"][:24])
+                                  for c in _copy[:2]),
+                        _price)
+                    if _left and env_int("MARQUEE_SUBTITLE_QC_COPY", 0, 0, 1) and _sub_used >= 1:
+                        _sub_stop = True
+                        _sub_stop_detail = _copy
+                        log("segment %d: ⚠ MARQUEE_SUBTITLE_QC_COPY=1 止损 —— 不再重渲，"
+                            "manifest 记 subtitle_qc=copy，请人工复核该段", index + 1)
+                        break
                 _sub_can = _sub_bad and _sub_used < _sub_budget
                 _dlg_can = _dlg_bad and _dlg_used < _dlg_budget
                 if not _sub_can and not _dlg_can:
@@ -1303,6 +1436,19 @@ class H3RenderSegmentNode(io.ComfyNode):
                             dialogue_qc.summary(_dlg_report))
                     break
                 _old = int(segment["resolved_seed"])
+                # ★ 2026-12-24：重渲**开始前**先把这一次失败尝试的解码结果放掉。
+                #   以前三个张量一直活到下一次 ``render_segment`` 返回才随重新赋值掉，
+                #   于是整趟重渲期间都白占着上一版的像素：243 帧 × 448×800 × float32
+                #   ≈ 1.05 GB，加上 ``samples`` 的 latent 与音频，而 v16 实测那一刻
+                #   可用物理内存只有 4.4 GB（同段首采 83.3 秒/步 → 重渲 151.3 秒/步）。
+                #   判决用的是磁盘上那段 mp4（``_hits`` 来自 ``scan(segment_path)``），
+                #   段尾交接窗与预览帧在**循环之外**才从最终那一版取（见下面的
+                #   ``take_tail`` / ``preview_frame``），所以这里放掉不影响任何后续读数。
+                #   循环的迭代数 = 字幕预算 + 语音预算 + 1，而走到这一行时两边都还有
+                #   余额（上面 ``_sub_can`` / ``_dlg_can`` 已判过），下一轮必定再渲一次
+                #   并重新赋值 —— 名字不会悬空。
+                images_out = audio_out = samples = None
+                gc.collect()
                 # ★ LCG 跳变而非加常数：S02 实测 +104729 的三个样本高度相关
                 #   （同一句连烧三次），乘法跳变去相关更有效。
                 segment["resolved_seed"] = (_old * 1103515245 + 12345) % (1 << 63)
@@ -1327,6 +1473,14 @@ class H3RenderSegmentNode(io.ComfyNode):
                     "（字幕 %d/%d，语音 %d/%d）",
                     index + 1, "；".join(_why), _old, segment["resolved_seed"],
                     _sub_used, _sub_budget, _dlg_used, _dlg_budget)
+                # ★ 2026-12-24：重渲是**整段重烧**，是本链最贵的一次自作主张，所以把
+                #   按下重渲键那一刻的内存实况记在同一行下面。v16 实测：段 2 首采 27.1
+                #   分钟、重渲 50.9 分钟，同一段同 token 数差 1.9 倍 —— 没有这一行，
+                #   用户只知道"又慢了一次"，不知道为什么，也无从决定要不要现在停。
+                #   上一版像素已在上面放掉，这里的读数就是放掉之后的实况。
+                _res = residency_line()
+                if _res:
+                    log("segment %d: 重渲前内存实况：%s", index + 1, _res)
             # 真跑过质检且干净通过（含重试后通过）：把判决**写死**进记录。
             # 不写的话下一次 resume 只能靠"字段缺失"猜，而缺失正是 2026-12-04
             # 那批烧字段被静默复用的入口。上限用尽仍烧字走 exhausted，不在这里标。
@@ -1335,7 +1489,12 @@ class H3RenderSegmentNode(io.ComfyNode):
             #   clean 进 manifest，续渲照单复用、永不再扫。clean 现在只说真扫过且
             #   没命中；扫不动写 skipped（与 OCR 缺失同态，装了能用的解码后续渲会
             #   强制重扫，见上面 _force_rerender）。
-            if _qc_ready and not _exhausted:
+            # ★ 2026-12-24：止损退出（``_sub_stop``）也不能标 clean。那条 break 是在
+            #   ``_sub_bad`` 为真时走的 —— 盘上那段**此刻就烧着字**，而 OCR 明明扫到了。
+            #   本包为「把没验过的当验过了」修过三轮（12-04 skipped、12-05 解码失败、
+            #   12-05 缺字段），这是同一条漏洞的第四个入口，只是这次是明知故犯：
+            #   判决写 copy（见下面的记录组装），既不是 clean 也不是 exhausted。
+            if _qc_ready and not _exhausted and not _sub_stop:
                 _qc_stamp = "clean" if _qc_ran else "skipped"
                 if not _qc_ran:
                     log("segment %d: ⚠ 字幕质检这一遍没扫成（文件解不开）—— manifest "
@@ -1464,7 +1623,8 @@ class H3RenderSegmentNode(io.ComfyNode):
         #   拿本会话此前记下的每帧成本做对照，是为了把「慢」分成两类：这一段本来就长，
         #   还是这台机器的显存/内存状态变了。2026-12-05 现场实测：192 帧 2.26 秒/帧、
         #   294 帧 1.74 秒/帧、345 帧 14.29 秒/帧 —— 帧数只多 1.2 倍，每帧却贵 8 倍。
-        #   那不是算力曲线，是权重在物理内存与页面文件之间来回搬。
+        # ★ 2026-12-24 改文案：只报实测读数（倍数、帧数比、驻留/pinned/可用物理），
+        #   不点未证实根因（原「页面文件来回搬」与「锁在物理内存里」两句均已撤回）。
         _wall = None
         if rendered_now:
             _wall = time.monotonic() - _wall0
@@ -1477,11 +1637,21 @@ class H3RenderSegmentNode(io.ComfyNode):
                          if isinstance(_r, dict) and _r.get("wall")
                          and _r.get("length")]
                 if _hist and _per_frame > stepclock_mod.STEP_SLOW_MULT * min(_hist):
-                    _line += ("；比本会话已渲段最快的一次（%.2f 秒/帧）贵 %.1f 倍 —— "
-                              "帧数没有贵这么多倍的话，慢的就不是算力，而是权重在内存与"
-                              "页面文件之间来回搬：先关掉占显存与内存的程序，或者把段长压"
-                              "到最快那一段的帧数以内（段长上限见 MARQUEE_MAX_GEN_SECONDS）。"
-                              % (min(_hist), _per_frame / min(_hist)))
+                    _ref_len = next(
+                        (_r.get("length") for _r in records[:index]
+                         if isinstance(_r, dict) and _r.get("wall")
+                         and _r.get("length")
+                         and _r["wall"] / float(_r["length"]) == min(_hist)), None)
+                    _frame_ratio = (rendered_length / float(_ref_len)
+                                    if _ref_len else None)
+                    _line += ("；比本会话已渲段最快的一次（%.2f 秒/帧 / %s 帧）贵 %.1f 倍，"
+                              "帧数比为 %s。此刻实测：%s。"
+                              % (min(_hist), _ref_len if _ref_len else "未知",
+                                 _per_frame / min(_hist),
+                                 ("%.2f 倍" % _frame_ratio) if _frame_ratio else "对不上",
+                                 residency_line()))
+                    _line += ("可对照：段长上限 MARQUEE_MAX_GEN_SECONDS；核心 pinned 上限旋钮 "
+                              "MARQUEE_MAX_PIN_GB（见 README 参数表）。")
                 log("%s", _line)
 
         # 真渲的段记这次的墙钟；命中缓存的段这次没烧显卡，把 manifest 里**上一次**记的
@@ -1489,6 +1659,10 @@ class H3RenderSegmentNode(io.ComfyNode):
         _wall_rec = round(_wall, 1) if _wall is not None else None
         if _wall_rec is None and not rendered_now:
             _wall_rec = _manifest_record(manifest, index).get("wall")
+
+        _prev_rec = _manifest_record(manifest, index) if not rendered_now else {}
+        _keep_seed_qc = bool(qc_retries or _prev_rec.get("seed_qc"))
+        _keep_nan_reseed = bool(_nan_reseeded or _prev_rec.get("nan_reseed"))
 
         record = {
             "index": index, "key": key, "length": rendered_length, "handoff": handoff,
@@ -1501,8 +1675,8 @@ class H3RenderSegmentNode(io.ComfyNode):
             # 本段实测墙钟（秒，见上面的 _wall0）—— 慢在哪一段从此有据可查。
             **({"wall": _wall_rec} if _wall_rec else {}),
             # 防字幕质检换过种子时打标（seed_qc）：续渲时据此把种子领回来，
-            # 缓存键才能对上（见上面 reconcile 处的领回逻辑）。
-            **({"seed_qc": True} if qc_retries else {}),
+            # 缓存键才能对上（见上面 reconcile 处的领回逻辑）。复用时一并保留。
+            **({"seed_qc": True} if _keep_seed_qc else {}),
             # 重试次数用尽仍烧字：明写进 manifest，复核/重渲有据可查
             **({"subtitle_qc": "exhausted"} if _exhausted else {}),
             # OCR 不可用、这段**没扫过**：明写进 manifest，别把「没扫」当「干净」。
@@ -1511,6 +1685,18 @@ class H3RenderSegmentNode(io.ComfyNode):
             # 扫过且干净：明写判决。缺字段 = 「从没验过」（缓存路径会补扫，见上面），
             # 有 clean = 「验过、可以复用」，两者不能混为一谈。
             **({"subtitle_qc": _qc_stamp} if _qc_stamp else {}),
+            # ★ 2026-12-24：第四种判决 ``copy`` = 扫到了、认出来了（就是本段台词被
+            #   画进画面），但按 MARQUEE_SUBTITLE_QC_COPY=1 主动止损、不再重烧。
+            #   它**必须**与 clean 区分：clean 说"这段没字"，copy 说"这段有字且知道
+            #   是哪句"。带上命中明细，复核的人不必重跑 OCR 就知道要挡哪一句。
+            #   记在 _qc_stamp 之后：止损那条 break 已让 _qc_stamp 保持 None，这里
+            #   是这段唯一的判决；顺序也保证将来若两条同时成立，显式判决覆盖默认值。
+            **({"subtitle_qc": "copy"} if _sub_stop else {}),
+            **({"subtitle_qc_copy": ([{"text": c["text"], "line": c["line"][:40],
+                                      "t": c["t"], "ratio": c["ratio"]}
+                                     for c in (_sub_stop_detail or [])[:4]]
+                                    if _sub_stop else _qc_copy_detail)}
+               if (_sub_stop or _qc_copy_detail) else {}),
             # ★ 语音内容质检判决（2026-12-04）。默认关闭 → **压根不写这个字段**，
             #   缺字段 = 未验。开了之后三态齐全：clean（核对过且一致）、
             #   mismatch（核对过但对不上，mode 1 只报告）、skipped（没核对成）、
@@ -1521,7 +1707,7 @@ class H3RenderSegmentNode(io.ComfyNode):
             # 不干净时把「听到了什么」留一句在记录里，人工复核不用重跑 ASR。
             **({"dialogue_qc_reason": _dlg_reason} if _dlg_reason else {}),
             # 采样 NaN 引擎静默换过种子：打标，续渲据此把出片种子领回来（见上面 cached() 之前）
-            **({"nan_reseed": True} if _nan_reseeded else {}),
+            **({"nan_reseed": True} if _keep_nan_reseed else {}),
             # Kept so a resumed run can still measure how far it has drifted without
             # decoding every segment it is reusing.
             "signature": session_mod.signature_to_record(signature),
@@ -1536,11 +1722,36 @@ class H3RenderSegmentNode(io.ComfyNode):
         # Slicing to `index` rather than appending covers rewiring in a shorter earlier
         # segment upstream of a session that used to be longer.
         records = records[:index] + [record]
+        # ★ 2026-12-24：复用段把 reconcile() 刚补齐、段号在**本段之后**的记录留进
+        #   manifest。以前一律 ``records[:index] + [record]`` 写盘 —— 补齐记录（index+1..）
+        #   被截掉，下一次循环 load() 又看不到它们 → 再 reconcile → 同一批缓存段被
+        #   OCR 反复重扫一遍。12-24 现场：3 段里 2 段走补齐复用，同一批 OCR 扫了 8 遍
+        #   （每遍 ~90 s）才轮到重渲，渲染前干等 11 分钟、GPU 一直 P8/3W。
+        #   只留 ``recovered`` 的：普通记录仍按原语义截断 —— 这次写盘若是重渲
+        #   （``rendered_now``）或改写了上游段，后面那些旧记录本就该作废。
+        _save_records = records
+        if not rendered_now:
+            _have = set()
+            for _r in records:
+                _have.add(session_mod._rec_index(_r, None))
+            # 复用本段未改动上游，保留后续既有记录（含 wall / QC / seed_qc 等）避免续渲截断丢失。
+            _tail = []
+            for _r in ((manifest or {}).get("segments") or []):
+                if not isinstance(_r, dict):
+                    continue
+                _ri = session_mod._rec_index(_r, None)
+                if _ri is None or _ri <= index or _ri in _have:
+                    continue
+                _tail.append(_r)
+            if _tail:
+                _save_records = sorted(
+                    records + _tail,
+                    key=lambda _r: session_mod._rec_index(_r, 10 ** 9))
         # Written every segment, not once at the end: a hard kill (not just a clean
         # interrupt) still leaves the manifest exactly matching what is on disk, so the
         # next queue's resume never re-renders something that actually finished.
-        sess.save(records, extra={"width": settings["width"],
-                                  "height": settings["height"], "fps": FPS})
+        sess.save(_save_records, extra={"width": settings["width"],
+                                        "height": settings["height"], "fps": FPS})
 
         chain = {"session": sess.name, "dir": sess.dir, "segments": records,
                  "sess_obj": sess, "anchor": new_anchor, "index": index, "key": key,
@@ -1579,9 +1790,9 @@ class H3RepairSegmentNode(io.ComfyNode):
                 io.String.Input(
                     "session_name", display_name="会话名（版本）", default="",
                     multiline=False,
-                    tooltip="要修的那一条 take：output/h3_continuous/<剧本名称>/<会话名>/。\n\n"
-                            "留空 = 修「剧本名称」那一层里最新的版本。想修旧版本就把它的确切"
-                            "文件夹名填进来（r1、v2暖色…）。\n"
+                    tooltip="要修的那一条 take：output/h3_continuous/<剧本名称>_vN/。\n\n"
+                            "留空 = 修该剧本最新的 vN。想修旧版本就填 v2 或确切"
+                            "文件夹名。\n"
                             "★ 剧本名那一层从 settings 取，与整条渲染同一个来源。"),
                 io.Int.Input("segment_number", default=2, min=1, max=32,
                              tooltip="1-based, matching seg_NN.mp4 in the session folder."),
@@ -1892,9 +2103,24 @@ class H3RepairSegmentNode(io.ComfyNode):
         #   拿它算必然对不上。
         #   误建的后果不对称：假失配 = 多烧一段（可见、安全），假命中 = 静默错片，
         #   所以这里宁缺毋滥 —— 输入凑不齐就让它判失效，绝不沿用旧值。
+        _prev_key = (records[index - 1].get("key")
+                     if index and isinstance(records[index - 1], dict) else None)
         _repaired_key = _segment_cache_key(
             settings, resolved, int(records[index].get("handoff") or 0),
-            records[index - 1].get("key") if index else None, hard_cut)
+            _prev_key, hard_cut)
+
+        # 清掉旧 take 遗留的判决与条件标记，避免新修出的片子背着旧 take 的
+        # exhausted/clean/copy/audio_handoff_stale 等状态进下次 resume。
+        for _stale_key in (
+            "wall", "recovered", "subtitle_qc", "qc", "subtitle_qc_copy",
+            "seed_qc", "nan_reseed", "audio_handoff_stale", "reseeded",
+            "hard_cut", "dialogue_qc", "dialogue_qc_reason",
+        ):
+            records[index].pop(_stale_key, None)
+        # pin_ending 下盘上那条尾巴没动，tail_signature 仍描述它，必须保留；
+        # 只有硬切把尾巴删掉了，统计量才跟着作废。
+        if hard_cut:
+            records[index].pop("tail_signature", None)
 
         records[index].update({
             "length": length,
@@ -1926,11 +2152,6 @@ class H3RepairSegmentNode(io.ComfyNode):
                if _dlg_report else {}),
             **({"dialogue_qc_reason": _dlg_reason} if _dlg_reason else {}),
         })
-        # 上一代 take 的墙钟不能再挂在这条记录上：缺字段 = 没测过，错值 = 骗人。
-        records[index].pop("wall", None)
-        # 这段现在是**真渲出来的**，不再是"磁盘上有就算"的恢复件：摘掉恢复标记，
-        # 此后续渲按缓存键严格对账（见上面 ``_repaired_key``）。
-        records[index].pop("recovered", None)
         sess.save(records, extra={k: v for k, v in manifest.items()
                                   if k not in ("version", "session", "segments")})
 
@@ -1966,18 +2187,12 @@ class MarqueeDirectorExtension(ComfyExtension):
         from . import refine_nodes
         from . import face_refine
         from . import translate_nodes
-        from . import preflight_nodes
-        # ★ 2026-09-20 旧节点下线。注册表只留现行链路（ID 见本模块开头的表）：
-        #     H3ChainSettings  →  H3PromptPackParser  →  H3Director
-        #     （+ H3StoryboardSave 存档 / H3StoryboardLoad 读档）
-        #   H3Refine（二采精修）/ H3FaceRefine（脸部修复）都是**可选外接**：
-        #   不接到 Director 的 refine / face_refine 口就不参与渲染，注册它们
-        #   不会改变任何既有链路的行为。
-        #   被删的：H3ScriptBatchRender / H3ScriptRepairSegment / H3ChainToVideo /
-        #   H3LoadSession / H3SegmentTimeline / H3ShotPrompt / H3ShotsBoard /
-        #   H3ShotRenderer —— 全部被 H3Director 取代。
-        #   H3RenderSegment / H3RepairSegment 的**类**保留（H3Director 内部直接
-        #   调它们的 execute()），但不再注册成独立节点。
+        from . import export_nodes
+        # 注册表只保留 8 个职责正交、零重复的现役节点（3 个分组）：
+        #   1 · 核心流程：H3ChainSettings / H3PromptPackParser / H3Director
+        #   2 · 画质与剧本增强：H3Refine / H3FaceRefine / H3ScriptTranslate
+        #   3 · 独立工具：H3StoryboardIO / H3Export
+        # H3RenderSegment / H3RepairSegment 的类保留供 H3Director 内部调用，不注册。
         return [
             H3ChainSettingsNode,
         ] + director.register_with_extension(self) \
@@ -1986,7 +2201,7 @@ class MarqueeDirectorExtension(ComfyExtension):
             + json_io_nodes.register_with_extension(self) \
             + refine_nodes.register_with_extension(self) \
             + face_refine.register_with_extension(self) \
-            + preflight_nodes.register_with_extension(self)
+            + export_nodes.register_with_extension(self)
 
 
 # ---------------------------------------------------------------------------

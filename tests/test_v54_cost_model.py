@@ -119,7 +119,7 @@ class CostModelTests(unittest.TestCase):
 
     def test_7_paged_advice_says_at_least(self):
         line = C.advice(54_549, 20)
-        self.assertIn("换页门槛", line)
+        self.assertIn("陡增门槛", line)
         self.assertIn("至少", line, "下界写成点估计就是在骗人：%s" % line)
         self.assertIn("MARQUEE_MAX_GEN_SECONDS", line, "建议必须指向那个真正生效的闸门")
         # 拆段的账要真的更便宜，否则这条建议没有意义

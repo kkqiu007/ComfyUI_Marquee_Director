@@ -49,7 +49,7 @@ from .core.log import log
 #   不从 .nodes 取。engine.py 在模块层导入本文件，而 nodes.py 又在自己的模块层
 #   导入 engine.py —— 从 .nodes 拿常量会撞上半初始化的模块（nodes.CATEGORY 定义
 #   在 `from .engine import` 之后）。
-CATEGORY = "ComfyUI_Marquee_Director"
+CATEGORY = "ComfyUI_Marquee_Director/2 · 画质与剧本增强"
 
 # 外接可选节点的载体类型。Director 的 face_refine 口与这个节点的输出口是同一个。
 H3FaceRefine = None  # 下面用 io.Custom 赋值（io 需要在 comfy_api 可用后导入）
@@ -885,15 +885,16 @@ def _build_node():
                         tooltip="models/ultralytics/bbox/ 里的 YOLO 权重。"),
                     io.Float.Input("confidence", display_name="检测阈值",
                                    default=0.35, min=0.05, max=0.95, step=0.05,
-                                   round=False),
+                                   round=False, advanced=True),
                     io.Combo.Input("select", display_name="选哪张脸",
                                    options=SELECT_CHOICES, default="largest_face"),
                     io.Float.Input("crop_factor", display_name="裁切倍数",
                                    default=2.5, min=1.2, max=6.0, step=0.1,
-                                   round=False,
+                                   round=False, advanced=True,
                                    tooltip="以检测框高为基准向外放大多少倍。"),
                     io.Combo.Input("canvas_mode", display_name="特写画布",
                                    options=CANVAS_CHOICES, default="auto_768",
+                                   advanced=True,
                                    tooltip="auto_768 = 跟随人脸自动定，上限 768；"
                                            "auto_1344 = 上限 1344（更清晰、更慢）；"
                                            "manual = 用下面两个框。"),
@@ -906,10 +907,10 @@ def _build_node():
                     io.Combo.Input(
                         "sampler", display_name="采样器",
                         options=["跟随一采"] + list(comfy.samplers.KSampler.SAMPLERS),
-                        default="跟随一采"),
+                        default="跟随一采", advanced=True),
                     io.Combo.Input("seed_mode", display_name="种子",
                                    options=[SEED_FOLLOW, SEED_OFFSET],
-                                   default=SEED_FOLLOW),
+                                   default=SEED_FOLLOW, advanced=True),
                     io.Combo.Input("paste_region", display_name="贴回区域",
                                    options=PASTE_CHOICES, default="face_only",
                                    tooltip="face_only = 只贴脸（矩形）；"

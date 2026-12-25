@@ -24,7 +24,7 @@ from comfy_api.latest import io
 from . import prompt_pack as pp
 from .core.log import log
 
-CATEGORY = "ComfyUI_Marquee_Director"
+CATEGORY = "ComfyUI_Marquee_Director/2 · 画质与剧本增强"
 DEFAULT_API_KEY_ENV = "H3_TRANSLATE_API_KEY"
 LEGACY_API_KEY_ENV = "AGNES_API_KEY"
 

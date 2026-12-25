@@ -98,6 +98,9 @@ _CLEAR_VRAM_TOOLTIP = (
 )
 
 
+CATEGORY_ENHANCE = "ComfyUI_Marquee_Director/2 · 画质与剧本增强"
+
+
 class H3RefineNode(io.ComfyNode):
     """Pack a second-sample pass. Wire ``refine`` into ``H3Director``'s ``refine``."""
 
@@ -106,7 +109,7 @@ class H3RefineNode(io.ComfyNode):
         return io.Schema(
             node_id="H3Refine",
             display_name="H3 二采精修（二次采样提画质）",
-            category=CATEGORY,
+            category=CATEGORY_ENHANCE,
             description=(
                 "Optional second sample pass for H3Director. Connect "
                 "`sigmas` (a denoise<1 schedule) and wire `refine` into the "
@@ -145,6 +148,19 @@ class H3RefineNode(io.ComfyNode):
                 io.Boolean.Input(
                     "clear_vram", display_name="二采前清显存", default=False,
                     advanced=True, tooltip=_CLEAR_VRAM_TOOLTIP),
+                io.LatentUpscaleModel.Input(
+                    "latent_upscale_model", display_name="潜空间放大模型",
+                    optional=True,
+                    tooltip="接 ComfyUI v0.50 原生 LatentUpscaleModelLoader 载入的 MiniMax H3 3D 潜空间放大权重；"
+                            "与下面的放大宽/高配合，先低分一采再 3D 潜空间放大（可纯放大或接 sigmas 二采精修）。"),
+                io.Int.Input(
+                    "upscale_width", display_name="放大宽度（0=不放大）", default=0,
+                    min=0, max=16384, step=32, optional=True, advanced=True,
+                    tooltip="3D 潜空间放大目标宽度（须为 32 的倍数）；0 = 不放大。"),
+                io.Int.Input(
+                    "upscale_height", display_name="放大高度（0=不放大）", default=0,
+                    min=0, max=16384, step=32, optional=True, advanced=True,
+                    tooltip="3D 潜空间放大目标高度（须为 32 的倍数）；0 = 不放大。"),
             ],
             outputs=[H3Refine.Output(display_name="refine")],
         )
@@ -152,8 +168,10 @@ class H3RefineNode(io.ComfyNode):
     @classmethod
     def execute(cls, passes=1, sampler=REFINE_FOLLOW_SAMPLER,
                 seed_mode=REFINE_SEED_FOLLOW, refine_seed=0, sigmas=None,
-                refine_model=None, clear_vram=False) -> io.NodeOutput:
-        return io.NodeOutput({
+                refine_model=None, clear_vram=False,
+                latent_upscale_model=None, upscale_width=0,
+                upscale_height=0) -> io.NodeOutput:
+        out = {
             "sigmas": sigmas,
             "model": refine_model,
             "passes": max(1, int(passes or 1)),
@@ -165,7 +183,18 @@ class H3RefineNode(io.ComfyNode):
             # 显存策略，不是渲染参数 —— session.segment_key 逐项枚举 refine 字段，
             # 没有这一项，所以勾/不勾不会让已渲段失效。
             "clear_vram": bool(clear_vram),
-        })
+        }
+        uw = int(upscale_width or 0)
+        uh = int(upscale_height or 0)
+        if latent_upscale_model is not None and uw > 0 and uh > 0:
+            if uw % 32 or uh % 32:
+                raise ValueError(
+                    "H3Refine 放大尺寸必须是 32 的倍数（当前 %dx%d）—— "
+                    "H3 的 VAE 先 ÷16 再 2×2 patchify。" % (uw, uh))
+            out["latent_upscale_model"] = latent_upscale_model
+            out["upscale_width"] = uw
+            out["upscale_height"] = uh
+        return io.NodeOutput(out)
 
 
 def register_with_extension(ext):

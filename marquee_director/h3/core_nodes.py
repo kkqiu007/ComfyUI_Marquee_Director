@@ -23,6 +23,12 @@ except ImportError as exc:  # pragma: no cover - install-time guard
         "Update ComfyUI and restart."
     ) from exc
 
+# Optional v0.50 native 3D latent upscaler node (falls back to None on older cores).
+try:
+    from comfy_extras.nodes_minimax_h3 import MiniMaxH3LatentUpscaleWithModel
+except ImportError:
+    MiniMaxH3LatentUpscaleWithModel = None
+
 # One t-unit of the packed sequence per audio latent frame, 5/3 per pixel frame.
 # The guide's audio and its picture have to be placed on that shared axis, which is
 # the only reason these two constants leave the model file.
@@ -36,6 +42,7 @@ __all__ = [
     "FRAME_PER_TOKEN",
     "FRAME_RESCALE",
     "MiniMaxH3AddGuide",
+    "MiniMaxH3LatentUpscaleWithModel",
     "MiniMaxH3ReferenceToVideo",
     "video_latent_t",
 ]

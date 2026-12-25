@@ -75,55 +75,54 @@ try:
     check(d == os.path.join(store, "take1") and s == "",
           "只有会话名时必须维持单层（不能套娃出 take1/take1），得到 %r" % d)
 
-    # ------------------------------------------------- ② 两层 + 自动版本号
+    # ------------------------------------------------- ② 一级 + 自动 v 序列号
     d, s, v = SESS.resolve_session_dir("", script="曹贼的性价比")
-    check(s == "曹贼的性价比" and v == "r1" and d == os.path.join(store, "曹贼的性价比", "r1"),
-          "剧本已知、版本留空应自动 r1，得到 %r/%r/%r" % (d, s, v))
+    check(s == "曹贼的性价比" and v == "曹贼的性价比_v1"
+          and d == os.path.join(store, "曹贼的性价比_v1"),
+          "剧本已知、会话名留空应自动 <剧本>_v1（一级目录），得到 %r/%r/%r" % (d, s, v))
     _touch_session(d)
     d2, _, v2 = SESS.resolve_session_dir("", script="曹贼的性价比")
-    check(d2 == d and v2 == "r1",
+    check(d2 == d and v2 == "曹贼的性价比_v1",
           "reuse 开着时必须接在最新一版上（断点续渲），得到 %r" % d2)
     d3, _, v3 = SESS.resolve_session_dir("", script="曹贼的性价比", fresh=True)
-    check(d3 == os.path.join(store, "曹贼的性价比", "r2") and v3 == "r2",
-          "fresh 应另开一页 r2，得到 %r/%r" % (d3, v3))
+    check(d3 == os.path.join(store, "曹贼的性价比_v2") and v3 == "曹贼的性价比_v2",
+          "fresh 应另开下一号 v2，得到 %r/%r" % (d3, v3))
+    # 裸 vN 补成 <剧本>_vN，仍然只有一级
+    d, _, v = SESS.resolve_session_dir("v7", script="曹贼的性价比")
+    check(d == os.path.join(store, "曹贼的性价比_v7") and v == "曹贼的性价比_v7",
+          "裸 v7 应补成 <剧本>_v7，得到 %r" % d)
 
-    # 名字撞车不能套娃：<剧本>/<剧本>/ 是无意义的第二层
-    d, s, v = SESS.resolve_session_dir("同名词", script="同名词")
-    check(v != s, "会话名 == 剧本名时不能生成 <剧本>/<剧本>/，得到 %r" % d)
-    check(d == os.path.join(store, "同名词", v), "撞名后应落到 <剧本>/rN，得到 %r" % d)
+    # 老两层 <剧本>/vN 有产出：原位沿用；fresh 才另开一级新目录并接在其后编号
+    two = _touch_session(os.path.join(store, "老剧本", "v18"))
+    d, s, v = SESS.resolve_session_dir("", script="老剧本")
+    check(d == two and v == "v18" and s == "老剧本",
+          "老两层目录有产出时必须沿用，得到 %r/%r/%r" % (d, s, v))
+    d, _, v = SESS.resolve_session_dir("", script="老剧本", fresh=True)
+    check(d == os.path.join(store, "老剧本_v19"),
+          "fresh 应接在老两层最大号之后落到一级 老剧本_v19，得到 %r" % d)
 
-    # 显式版本名照原样用（用户自己命名 take 的场景）
-    d, s, v = SESS.resolve_session_dir("v2暖色", script="曹贼的性价比")
-    check(s == "曹贼的性价比" and v == "v2暖色"
-          and d == os.path.join(store, "曹贼的性价比", "v2暖色"),
-          "显式版本名应被采用，得到 %r/%r" % (d, v))
+    # 显式自定义名照原样用
+    d, s, v = SESS.resolve_session_dir("暖色版", script="曹贼的性价比")
+    check(d == os.path.join(store, "暖色版") and v == "暖色版",
+          "显式自定义名应被采用，得到 %r/%r" % (d, v))
 
     # ------------------------------------------------- ① 旧单层目录原位沿用
     legacy = _touch_session(os.path.join(store, "old_take"))
     d, s, v = SESS.resolve_session_dir("old_take", script="某剧本")
     check(d == legacy and v == "old_take" and s == "",
           "旧单层目录有产出时必须沿用（否则等于强制全量重渲），得到 %r" % d)
-    # 但明确要重开一轮（fresh）就该走新布局
     d, _, _ = SESS.resolve_session_dir("old_take", script="某剧本", fresh=True)
-    check(d.startswith(os.path.join(store, "某剧本")),
-          "fresh=True 时旧目录不再截胡，应落到两层布局，得到 %r" % d)
-    # 旧位置只有个空壳（没产出）→ 不算会话目录，让位给新布局
+    check(d == os.path.join(store, "old_take"),
+          "fresh=True 时自定义名仍是一级目录，得到 %r" % d)
     os.makedirs(os.path.join(store, "empty_shell"), exist_ok=True)
     check(not SESS.is_session_dir(os.path.join(store, "empty_shell")),
           "空目录不该被认成会话（否则清理会把它当中间文件扫掉）")
-    d, _, v = SESS.resolve_session_dir("empty_shell", script="某剧本")
-    check(d == os.path.join(store, "某剧本", "empty_shell"),
-          "空壳旧目录不该截胡，应落到两层布局（版本名本身要保留），得到 %r" % d)
-
-    # 剧本夹本身不能被认成会话
-    check(not SESS.is_session_dir(os.path.join(store, "曹贼的性价比")),
-          "只含 r1/r2 子目录的剧本夹不是会话目录")
 
     # ------------------------------------------------- ③ Session 与目录同名成片
-    sess = SESS.Session("v3冷色", script="曹贼的性价比")
-    check(sess.dir == os.path.join(store, "曹贼的性价比", "v3冷色"),
+    sess = SESS.Session("v3", script="曹贼的性价比")
+    check(sess.dir == os.path.join(store, "曹贼的性价比_v3"),
           "Session.dir 与 resolve 不一致：%s" % sess.dir)
-    check(sess.name == "v3冷色" and sess.script == "曹贼的性价比",
+    check(sess.name == "曹贼的性价比_v3" and sess.script == "曹贼的性价比",
           "Session 名字/剧本归属不对：%r %r" % (sess.name, sess.script))
     check(os.path.basename(sess.dir) == sess.name,
           "成片名必须等于目录名（面板/清理按 <目录名>.mp4 认成片）")
@@ -132,10 +131,10 @@ try:
     check(os.path.isdir(sess.dir), "Session 没有把目录建出来")
 
     # from_settings：所有构造点走同一个入口，剧本名那一层不能丢
-    st = {"session_name": "v3冷色", "script_name": "曹贼的性价比"}
+    st = {"session_name": "v3", "script_name": "曹贼的性价比"}
     check(SESS.Session.from_settings(st).dir == sess.dir,
           "from_settings 与直接构造得到不同目录（会分居两地）")
-    check(SESS.Session.from_settings({"session_name": "v3冷色"}).dir != sess.dir,
+    check(SESS.Session.from_settings({"session_name": "v3"}).dir != sess.dir,
           "漏传 script_name 时应能看出差别（这正是要靠 from_settings 统一的原因）")
 
     # from_dir：认领算好的目录，不重新解析（重算的每次机会都是一次分叉）
@@ -191,7 +190,7 @@ try:
     _body = [n for n in _ast.parse(_jsrc).body
              if isinstance(n, _ast.FunctionDef) and n.name == "list_archives"]
     _ns = {"os": os, "MANIFEST_NAME": SESS.MANIFEST_NAME, "MAX_OPTIONS": 80,
-           "NO_FILE": "(暂无 JSON)", "_store_root": lambda: store}
+           "NO_FILE": "(暂无 JSON)", "store_root": lambda: store}
     exec(compile(_ast.fix_missing_locations(
         _ast.Module(body=_body, type_ignores=[])), _jpath, "exec"), _ns)
     _dir = os.path.join(store, "步骤回归", "r1")

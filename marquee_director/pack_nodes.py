@@ -56,7 +56,7 @@ from .core.log import log
 from .core.naming import safe_session_name
 from .h3.vram import memory_readout
 
-CATEGORY = "ComfyUI_Marquee_Director"
+CATEGORY = "ComfyUI_Marquee_Director/1 · 核心流程"
 
 LANG_OPTIONS = ["auto", "中文版", "英文版"]
 ISSUE_OPTIONS = ["warn", "error"]
@@ -196,11 +196,9 @@ class H3PromptPackParser(io.ComfyNode):
                 io.String.Input(
                     "session_name", display_name="会话名（版本）", default="",
                     multiline=False, optional=True, advanced=True,
-                    tooltip="落盘文件夹的**第二层**：<剧本名>/<这里填的名字>。"
-                            "留空就自动 r1、r2……同一部剧本想再渲一版、又不想"
-                            "覆盖上一版，就在这里起个名字（或者把「复用」关掉，"
-                            "让节点包自己翻页）。\n"
-                            "第一层「剧本名」取 PACK 头部的 Project。"),
+                    tooltip="落盘一级文件夹名：output/h3_continuous/<剧本名>_vN/（成片同名）。"
+                            "填 v5 即 <剧本名>_v5；留空则自动接最新号或另开下一号。\n"
+                            "「剧本名」取 PACK 头部的 Project。"),
                 io.Combo.Input(
                     "on_issue", display_name="发现问题",
                     options=ISSUE_OPTIONS, default="warn", optional=True,
@@ -232,6 +230,13 @@ class H3PromptPackParser(io.ComfyNode):
                             "只做形态与格式：**不改写你的描述文本、不翻译中文、"
                             "不合并/拆分段**——那三件事属于作者与 743 英译节点。"
                             "关掉它则按原样解析（老行为）。"),
+                # 吸收日常 storyboard.json 存档（追加在末尾且 optional，旧图零错位）。
+                io.Boolean.Input(
+                    "save_storyboard", display_name="自动存档 storyboard.json",
+                    default=False, optional=True, advanced=True,
+                    tooltip="勾选后每次解析成功自动将分镜 JSON 写入会话目录 "
+                            "output/h3_continuous/<剧本名>_vN/storyboard.json，"
+                            "无需再单独接「H3 剧本存档」节点。默认关 = 零副作用。"),
             ],
             outputs=[
                 io.String.Output("shots_json", display_name="分镜JSON"),
@@ -254,7 +259,7 @@ class H3PromptPackParser(io.ComfyNode):
     def execute(cls, pack_text=None, shots_json=None, language="auto",
                 default_duration=11.0, auto_fix=True, session_name="",
                 on_issue="warn", pack_override=None,
-                normalize=True) -> io.NodeOutput:
+                normalize=True, save_storyboard=False) -> io.NodeOutput:
         # 前端「实时编辑器」写入的覆盖优先：非空就以它代替外侧 pack_text 解析。
         # ★ 健壮性守卫：ComfyUI 的 widgets_values 是按 widget **位置**对齐的。
         #   pack_override 是后加到本 schema 的；在它之前保存的工作流只有前几个
@@ -387,6 +392,13 @@ class H3PromptPackParser(io.ComfyNode):
             },
         })
         payload = json.dumps(board, ensure_ascii=False, indent=2)
+        if save_storyboard:
+            from . import json_io_nodes as _json_io
+            _save_dir, _save_script, _save_name = session_mod.resolve_session_dir(
+                name, script=script)
+            _saved_path = _json_io.write_storyboard(_save_dir, payload)
+            report += "\n【剧本存档】已自动保存到 %s\n" % _saved_path
+            log("%s: 自动存档 -> %s", PARSE_LABEL, _saved_path)
         log("%s: %d segment(s), 剧本=%s, 会话=%s, %d issue(s), 转化 %d 处",
             PARSE_LABEL, len(segments), script, name, len(issues),
             len(norm.changes) if norm is not None else 0)

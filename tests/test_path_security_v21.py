@@ -21,6 +21,7 @@ sys.path.insert(0, PKG)
 
 from marquee_director import json_io_nodes as J                    # noqa: E402
 from marquee_director import pack as P                             # noqa: E402
+from marquee_director import session as S                          # noqa: E402
 
 
 class PathSecurityV21Tests(unittest.TestCase):
@@ -36,8 +37,10 @@ class PathSecurityV21Tests(unittest.TestCase):
             directory.mkdir(parents=True, exist_ok=True)
 
         for module, attr, value in (
-            (J, "_output_root", str(self.output)),
-            (J, "_store_root", str(self.store)),
+            (S, "output_root", str(self.output)),
+            (S, "store_root", str(self.store)),
+            (J, "output_root", str(self.output)),
+            (J, "store_root", str(self.store)),
             (P, "_input_root", self.input),
             (P, "_export_root", self.exports),
         ):
@@ -66,10 +69,10 @@ class PathSecurityV21Tests(unittest.TestCase):
         self.assertEqual(J.resolve_candidate(""), "")
         self.assertEqual(J.resolve_candidate(J.NO_FILE), "")
 
-        result = J.H3StoryboardLoad.execute(filename="session/storyboard.json")
+        result = J.H3StoryboardIO.execute(mode="load", filename="session/storyboard.json")
         self.assertEqual(result.result, ('{"ok": true}', "storyboard.json", expected))
-        self.assertNotEqual(J.H3StoryboardLoad.fingerprint_inputs(
-            filename="session/storyboard.json"), "missing")
+        self.assertNotEqual(J.H3StoryboardIO.fingerprint_inputs(
+            mode="load", filename="session/storyboard.json"), "missing")
 
     def test_traversal_and_absolute_paths_rejected(self):
         self.write_json(self.output / "secret.json")
@@ -122,7 +125,7 @@ class PathSecurityV21Tests(unittest.TestCase):
         missing = J.resolve_candidate("missing.json")
         self.assertEqual(missing, os.path.realpath(self.store / "missing.json"))
         with self.assertRaises(FileNotFoundError):
-            J.H3StoryboardLoad.execute(filename="missing.json")
+            J.H3StoryboardIO.execute(mode="load", filename="missing.json")
 
     def test_missing_relative_path_reports_the_written_path(self):
         """缺文件的相对 ``path`` 要报**用户写的那种**解释，不是第二条候选。
@@ -138,7 +141,7 @@ class PathSecurityV21Tests(unittest.TestCase):
             self.output / "h3_continuous" / "nope" / "storyboard.json"))
         self.assertNotIn("h3_continuous" + os.sep + "h3_continuous", got)
         with self.assertRaises(FileNotFoundError) as ctx:
-            J.H3StoryboardLoad.execute(path=rel)
+            J.H3StoryboardIO.execute(mode="load", path=rel)
         self.assertIn(rel.replace("/", os.sep), str(ctx.exception))
 
     def test_export_normal_relative_path_is_streamed(self):

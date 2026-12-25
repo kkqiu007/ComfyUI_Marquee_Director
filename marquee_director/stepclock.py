@@ -11,8 +11,8 @@
                             12-11 09 点那趟单步 1578 秒
 
 同一台机器、同一条链，token 只多 1.25 倍，单步却贵 10 倍，而且**逐步变贵**。
-2026-12-05 本包已经把它记在 nodes.py 的注释里（"345 帧 14.29 秒/帧 …
-那不是算力曲线，是权重在物理内存与页面文件之间来回搬"），但那是**事后**的
+（早期注释把原因直接写成"权重在物理内存与页面文件之间来回搬"，2026-12-24 实测
+不支持那句断言，已撤回，改由本模块附实测内存读数。）但那是**事后**的
 ``本段实测`` —— 段渲染完才出声，而这一档一段要跑两三个小时，于是历史上每一
 次都是"看不出为什么不动了 → 手工停掉 → 整条重来"。这个模块只补**事中**那一
 半：第一次调用就有的墙钟，超过基线就当场说，让"还要 2 小时"在第十几分钟就被
@@ -53,6 +53,64 @@ STEP_SLOW_FLOOR_SECONDS = 30.0
 
 STEP_SLOW_STEPS = 2
 #: 头几步本来就被"权重首次上卡"污染，且至少要 2 个样本才谈得上"最慢/最快"。
+
+#: 本会话已实测的 ``(视频 token, 中位秒/步, 标签)`` —— **进程级**，一次渲染一份历史。
+#: 存在的理由是 12-24 那一趟：costmodel 的锚点表说 39 秒/步、于是 ETA 报「≈ 17.2 分钟」，
+#: 同一趟同一段实测中位 83.3 秒/步、重渲 151.3 秒/步（真烧了 50.9 分钟）。锚点是
+#: **别的日子**在同一台机器上量的，它只能当第一段的先验；从第二段起，本会话自己的
+#: 数就是更好的估计。:func:`~marquee_director.costmodel.per_step_seconds_measured`
+#: 读这张表，并在文案里说明用的是哪一档来源。
+_SESSION_NOTES = []
+
+
+def note_measurement(tokens, median_seconds, label="", calls=0):
+    """记一笔本会话实测（``note()`` 每次段末小结都会调；测试也可直接喂）。
+
+    ``calls`` = 这一笔是从几次去噪调用里量出来的。**带它才能算一整趟重渲的账**：
+    秒/步 × 调用数 = 这一刀多久，而烧字幕止损那条判断要的就是这个数
+    （见 ``nodes.py`` 的 dialogue_copy 分支）。缺了它只能说"每步多少秒"，
+    说不了"再烧一次要几分钟"。
+    """
+    try:
+        n, s = int(tokens), float(median_seconds)
+        c = int(calls or 0)
+    except (TypeError, ValueError):
+        return
+    if n > 0 and s > 0:
+        _SESSION_NOTES.append((n, s, str(label or ""), c))
+
+
+def latest_measurement():
+    """本会话最近一次实测的 ``(视频 token, 中位秒/步)``；没量过 → ``(None, None)``。
+
+    取**最近**而不是最快：这台机器的每步成本在一段链里是单调变贵的（12-24：50.7 →
+    83.3 → 151.3 秒/步），拿第一段的读数给第六段估 ETA 就是骗人。
+    """
+    for tokens, secs, _label, _calls in reversed(_SESSION_NOTES):
+        return tokens, secs
+    return None, None
+
+
+def latest_price():
+    """最近一次实测的 ``(中位秒/步, 该笔覆盖的去噪调用数)``；没量过 → ``(None, None)``。
+
+    与 :func:`latest_measurement` 同一笔账，只是把调用数也带出来 —— 用来把"秒/步"
+    折算成"这一趟要几分钟"。调用数为 0（老记录直接喂 token/秒）时返回 0，
+    调用方**不许**拿它编出分钟数。
+    """
+    for tokens, secs, _label, calls in reversed(_SESSION_NOTES):
+        return secs, calls
+    return None, None
+
+
+def session_measurements():
+    """本会话实测账的副本（测试与诊断用）。"""
+    return list(_SESSION_NOTES)
+
+
+def reset_session():
+    """清空本会话实测账（离线测试之间互不污染；包内正常运行不调）。"""
+    del _SESSION_NOTES[:]
 
 
 class StepClockState(object):
@@ -115,10 +173,22 @@ def verdict(state: Optional[StepClockState]) -> Optional[str]:
             % (state.label, state.steps, slow, fast, slow / max(fast, 1e-6)))
     if left > 0:
         line += "；剩下 %d 步按最慢的一步估 ≈ %.0f 分钟" % (left, left * slow / 60.0)
-    line += (" —— 帧数没有贵这么多倍的话，慢的就不是算力，而是权重在物理内存与页面文件"
-             "之间来回搬（本机实测 345 帧 / 68k token 每步 8~11 分钟，192 帧 / 45k token "
-             "每步 47~71 秒）。能做的只有两件：把这一镜拆短，或者腾出物理内存。")
+    # 只写实测读数，不点未证实根因（12-24 本机计数器不支持「页面文件来回搬」）。
+    line += ("。此刻实测：%s。" % _residency())
+    line += ("可对照：段长上限见 MARQUEE_MAX_GEN_SECONDS；本包旋钮 MARQUEE_MAX_PIN_GB"
+             "（见 README 参数表）。历史实测：12-11 345 帧 / 68k token 每步 8~11 分钟，"
+             "192 帧 / 45k token 每步 47~71 秒；12-24 v16 同一段后续跑出现 50.7 → 83.3 → "
+             "151.3 → 369.0 秒/步，而 ``POST /free`` 后可用物理内存由 6.67 GB 回到 22.12 GB。")
     return line
+
+
+def _residency():
+    """驻留读数；拿不到（老核心 / 非 Windows / 没装 psutil）就说"没量到"。"""
+    try:
+        from .h3.vram import residency_line
+        return residency_line() or "本进程内存读数没量到"
+    except Exception:
+        return "本进程内存读数没量到"
 
 
 def note(state: Optional[StepClockState]) -> str:
@@ -132,6 +202,7 @@ def note(state: Optional[StepClockState]) -> str:
         return ""
     vals = sorted(state.secs)
     mid = vals[len(vals) // 2]
+    note_measurement(state.tokens, mid, state.label, len(state.secs))
     line = ("步时 %s：%d 次去噪调用，最快 %.1f 秒、中位 %.1f 秒、最慢 %.1f 秒，累计 %.1f 分钟"
             % (state.label, len(state.secs), vals[0], mid, vals[-1], sum(state.secs) / 60.0))
     if state.tokens:
@@ -143,6 +214,15 @@ def note(state: Optional[StepClockState]) -> str:
             else:
                 line += "；视频 token %d，档位 %s（该档实测段平均 %.0f 秒/步）" % (
                     state.tokens, _cm.regime(state.tokens), _cm.per_step_seconds(state.tokens))
+                # ★ 同一段里"锚点说 39 秒/步"和"本段实测中位 151.3 秒/步"并存时，必须
+                #   点出来差多少倍，否则下一段开跑前那句成本估算看起来仍然可信。
+                #   12-24 段 2 重渲就是这一 shape：中位 151.3 / 最慢 189.0，而同一行
+                #   括号里写着"该档实测段平均 39 秒/步"。
+                _anchor = _cm.per_step_seconds(state.tokens)
+                if _anchor > 0 and mid >= _anchor * _cm.REGIME_DRIFT_MULT:
+                    line += ("；本段实测比该档锚点贵 %.1f 倍（%.1f vs %.0f 秒/步）——"
+                             "锚点是别的日子在这台机器上量的，从现在起按本段实测算账"
+                             % (mid / _anchor, mid, _anchor))
         except Exception:
             pass
     return line
@@ -164,8 +244,36 @@ def _latent_of(args: Any):
     return None
 
 
+def _video_shape(obj: Any, apply_model: Any = None):
+    """The **video stream's** shape, whatever form the latent arrives in.
+
+    ★ 2026-12-21 修：采样器把 H3 的 AV latent **打包**成 ``[B, 1, elems]`` 再交给
+      模型（comfy/samplers.py:1300 ``pack_latents``），并把每条流的原始形状挂在
+      模型 wrapper 上（``inner_model.latent_shapes``）。而 ``costmodel.video_tokens``
+      认的是**未打包**的 ``(B, C, T, H, W)``。于是读打包形状算出来的 token 数是
+      垃圾：本机 14:52 实测读到 **1477280**，而那一段（294 帧 / 800×448 / latent
+      28×50）真实值约 **3 万** —— 成本模块自己也把这个数判成"不采信"（超出锚点表
+      实测上界 8 倍以上），于是那一趟**整段没有成本估算**。
+    """
+    shapes = getattr(getattr(apply_model, "__self__", None), "latent_shapes", None)
+    if shapes and obj is not None:
+        try:
+            import comfy.utils
+            streams = comfy.utils.unpack_latents(obj, shapes)
+            if streams:
+                return tuple(int(v) for v in streams[0].shape)
+        except Exception:
+            pass
+    shape = getattr(obj, "shape", None)
+    try:
+        return tuple(int(v) for v in shape) if shape is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def observe(state: Optional[StepClockState], args: Any,
-            emit: Optional[Callable[[str], None]] = None) -> None:
+            emit: Optional[Callable[[str], None]] = None,
+            apply_model: Any = None) -> None:
     """在首个模型调用开始前认出 token 数并报估算；实测慢步仍由 ``verdict`` 报。
 
     不能等完整去噪步后再报 token 估算：dense attention 的首步可能耗时十几分钟，
@@ -175,7 +283,7 @@ def observe(state: Optional[StepClockState], args: Any,
         return
     if not state.tokens:
         obj = _latent_of(args)
-        shape = getattr(obj, "shape", None)
+        shape = _video_shape(obj, apply_model)
         if shape is not None:
             try:
                 from .costmodel import video_tokens
@@ -233,7 +341,7 @@ def wrap(model, settings=None, clock: Callable[[], float] = time.perf_counter,
             state.t_open = None       # 计时本身坏掉就哑掉，绝不牵连采样
         try:
             if emit is not None:
-                observe(state, args, emit)
+                observe(state, args, emit, apply_model)
                 line = verdict(state)  # 慢判据：latch 一次，只出声不干预
                 if line:
                     emit(line)

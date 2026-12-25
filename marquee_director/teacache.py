@@ -45,6 +45,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from typing import Any, Callable, Optional
 
@@ -83,11 +84,37 @@ class TeaCacheState:
         self.real_count = 0
 
 
+def _pause_malloc_graph():
+    """Pause ComfyUI v0.50 malloc_graph when saving cross-step cache tensors."""
+    try:
+        import comfy.model_prefetch as mp
+        fn = getattr(mp, "pause_malloc_graph", None)
+        if callable(fn):
+            return fn()
+    except Exception:
+        pass
+    return contextlib.nullcontext()
+
+
+def _clone_tensor_or_nested(value):
+    """Clone a tensor or ComfyUI NestedTensor so in-place ops cannot alias cache."""
+    if getattr(value, "is_nested", False) and hasattr(value, "unbind"):
+        try:
+            parts = [t.detach().clone() for t in value.unbind()]
+            return type(value)(parts)
+        except Exception:
+            pass
+    return value.detach().clone()
+
+
 def rel_l1(current: torch.Tensor, previous: torch.Tensor) -> float:
     """Relative L1 distance between two tensors, on any device.
 
     Uses float32 accumulation to avoid bf16/fp16 saturation on large tensors.
     """
+    if getattr(current, "is_nested", False) and getattr(previous, "is_nested", False):
+        current = current.unbind()[0]
+        previous = previous.unbind()[0]
     diff = (current.float() - previous.float()).abs().mean()
     ref = previous.float().abs().mean().clamp(min=1e-8)
     return (diff / ref).item()
@@ -134,6 +161,7 @@ def make_wrapper(
     start_step: int,
     end_step: int,
     total_steps: int,
+    prev_wrapper: Optional[Callable[..., torch.Tensor]] = None,
 ) -> Callable[..., torch.Tensor]:
     """Return a ``unet_wrapper_function`` compatible with ModelPatcher.
 
@@ -141,6 +169,7 @@ def make_wrapper(
     ``fn(apply_model, {"input": x, "timestep": t, "c": conds})`` on every
     sampling step. We wrap it to decide reuse-vs-real.
     """
+    effective_end = end_step if end_step >= 0 else total_steps + end_step
 
     def wrapper(apply_model, args) -> torch.Tensor:
         x = args["input"]
@@ -148,20 +177,39 @@ def make_wrapper(
         if should_reuse(state, x, thresh, start_step, end_step, total_steps):
             state.reuse_count += 1
             state.step_idx += 1
-            # Reuse previous output. Note: this assumes the model output is a
+            # Reuse previous output (cloned so downstream in-place ops cannot
+            # mutate cached tensors). Note: this assumes the model output is a
             # velocity/noise-prediction that changes slowly across steps -- true
             # for standard v-prediction / rectified-flow DiTs including H3.
-            return state.prev_output
+            return _clone_tensor_or_nested(state.prev_output)
 
-        # Real forward pass
-        output = apply_model(x, args["timestep"], **args["c"])
-        state.prev_input = x.detach()
-        state.prev_output = output.detach()
+        # Real forward pass (chain any pre-existing wrapper instead of clobbering it)
+        if prev_wrapper is not None:
+            output = prev_wrapper(apply_model, args)
+        else:
+            output = apply_model(x, args["timestep"], **args["c"])
         state.real_count += 1
         state.step_idx += 1
+        # Once past the reusable window, drop cached tensors immediately so they
+        # do not sit in VRAM through the final steps and VAE decode.
+        if state.step_idx >= effective_end:
+            state.prev_input = None
+            state.prev_output = None
+        else:
+            with _pause_malloc_graph():
+                state.prev_input = _clone_tensor_or_nested(x)
+                state.prev_output = _clone_tensor_or_nested(output)
         return output
 
     return wrapper
+
+
+def release(state: Optional[TeaCacheState]) -> None:
+    """Drop cached GPU tensors on ``state`` while preserving step counters."""
+    if state is None:
+        return
+    state.prev_input = None
+    state.prev_output = None
 
 
 def _steps_of(sigmas) -> int:
@@ -305,10 +353,11 @@ def wrap(model, settings):
     state = TeaCacheState()
     state.reset()
     patched = model.clone()
+    prev_wrapper = patched.model_options.get("model_function_wrapper")
     patched.set_model_unet_function_wrapper(
         make_wrapper(state=state, thresh=thresh,
                      start_step=start_step, end_step=end_step,
-                     total_steps=steps))
+                     total_steps=steps, prev_wrapper=prev_wrapper))
     # 与上游节点一致：把 state 也塞一份进 model_options，方便以后挂统计面板。
     patched.model_options.setdefault("teacache", {})["state"] = state
     return patched, state

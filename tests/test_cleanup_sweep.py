@@ -312,7 +312,7 @@ def test_preview_and_sweep_share_one_root_and_one_verdict():
     fake_queue(currently_running={}, queue=[])            # 空闲队列，走非 force 分支
 
     check(os.path.normcase(CLEAN._session_root())
-          == os.path.normcase(os.path.join(CLEAN._output_root(), SESS.ROOT)),
+          == os.path.normcase(os.path.join(SESS.output_root(), SESS.ROOT)),
           "预览与删除必须同源：会话根 == 输出根/h3_continuous")
 
     view = CLEAN.preview()

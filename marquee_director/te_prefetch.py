@@ -117,6 +117,23 @@ def _report_once(wants):
              "the shim that replaces the comfy/text_encoders/llama.py patch, "
              "which a ComfyUI update reverts. Set MARQUEE_TE_PREFETCH=0 to "
              "disable.", wants)
+    # ★ 2026-12-21：flag 打开 ≠ 上游会建队列。上游 make_prefetch_queue 的第一道
+    #   门是 ``NUM_STREAMS == 0`` —— 启动参数带 --disable-async-offload 时它恒为 0，
+    #   于是整条预取搬运路径都不会建立，shim 恢复的这个 flag 实际上没有效果。
+    #   不把这件事说出来，用户会看到"shim 装了"却等不到提速，日志里查不到原因。
+    try:
+        import comfy.model_management as mm
+        streams = int(getattr(mm, "NUM_STREAMS", 0) or 0)
+    except Exception:
+        return
+    if streams == 0:
+        warn("text-encoder prefetch: 但上游现在**不会建预取队列**"
+             "（NUM_STREAMS=0，通常是启动参数里的 --disable-async-offload），"
+             "所以这次恢复的 flag 实际不生效 —— TE 编码仍然是逐层串行搬运，"
+             "没有搬运/计算重叠。去掉那个启动参数即可恢复"
+             "（速度上的事）。"
+             "★ 它跟 2026-12-21 那种 CUDA 非法访存**无关**：本机带着这个参数崩过、"
+             "去掉也崩过，同一类崩法 —— 它只影响速度，不影响会不会崩。")
 
 
 def install():
@@ -146,32 +163,45 @@ def install():
         _installed = True
         return True
 
+    try:
+        orig_sig = inspect.signature(original)
+    except (TypeError, ValueError):
+        orig_sig = None
+
     # ★ *args/**kwargs 而不是写死三个位置参数（2026-12-03）：上游只要多一个
     #   参数、或调用方按关键字传 device=，写死签名会在**进入 try 之前**就
     #   TypeError —— 那是整个文本编码路径，不是"少省几分钟"。宽签名把任何
     #   形态原样转给上游；真正要改的 transformer_options 从绑定后的实参里取。
     def make_prefetch_queue(*args, **kwargs):
-        try:
-            bound = inspect.signature(original).bind(*args, **kwargs)
-            options = bound.arguments.get("transformer_options")
-            if options is None:
-                options = bound.arguments.get("options")
-        except Exception:
-            options = None
-        if not isinstance(options, dict):
+        bound = None
+        opt_key = None
+        options = None
+        if orig_sig is not None:
+            try:
+                bound = orig_sig.bind(*args, **kwargs)
+                if "transformer_options" in bound.arguments:
+                    opt_key = "transformer_options"
+                    options = bound.arguments["transformer_options"]
+                elif "options" in bound.arguments:
+                    opt_key = "options"
+                    options = bound.arguments["options"]
+            except Exception:
+                bound = None
+        if bound is None or not isinstance(options, dict):
             # 认不出参数形态就原样放行 —— shim 绝不能连累渲染。
             return original(*args, **kwargs)
+        call_args, call_kwargs = args, kwargs
         try:
             if not options.get("prefetch_dynamic_vbars", False):
                 options = _restore(options)
-            bound.arguments["transformer_options"] = options
-            return original(*bound.args, **bound.kwargs)
+            bound.arguments[opt_key] = options
+            call_args, call_kwargs = bound.args, bound.kwargs
         except Exception as exc:
             # A shim that can take down a render is worse than the wasted
             # minutes it saves, so any surprise falls back to upstream exactly.
             warn("text-encoder prefetch shim skipped this "
                         "call (%s: %s)", type(exc).__name__, exc)
-            return original(*args, **kwargs)
+        return original(*call_args, **call_kwargs)
 
     make_prefetch_queue._marquee_te_prefetch = True
     mp.make_prefetch_queue = make_prefetch_queue

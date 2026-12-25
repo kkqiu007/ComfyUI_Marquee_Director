@@ -165,7 +165,7 @@ class CleanupStateTests(unittest.TestCase):
             fake_common.log = lambda *args, **kwargs: None
             marker = os.path.join(session_dir, "seg_01.sidecars.pending")
             with mock.patch.object(C, "_session_root", return_value=store), \
-                    mock.patch.object(C, "_output_root", return_value=out), \
+                    mock.patch.object(S, "output_root", return_value=out), \
                     mock.patch.dict(sys.modules,
                                     {TEST_PACKAGE + ".common": fake_common}):
                 # ★ v66：标记在 = 提交在飞 = force 也不许动这个目录。这一段先钉住

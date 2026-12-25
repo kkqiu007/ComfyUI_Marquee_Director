@@ -90,7 +90,7 @@ ANCHORS = (
 #: 这是一个**下界**，出声时必须带"至少"。取三行里最小的 468，宁可预测短了被现实打脸。
 PAGED_STEP_SECONDS = 468.0
 
-#: 弯折区（线性上限与换页门槛之间）的取值：12-09 的 65 690 总 token 档相邻步差
+#: 弯折区（线性上限与陡增门槛之间）的取值：12-09 的 65 690 总 token 档相邻步差
 #: 105-122 秒，换算到段平均口径要乘 dense→段平均的比（≈0.75）→ 约 80 秒。
 KNEE_STEP_SECONDS = 80.0
 
@@ -167,15 +167,41 @@ def per_step_seconds(tokens):
     return PAGED_STEP_SECONDS
 
 
-def predict_minutes(tokens, steps):
-    """这一段光去噪要多少分钟（不含 TE / VAE / 落盘那 ~4 分钟固定项）。"""
+#: 本段实测中位超过锚点这么多倍，就在文案里点出来（stepclock 用）。
+REGIME_DRIFT_MULT = 1.5
+
+
+def per_step_seconds_measured(tokens, steps=None):
+    """这一段该按多少秒/步估 —— **优先本会话实测**，没有实测才退回锚点表。
+
+    返回 ``(秒/步, 来源文本)``。锚点表是 12-11 那天在这台机器上量的，只能当第一段的
+    先验：12-24 那一趟 token 从 35235 **跌到** 29160，实测中位却从 50.7 涨到 83.3、
+    重渲涨到 151.3 秒/步，而 ETA 行照旧写"≈ 39 秒/步 / 本段总账 ≈ 17.2 分钟"，
+    真烧了 50.9 分钟。用本会话最近一次的实测当单价，是当场就能对上的数。
+
+    取最近一次而不是取最小：本机的每步成本在一段链里单调变贵，最小值属于过去。
+    """
+    from . import stepclock as _sc      # 惰性：stepclock 也只在函数体里 import 本模块
+    tokens_seen, secs = _sc.latest_measurement()
+    if secs:
+        return float(secs), "本会话实测中位（第 %d 次实测，%s token，不是锚点表）" % (
+            len(_sc.session_measurements()), tokens_seen)
+    return per_step_seconds(tokens), "锚点表"
+
+
+def predict_minutes(tokens, steps, use_session=False):
+    """这一段光去噪要多少分钟（不含 TE / VAE / 落盘那 ~4 分钟固定项）。
+
+    ``use_session=True`` 时单价走 :func:`per_step_seconds_measured`（本会话实测优先）。
+    """
     try:
         n_steps = int(steps)
     except (TypeError, ValueError):
         n_steps = 0
     if n_steps <= 0:
         return 0.0
-    return per_step_seconds(tokens) * n_steps / 60.0
+    price = per_step_seconds_measured(tokens)[0] if use_session else per_step_seconds(tokens)
+    return price * n_steps / 60.0
 
 
 def fixed_tail_minutes(passes=3, decode=46.0, encode=70.0, te=47.0):
@@ -228,21 +254,25 @@ def advice(tokens, steps):
     mins = predict_minutes(tokens, steps)
     tail = fixed_tail_minutes()
     if kind == "linear":
+        price, src = per_step_seconds_measured(tokens)
+        mins = price * steps / 60.0
+        anchor = per_step_seconds(tokens)
+        note = "" if src == "锚点表" else "（单价来源：%s；锚点是 %.0f 秒/步）" % (src, anchor)
         return ("本段视频 token %d，在实测线性档（≤%d）—— 段平均 ≈ %.0f 秒/步 × %d 步，"
-                "本段总账 ≈ %.1f 分钟（去噪 %.1f + 固定项 %.1f）"
-                % (int(tokens), LINEAR_VIDEO_TOKENS, per_step_seconds(tokens),
-                   steps, mins + tail, mins, tail))
+                "本段总账 ≈ %.1f 分钟（去噪 %.1f + 固定项 %.1f）%s"
+                % (int(tokens), LINEAR_VIDEO_TOKENS, price, steps,
+                   mins + tail, mins, tail, note))
     if kind == "knee":
-        return ("本段视频 token %d，已进弯折区（线性上限 %d，换页门槛 %d）—— 按 12-09 该档"
-                "实测 ≈ %.0f 秒/步，本段 ≈ %.1f 分钟；再长就掉进换页档，段长上限见 "
+        return ("本段视频 token %d，已进弯折区（线性上限 %d，陡增门槛 %d）—— 按 12-09 该档"
+                "实测 ≈ %.0f 秒/步，本段 ≈ %.1f 分钟；再长单步还会陡增，段长上限见 "
                 "MARQUEE_MAX_GEN_SECONDS" % (int(tokens), LINEAR_VIDEO_TOKENS,
                                              PAGED_VIDEO_TOKENS, KNEE_STEP_SECONDS,
                                              mins + tail))
     halves = 2
     per_half = predict_minutes(max(1, int(tokens) // halves), steps) + tail
-    return ("本段视频 token %d，跨过实测换页门槛（%d 起）—— 12-11 实测该档 dense 窗口单步 "
-            "468/477/687 秒，按最小的 %.0f 秒算整段去噪**至少** %.0f 分钟；该档的**解码尾**"
-            "同样换页（345 帧实测第一路 >25 分钟仍未解完，线性档三段只要 2.3--3.8 分钟），"
+    return ("本段视频 token %d，跨过实测陡增门槛（%d 起）—— 12-11 实测该档 dense 窗口单步 "
+            "468/477/687 秒（只报实测下界，不指定机制），按最小的 %.0f 秒算整段去噪**至少** %.0f 分钟；该档的**解码尾**"
+            "在 12-11 那一趟也显著变慢（345 帧实测第一路 >25 分钟仍未解完，线性档三段只要 2.3--3.8 分钟），"
             "所以整段总账只会比这个数更大。同样内容拆成 %d 段 ≈ %.0f 分钟"
             "（每段多付 %.1f 分钟固定开销，那是线性档的实测单价）。"
             "★ 拆这刀由你在剧本里把这一镜写成两镜，节点不替你拆。"
