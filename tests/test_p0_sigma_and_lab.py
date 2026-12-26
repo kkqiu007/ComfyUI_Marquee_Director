@@ -196,7 +196,10 @@ class ExportWiringTests(unittest.TestCase):
                         src.index("lab_chroma_profile("),
                         "LAB 偏移没有排在亮度稳定之后")
         self.assertIn("gains=gains", src)
-        self.assertIn("loader=load_clip", src)
+        self.assertTrue(
+            "loader=load_clip" in src or "loader=_lab_loader" in src,
+            "join() 必须通过 load_clip（或其无音频包装 _lab_loader）加载视频帧",
+        )
 
 
 class LabChromaAlignTests(unittest.TestCase):

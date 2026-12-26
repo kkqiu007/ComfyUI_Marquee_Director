@@ -816,8 +816,7 @@ class DirectorFlowV21Tests(unittest.TestCase):
               "DECODE_CONSENSUS_MIN_PIXELS": 300_000}
         _load_defs(SOURCE / "engine.py",
                    {"_decode_with_attention", "_decode_pixels",
-                    "_consensus_applies", "_dequant_applies",
-                    "_decode_video"}, ns)
+                    "_consensus_applies", "_decode_video"}, ns)
 
         class CpuVAE:
             device = types.SimpleNamespace(type="cpu")
@@ -848,140 +847,24 @@ class DirectorFlowV21Tests(unittest.TestCase):
         self.assertFalse(gpu_vae.int8_enabled)
         self.assertTrue(module.COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE)
 
-    def test_high_resolution_gpu_vae_dequantizes_weights_and_restores(self):
-        import torch
-
-        module = types.SimpleNamespace(COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE=True)
-        comfy = types.SimpleNamespace(
-            model_management=types.SimpleNamespace(
-                soft_empty_cache=Mock(),
-                # 模拟 8 GB 卡采样后只剩 500 MB：高分辨率解码必须先退显存
-                get_free_memory=lambda device: 500 * 1024 * 1024,
-                unload_all_models=Mock()),
-            quant_ops=types.SimpleNamespace(QuantizedTensor=type("QuantizedTensor", (), {})))
-        ns = {"minimax_vae": module, "torch": torch, "log": Mock(), "comfy": comfy, "os": os,
-              "DECODE_PASSES": 3, "DECODE_TILE_SIZES": (256, 384, 192),
-              "DECODE_CONSENSUS_MIN_PIXELS": 300_000}
-        _load_defs(SOURCE / "engine.py",
-                   {"_decode_with_attention", "_decode_pixels", "_consensus_applies",
-                    "_dequant_applies", "_decode_video_gpu_unquantized",
-                    "_decode_video"}, ns)
-        cuda = torch.device("cuda")
-        cpu = torch.device("cpu")
-
-        class Model:
-            def __init__(self):
-                self.to = Mock()
-
-            def modules(self):
-                return []
-
-            def parameters(self):
-                return []
-
-        class Patcher:
-            def __init__(self, clones):
-                self.load_device = cuda
-                self.offload_device = cpu
-                self.model = Model()
-                self.detach = Mock()
-                self.clones = clones
-
-            def is_dynamic(self):
-                return True
-
-            def clone(self, disable_dynamic=False):
-                clone = Patcher(self.clones)
-                self.clones.append(clone)
-                return clone
-
-        class HighResVAE:
-            device = cuda
-            vae_dtype = torch.float16
-
-            def __init__(self):
-                self.patcher = Patcher([])
-                self.original_patcher = self.patcher
-                self.first_stage_model = types.SimpleNamespace(
-                    vae_ratio=16, model=self.patcher.model)
-                self.original_model = self.first_stage_model
-                self.decode_device = None
-                self.decode_dtype = None
-
-            def decode(self, latent):
-                self.decode_device = self.device
-                self.decode_dtype = self.vae_dtype
-                self.int8_enabled = module.COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE
-                return "decoded"
-
-        vae = HighResVAE()
-        latent = types.SimpleNamespace(shape=(1, 24, 1, 34, 60))
-        # 旧反量化路径默认关闭；显式打开才走它。
-        old_env = os.environ.get("MARQUEE_VAE_DEQUANT")
-        os.environ["MARQUEE_VAE_DEQUANT"] = "1"
-        try:
-            self.assertEqual(ns["_decode_video"](vae, latent), "decoded")
-        finally:
-            if old_env is None:
-                os.environ.pop("MARQUEE_VAE_DEQUANT", None)
-            else:
-                os.environ["MARQUEE_VAE_DEQUANT"] = old_env
-        self.assertEqual(vae.decode_device, cuda)
-        self.assertEqual(vae.decode_dtype, torch.float16)
-        self.assertFalse(vae.int8_enabled)
-        self.assertEqual(vae.device, cuda)
-        self.assertEqual(vae.vae_dtype, torch.float16)
-        self.assertEqual(vae.first_stage_model, vae.original_model)
-        self.assertEqual(vae.patcher, vae.original_patcher)
-        self.assertEqual(vae.patcher.load_device, cuda)
-        self.assertEqual(vae.patcher.offload_device, cpu)
-        self.assertTrue(module.COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE)
-        vae.original_patcher.detach.assert_called_once_with(unpatch_all=False)
-        vae.original_patcher.clones[0].model.to.assert_called_once_with(torch.float16)
-        comfy.model_management.unload_all_models.assert_called_once_with()
-
     def test_high_resolution_decode_defaults_to_native_quantized_vae(self):
-        """默认必须走原生量化 VAE，不是 CPU 反量化。
-
-        2026-12-02 的**受控** A/B（同一份干净 latent，两次渲染之间唯一的变量
-        就是解码路径）：
-          · 原生量化 vae.decode —— 画面干净，肉眼看不到任何块状花屏；
-          · CPU 反量化 —— 输出含 NaN，离线复现整帧全黑，生产日志里表现为
-            "repaired 766 transient 16x16 decoder patch(es)"。
-        第一次 A/B 得出的相反结论是因为种子不同、且当时 latent 里还带着爆掉的
-        token，把「latent 有毒」错算到了原生路径头上。
-        """
+        """默认必须走原生量化 VAE 多几何中值解码（已移除证伪的 CPU 反量化死路径）。"""
         import torch
 
         ns = {"os": os, "torch": torch,
               "DECODE_PASSES": 3, "DECODE_TILE_SIZES": (256, 384, 192),
               "DECODE_CONSENSUS_MIN_PIXELS": 300_000,
               "_decode_with_attention": lambda vae, latent: "native",
-              "_decode_video_consensus": lambda vae, latent: "consensus",
-              "_decode_video_gpu_unquantized": lambda vae, latent: "dequant"}
+              "_decode_video_consensus": lambda vae, latent: "consensus"}
         _load_defs(SOURCE / "engine.py",
-                   {"_decode_pixels", "_consensus_applies", "_dequant_applies",
-                    "_decode_video"}, ns)
+                   {"_decode_pixels", "_consensus_applies", "_decode_video"}, ns)
 
         class V:
             device = torch.device("cuda")
-            # tile_size 是真 VAE 的固有属性（comfy/ldm/minimax/vae.py:611，默认 256），
-            # 桩里必须给：没有它 = 这份 VAE 不切 tile = 换 tile 尺寸重解一遍是纯浪费。
             first_stage_model = types.SimpleNamespace(vae_ratio=16, tile_size=256)
 
         latent = types.SimpleNamespace(shape=(1, 24, 1, 34, 60))
-        old_env = os.environ.get("MARQUEE_VAE_DEQUANT")
-        try:
-            os.environ.pop("MARQUEE_VAE_DEQUANT", None)
-            # 高分辨率默认走多几何中值解码（不是单路，也不是反量化）
-            self.assertEqual(ns["_decode_video"](V(), latent), "consensus")
-            os.environ["MARQUEE_VAE_DEQUANT"] = "1"
-            self.assertEqual(ns["_decode_video"](V(), latent), "dequant")
-        finally:
-            if old_env is None:
-                os.environ.pop("MARQUEE_VAE_DEQUANT", None)
-            else:
-                os.environ["MARQUEE_VAE_DEQUANT"] = old_env
+        self.assertEqual(ns["_decode_video"](V(), latent), "consensus")
 
     def test_consensus_decode_varies_tile_geometry_and_takes_median(self):
         """三路 tile 几何取中值：只在某一路出现的 16x16 坏块必须被投出去。

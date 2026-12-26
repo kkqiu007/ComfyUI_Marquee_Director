@@ -112,7 +112,8 @@ def js_code():
       的行号从那一处起集体前移（本文件早期版本就这么错位了 54 行，报出来的
       "第 6808 行"其实是 6862 行）。用 ``[ \\t]*``。
     """
-    src = open(JS_PATH, encoding="utf-8", errors="replace").read()
+    from _frontend_source import read_frontend_js
+    src = read_frontend_js(ROOT)
     src = re.sub(r"/\*.*?\*/",
                  lambda m: re.sub(r"[^\n]", " ", m.group(0)), src, flags=re.S)
     src = re.sub(r"(?m)^[ \t]*//.*$", " ", src)
@@ -591,7 +592,8 @@ for pat, label in ((r"\.debug\b", "属性取用"),
     m = re.search(pat, CODE)
     check(m is None, "面板出现了 .debug 的%s写法（%s）—— debug 子树是给人看的，"
                      "一旦被读就变成契约，删它就得改前端" % (label, m and m.group(0)))
-check(re.search(r"\.debug\b", open(JS_PATH, encoding="utf-8", errors="replace").read())
+from _frontend_source import read_frontend_js
+check(re.search(r"\.debug\b", read_frontend_js(ROOT))
       is None, "原始源码里出现了 .debug（连注释都别写，免得下一个人照着用）")
 
 # 非面板端点必须留在表里（第 4 步差点把 curl 通道当死路由删了）

@@ -374,10 +374,9 @@ def _asr(processor, model, chunk):
     if chunk.size < 16000 // 4:
         return "", float("nan")
     inputs = processor(chunk, sampling_rate=16000, return_tensors="pt")
-    with torch.inference_mode():
-        gen = model.generate(**inputs, language="zh", task="transcribe",
-                             max_new_tokens=120, no_repeat_ngram_size=3,
-                             return_dict_in_generate=True, output_scores=True)
+    gen = model.generate(**inputs, language="zh", task="transcribe",
+                         max_new_tokens=120, no_repeat_ngram_size=3,
+                         return_dict_in_generate=True, output_scores=True)
     text = processor.batch_decode(gen.sequences,
                                   skip_special_tokens=True)[0].strip()
     scores, ids = gen.scores, gen.sequences[0]

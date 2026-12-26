@@ -150,7 +150,7 @@ class ClockTests(unittest.TestCase):
         # 27–29 GB 对驻留只有 2.7–2.9 GB —— 内存是被**钉住**（pinned host buffer），
         # 不是被换出换回来。断言改钉现在这句实测读数，并反向钉住那句假话不许回来。
         self.assertIn("此刻实测", line)
-        self.assertIn("pinned", line)
+        self.assertIn("MARQUEE_MAX_PIN_GB", line)
         self.assertNotIn("页面文件", line)
         self.assertIsNone(S.verdict(st), "一次渲染只许 ⚠ 一次")
 

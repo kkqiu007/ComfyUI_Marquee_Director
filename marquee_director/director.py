@@ -1820,6 +1820,94 @@ def _ref_view_boxes(image):
         return []
 
 
+def _pad_view_to_aspect(view, min_aspect=0.42):
+    """白底立绘单视图左右对称补白至最小宽高比，避免瘦长格越界或与邻居粘合。"""
+    h, w = int(view.shape[1]), int(view.shape[2])
+    if h <= 0 or w <= 0 or float(w) / float(h) >= min_aspect:
+        return view
+    target_w = int(math.ceil(min_aspect * float(h)))
+    pad_total = target_w - w
+    pad_l = pad_total // 2
+    pad_r = pad_total - pad_l
+    out = view.new_full((int(view.shape[0]), h, target_w, int(view.shape[3])), 1.0)
+    out[:, :, pad_l:pad_l + w, :] = view
+    return out
+
+
+def _character_turnaround_views(image):
+    """白底单行人物多视图定妆照 → ``[纯净特写, 补白正面全身(, 其余视角)]``。
+
+    针对常见「左侧大特写 + 右侧瘦窄正/侧/背全身」四视图板：原有 ``_ref_view_boxes``
+    会把 3 个瘦窄全身并成一个宽格、甚至把头发/手指微粘连的特写与正面并成一张多头图。
+    这里仅对白底单行人物板做拆分并给瘦窄正面补纯白边，其余拼贴仍走 ``_ref_view_boxes``。
+    """
+    try:
+        rgb = image[..., :3]
+        if rgb.ndim != 4 or int(rgb.shape[0]) == 0:
+            return []
+        plane = rgb[0]
+        h, w = int(plane.shape[0]), int(plane.shape[1])
+        if h < 512 or w < 1024:
+            return []
+        ink0 = plane.amin(dim=-1) < REF_VIEW_INK
+        if float((~ink0).to(torch.float32).mean().item()) < REF_VIEW_UNIFORM_WHITE:
+            return []
+        fy = ink0.to(torch.float32).mean(dim=1)
+        yruns = _content_runs(
+            fy >= REF_VIEW_COL_INK,
+            max(4, int(round(h * REF_VIEW_GAP_RATIO))))
+        if len(yruns) != 1:
+            return []
+        y0, y1 = yruns[0]
+        ch = y1 - y0
+        if ch < REF_VIEW_MIN_SIDE:
+            return []
+        ink = ink0[y0:y1, :]
+        fx = ink.to(torch.float32).mean(dim=0)
+        raw_x = _content_runs(
+            fx >= REF_VIEW_COL_INK,
+            max(4, int(round(w * REF_VIEW_GAP_RATIO))))
+        if not raw_x:
+            return []
+        # 首段过宽（特写与正面全身头发/手指微粘连）时，在 50%~78% 区间找最深谷值切开。
+        x0_first, x1_first = raw_x[0]
+        span_first = x1_first - x0_first
+        if span_first > int(round(0.50 * w)):
+            lo = x0_first + int(0.50 * span_first)
+            hi = x0_first + int(0.78 * span_first)
+            if hi > lo:
+                x_min = lo + int(fx[lo:hi].argmin().item())
+                left_w = x_min - x0_first
+                right_w = x1_first - x_min
+                if left_w >= REF_VIEW_MIN_SIDE and right_w >= REF_VIEW_MIN_SIDE:
+                    left_med = float(fx[x0_first:x_min].median().item())
+                    if left_med > 1e-6 and float(fx[x_min].item()) <= 0.15 * left_med:
+                        raw_x = [(x0_first, x_min), (x_min, x1_first)] + list(raw_x[1:])
+        if len(raw_x) < 3:
+            return []
+        c0_a, c0_b = raw_x[0]
+        c1_a, c1_b = raw_x[1]
+        w0, w1 = c0_b - c0_a, c1_b - c1_a
+        a0, a1 = float(w0) / float(ch), float(w1) / float(ch)
+        if not (w0 >= REF_VIEW_MIN_SIDE and a0 >= 0.45):
+            return []
+        if not (w1 >= REF_VIEW_MIN_SIDE and 0.18 <= a1 < REF_VIEW_ASPECT[0]):
+            return []
+        view0 = image[:, y0:y1, c0_a:c0_b, :]
+        view1 = _pad_view_to_aspect(image[:, y0:y1, c1_a:c1_b, :], min_aspect=0.42)
+        views = [view0, view1]
+        if len(raw_x) >= 3:
+            ra, rb = raw_x[2][0], raw_x[-1][1]
+            rw = rb - ra
+            ra_ratio = float(rw) / float(ch)
+            if rw >= REF_VIEW_MIN_SIDE and REF_VIEW_ASPECT[0] <= ra_ratio <= REF_VIEW_ASPECT[1]:
+                views.append(image[:, y0:y1, ra:rb, :])
+        return views
+    except Exception as exc:                              # noqa: BLE001
+        warn("人物四视图专项拆分跳过：%s", exc)
+        return []
+
+
 def _split_ref_views(raw_slots):
     """``{槽号: 原图}`` → ``{槽号: [单视图…]}``（拆不动的槽不进表）。
 
@@ -1829,6 +1917,10 @@ def _split_ref_views(raw_slots):
     """
     out = {}
     for slot, image in sorted((raw_slots or {}).items()):
+        turnaround = _character_turnaround_views(image)
+        if len(turnaround) >= REF_VIEW_MIN_CELLS:
+            out[slot] = turnaround
+            continue
         boxes = _ref_view_boxes(image)
         if len(boxes) >= REF_VIEW_MIN_CELLS:
             out[slot] = [image[:, y0:y1, x0:x1, :] for (y0, y1, x0, x1) in boxes]
@@ -3086,7 +3178,18 @@ def _ref_token_estimate(image, mode, settings):
     if image is None or getattr(image, "ndim", 0) != 4 or image.shape[0] == 0:
         return 0
     w, h = int(image.shape[2]), int(image.shape[1])
-    eff = _ref_effective_size((w, h), mode, settings) or (w, h)
+    if w <= 0 or h <= 0:
+        return 0
+    max_edge = _ref_edge_limit(mode, settings)
+    fw, fh = w, h
+    if max_edge and max(w, h) > max_edge:
+        scale = float(max_edge) / float(max(w, h))
+        fw = max(CANVAS_STRIDE,
+                 int(round(w * scale / CANVAS_STRIDE) * CANVAS_STRIDE))
+        fh = max(CANVAS_STRIDE,
+                 int(round(h * scale / CANVAS_STRIDE) * CANVAS_STRIDE))
+    core_mode = (settings or {}).get("ref_image_size") or mode
+    eff = _ref_effective_size((fw, fh), core_mode, settings) or (fw, fh)
     return ref_images_mod.ref_token_cost(eff[0], eff[1])
 
 
@@ -4316,104 +4419,17 @@ class H3DirectorNode(io.ComfyNode):
             repair_indices = None
 
         if repair_indices is not None:
-            rows = []
-            # ★ 2026-12-01：修复 / 选择性重渲**以前完全不参与 unload_every 的计数**。
-            #   单段修复无所谓（跑完链尾那次无条件释放就够），但「选择渲染段」可以
-            #   一次挑 5 段：整轮下来模型一次都不卸载，而用户设 unload_every=2 的
-            #   理由正是内存装不下这套权重（见控件的 tooltip：40GB 内存必须设 0
-            #   才不会在重载时卡死）。这里补上与整条渲染同一套计数与判决 ——
-            #   计数器随 chain 传递，链尾那次无条件释放照旧。
-            _rep_since = int((chain_state or {}).get("since_unload") or 0)
-            if run_mode:
-                log("选择性重渲：第 %s 段（共 %d 段）—— 逐段双端锚定，"
-                    "未选中的段原样复用磁盘缓存",
-                    ",".join(str(i + 1) for i in repair_indices), len(repair_indices))
-            # ★ 2026-12-05（第 6 轮 N2）：面板的「重渲已渲段（原因）」读
-            #   ``segment_start.resume_note``（``h3_director.js:6880``），而这条修复
-            #   通道以前**不发该键** —— 挑 5 段重渲时括号里恒空，用户只看到
-            #   "重渲已渲段"却没有任何理由。这里的理由是确定的：用户自己点了
-            #   「修复段号 / 选择渲染段」，且必然换种子。键名与主路径保持一致。
-            rep_note = ("单段修复（换种子）" if repair_mode
-                        else "选择渲染段（换种子）")
-            for ridx in repair_indices:
-                # 取消只在采样器内部生效；段间质检/编码动辄几分钟，别让
-                # 已经点了取消的队列继续烧下一段。
-                _throw_if_interrupted()
-                item = plans[ridx]
-                rshot = item["shot"]
-                r_plan = item["plan"]
-                r_images = _prepare_shot_images(
-                    asset, item, ref_pool, settings, ref_image_size,
-                    warnings, ref_rows, ref_seen, pool_ids, start_index + ridx + 1,
-                    ref_views=ref_views, ref_view_budget=ref_view_budget,
-                    ref_view_mode=ref_multiview)
-                # 修复需要已存在的会话：续接模式直接有 chain_state，否则从磁盘读 manifest
-                if chain is None:
-                    _sess = session_mod.Session.from_settings(settings)
-                    # 按磁盘补齐：manifest 可能少记了已经渲好的段，不补齐的话
-                    # 「重渲第 3 段」会因为只有 1 条记录而报越界。
-                    _man = _sess.reconcile(_sess.load())
-                    if not _man:
-                        # 以前两种模式共用一句「单段修复需要先整条渲染一次」：用「选择渲染段」
-                        # 的人看到自己被说成点了修复，照着提示去点修复反而更绕。分开说，并把
-                        # 各自真正的出路写出来（首次渲染就该把选择框留空）。
-                        if run_mode:
-                            raise FileNotFoundError(
-                                "「选择渲染段」是**选择性重渲**，未选中的段要复用磁盘缓存，"
-                                "而会话 %s 在磁盘上还没有 manifest。首次渲染请把该框留空"
-                                "（空 = 全部渲染）。" % _sess.name)
-                        raise FileNotFoundError(
-                            "单段修复需要先整条渲染一次：会话 %s 在磁盘上找不到 manifest。"
-                            % _sess.name)
-                    chain = {"session": _sess.name, "dir": _sess.dir,
-                             "segments": _man["segments"], "sess_obj": _sess,
-                             "index": len(_man["segments"]) - 1, "key": None}
-                routes_mod.emit_progress(
-                    node_id, event="segment_start", index=ridx + 1, total=total,
-                    timeline_index=item.get("timeline_index", ridx + 1),
-                    shot_id=labels[ridx],
-                    frames=r_plan["frames"], gen_seconds=r_plan["gen_seconds"],
-                    task=_infer_task(r_images), refs=len(r_images), session=sess_name,
-                    resume_note=rep_note)
-                # 修复必须换种子，否则会逐比特复现上一次的瑕疵。
-                _rep_seed = _repair_reseed(settings, start_index + ridx)
-                log("修复第 %d 段：换种子 %d → %d（否则会复现同一结果）",
-                    start_index + ridx + 1,
-                    _resolve_seed(settings, {"seed": 0}, start_index + ridx), _rep_seed)
-                # chain_state 的段号是会话全局口径；ridx / 面板事件仍是本批口径。
-                # hard_cut 通过内部 settings 标记下传，修复节点据此断开首尾锚点。
-                r_hard_cut = bool(rshot.get("hard_cut"))
-                r_settings = dict(settings, hard_cut=True) if r_hard_cut else settings
-                r_segment = prepared_segment(item["prompt"], r_images, r_plan)
-                # 传**当前** chain（不是入口那个 chain_state）：修复节点只读它的
-                # reference / since_unload，而这两个值在循环里是会变的。
-                _rep_video, rep_chain, _rep_summary = H3RepairSegmentNode.execute_prepared(
-                    r_settings, settings["session_name"], start_index + ridx + 1,
-                    r_segment, _rep_seed, not r_hard_cut,
-                    chain_state=chain or chain_state)
-                _rep_since += 1
-                _rep_unload = unload_due(_rep_since, unload_every)
-                if _rep_unload:
-                    _rep_since = 0
-                    log("修复第 %d 段：unload_every=%d 到点 -> 卸载模型、清显存",
-                        start_index + ridx + 1, unload_every_int(unload_every))
-                free_between_segments(_rep_unload)
-                routes_mod.emit_progress(
-                    node_id, event="segment_done", index=ridx + 1, total=total,
-                    timeline_index=item.get("timeline_index", ridx + 1),
-                    shot_id=labels[ridx],
-                    frames=r_plan["frames"], elapsed=0, session=sess_name)
-                chain = rep_chain
-                rows.append({
-                    "no": ridx + 1, "new_seconds": r_plan["new_seconds"],
-                    "requested_frames": r_plan["requested_frames"],
-                    "frames": r_plan["frames"],
-                    "handoff_frames": r_plan["handoff_frames"],
-                    "cumulative": item["cumulative"], "elapsed": 0.0,
-                    "task": _infer_task(r_images), "refs": len(r_images),
-                    "status": "已修复",
-                })
-            cumulative = plans[-1]["cumulative"] if plans else 0.0
+            chain, rows, cumulative = _run_repair_segments(
+                repair_indices=repair_indices, repair_mode=repair_mode,
+                run_mode=run_mode, plans=plans, asset=asset, ref_pool=ref_pool,
+                settings=settings, ref_image_size=ref_image_size,
+                warnings=warnings, ref_rows=ref_rows, ref_seen=ref_seen,
+                pool_ids=pool_ids, start_index=start_index,
+                ref_views=ref_views, ref_view_budget=ref_view_budget,
+                ref_multiview=ref_multiview, chain=chain,
+                chain_state=chain_state, total=total, labels=labels,
+                node_id=node_id, sess_name=sess_name, unload_every=unload_every,
+            )
 
         header = [
             "H3 导演运行报告",
@@ -4629,189 +4645,319 @@ class H3DirectorNode(io.ComfyNode):
         else:
             log("director: 链尾不释放 —— unload_every=0，模型交给 ComfyUI 自行回收")
 
-        # 3. Join into one cut (same H3ChainToVideo helper) --------------------
-        _phase_text(cls, _PHASE_LABELS["join"])
-        video_out = VideoFromFile("")
-        if chain is not None and chain.get("segments"):
-            # ★ 2026-09-28 P2 修复：repair/resume 写回 manifest 时
-            #   session.reconcile() 因 .tail 被 cleanup 删除只能写 handoff=0，
-            #   _join_parts 就不裁 39 帧回放 → 每道接缝重复 39 帧。
-            #   join 前用 shots_info 权威 handoff_seconds 回填。
-            for _rec in chain["segments"]:
-                _ri = int(_rec.get("index", -1))
-                _local = _ri - start_index
-                if int(_rec.get("handoff") or 0) > 0 or not 0 <= _local < len(plans):
-                    continue
-                _frames = plans[_local]["plan"]["tail_frames"]
-                if _frames > 0:
-                    _rec["handoff"] = _frames
-                    log("P2 handoff-stamp: seg %d handoff 0 -> %d frames",
-                        _ri + 1, _frames)
-            # 成片路径**只由 Session 算**（``<会话目录>/<目录名>.mp4``）。
-            # 这里以前自己拼了一遍 ``chain["dir"] + chain["session"] + ".mp4"``，
-            # 与 Session.joined_path 是同一条公式的两份副本 —— 布局一改就要记得
-            # 改两处，漏一处的后果是拼片写到会话目录外面去。
-            out_path = sess.joined_path()
-            # ★ P0 保护：局部重渲（只重渲部分段）且旧成片已存在时，先备份原成片
-            #   再写新成片，避免像 Run A 那样重刷第 1 段就把原交付成片永久覆盖。
-            #   备份文件命名符合 cleanup._is_prev_film 白名单，不会被巡检清理掉。
-            if repair_indices is not None and len(repair_indices) < total:
-                _bak = _backup_joined_film(out_path)
-                if _bak:
-                    _bak_name = os.path.basename(_bak)
-                    _segs_str = ",".join(str(i + 1) for i in repair_indices)
-                    _bak_msg = ("局部重渲（第 %s 段 / 共 %d 段）：原成片已备份至 %s"
-                                % (_segs_str, total, _bak_name))
-                    log("director: %s", _bak_msg)
-                    header.append("保护   %s" % _bak_msg)
-            # join_report：把拼接测到的每道接缝差异带回来，进报告（见 _seam_block）。
-            # 以前 join 只在日志里写一行，成片里哪一道接缝跳了没人说得清。
-            join_report = {}
-            try:
-                joined_path, _frames = video_io.join(
-                    _join_parts(chain), out_path,
-                    crf=float(crf), stabilize=float(stabilize),
-                    gop=h264_gop, bframes=h264_bframes, report=join_report,
-                    codec=codec_name, preset=av1_preset)
-                video_out = VideoFromFile(joined_path)
-                log("joined %d segments -> %s",
-                    len(chain["segments"]), joined_path)
-            except (FileNotFoundError, ValueError) as exc:
-                # ★ 2026-12-03：以前只记一条 warning 就继续，返回空 video ——
-                #   节点显示绿色成功、报告列着"完成"的段，下游却拿到不存在的
-                #   成片（缺段 / 混画布都是真实故障，不该被降级成提示）。
-                #   留给用户可读的原始错误（两条消息本来就写清了怎么修）。
-                log("director: join failed (%s)", exc)
-                raise
-            # 接缝表进报告。header 是列表，_format_report 在后面才消费它，
-            # 所以在拼接点追加是安全的（成片尺寸/帧数也只有这时候才知道）。
-            header.extend(_seam_block(join_report.get("seams")))
-            # 成片音轨体检（2026-12-21）：段级检查量的是段，成片是拼接之后才有的
-            # 东西 —— 它的电平与接缝从来没被量过。这一块把那一次测量列进报告。
-            header.extend(_audio_block(join_report.get("audio")))
-            # ★ 2026-12-08：修复时钉了纯画面结尾锚的段，它的下一段开头回放的是
-            #   **被替换掉的那一版**的声音（实测 v2 seg_01：声音相关 -0.061，画面
-            #   PSNR 20.29 dB，而其余各段是 0.73~0.99 / 45.7~46.7 dB）。这条接缝
-            #   焊得上波形、接不上内容，必须在成片报告里点名，而不是只留在修复
-            #   那次的日志里。措辞是条件式的：只有关掉 pin_ending 重渲过这一段
-            #   （尾巴被重写）之后，下一段的开头才会换掉。
-            _stale = [int(_r.get("index", -1)) + 1 for _r in chain["segments"]
-                      if isinstance(_r, dict) and _r.get("audio_handoff_stale")]
-            if _stale:
-                _stale_msg = (
-                    "第 %s 段是钉着**纯画面**结尾锚修出来的：下一段开头回放的仍是"
-                    "被替换掉的那一版的声音与尾巴（除非关掉 pin_ending 重渲过这一段，"
-                    "否则尾巴不会被重写）。这些接缝两侧是两条不同的 take —— "
-                    "2 ms 焊点接得上波形、接不上内容。"
-                    % "、".join(str(_n) for _n in _stale))
-                log("⚠ 接缝提示：%s", _stale_msg)
-                header.extend(["", "── 修复留下的接缝 ────────────────────────────────",
-                               "  " + _stale_msg])
-            # 接缝连续性探针：回答"哪一道接缝真的需要处理"（见 _seam_probe_block）。
-            header.extend(_seam_probe_block(join_report.get("seams")))
-            # 成片实测帧数 vs 规划帧数 —— 报告里那两栏「新增/成片」秒数以前是同一个数。
-            header.extend(_joined_length_block(
-                join_plan.film_frame_count(chain["segments"], chain["dir"],
-                                           _join_tail_probe(chain)),
-                join_report))
-
-        # 4. Save the cleaned JSON next to the session manifest ----------------
-        if chain is not None and chain.get("dir"):
-            try:
-                # 照 chain 已经算好的目录认领，不再从名字推第二遍：两层布局下
-                # ``chain["session"]`` 只是版本名，光凭它推不出剧本那一层。
-                sess_disk = session_mod.Session.from_dir(chain["dir"])
-                write_storyboard(sess_disk.dir, _json_dumps(asset))
-            except Exception as exc:                             # pragma: no cover
-                log("director: storyboard.json not written (%s)", exc)
-
-        # 5. Optional per-segment export ---------------------------------------
-        if export_segments and chain is not None and chain.get("segments"):
-            export_dir = _export_segments(chain)
-            if export_dir:
-                header.append("导出   %s" % export_dir)
-
-        # 6. Timeline thumbnail --------------------------------------------------
-        # ★ F13（2026-12-05）的结论：这一刀**不能**按"输出有没有接线"来省 ——
-        #   本版本 ComfyUI 没有给节点任何查询输出接线状态的 API（core 里搜不到
-        #   is_output_connected 一类入口），V3 的 execute 是 classmethod，拿不到图。
-        #   能省的那一层已经有控件了（build_timeline，关掉省一次逐段抽帧）。
-        timeline_img = _placeholder_timeline()
-        if build_timeline and chain is not None and chain.get("segments"):
-            try:
-                timeline_img = _timeline_image(
-                    chain["dir"], chain["segments"],
-                    thumb_width=160, gap=10,
-                    show_status=True, show_duration=True)
-            except Exception as exc:                             # pragma: no cover
-                log("director: timeline preview failed (%s)", exc)
-
-        # 7. Progress + report ----------------------------------------------------
-        records = (chain or {}).get("segments") or []
-        chain_dir = (chain or {}).get("dir", "")
-        # 只数**本批**（start_index 起 total 段）的产出。append 模式下 chain
-        # 里带着之前整条会话的记录，直接数会出现 "已渲染 8 / 4 段"。
-        done = 0
-        for r in records:
-            if not isinstance(r, dict):
-                continue
-            try:
-                idx = int(r.get("index", -1))
-            except (TypeError, ValueError):
-                continue
-            if start_index <= idx < start_index + total and r.get("file") and \
-                    os.path.exists(os.path.join(chain_dir, r["file"])):
-                done += 1
-        progress = "已渲染 %d / %d 段，会话：%s" % (done, total, sess.name)
-        if total and done == 0:
-            progress += "（本次运行未产出，可能是 JSON 为空或每段都被 resume 跳过）"
-
-        if chain:
-            header.append("结果   %s" % _summarize_chain(chain))
-        # 断点续渲到底复用了没有 —— 放进报告，别再让人去翻日志（第 44 轮）
-        header.append("缓存   复用 %d 段 / 重渲 %d 段（共 %d 段）"
-                      % (reused_count, rendered_count, total))
-        # 段缓存像素：与 unload_every 同一个理由 —— 控件是可选 widget，老工作流
-        # 不带这个键时会静默落到默认值，报告里不说出来用户只能猜开关生效了没有。
-        # ★ F13（2026-12-05）：边车统计挪进"开着才数"那一支。以前无条件先扫一遍
-        #   会话目录（listdir + 每个边车一次 stat），而默认口径（H.264）下这两个
-        #   数字根本不会进报告 —— 白做的磁盘 I/O 落在渲染收尾那一帧上。
-        if frames_cache.enabled_for(settings):
-            _sc_n, _sc_bytes = (frames_cache.sidecar_summary(chain_dir)
-                                if chain_dir else (0, 0))
-            header.append("段缓存 FFV1 无损：%d 个边车，共 %.2f GB（%s）"
-                          % (_sc_n, _sc_bytes / 1073741824.0, chain_dir or "无会话目录"))
-            if _sc_n == 0 and rendered_count:
-                header.append("注意   要无损边车，但本次一段都没写出来。要么这些段全部"
-                              "命中缓存（边车是**写段时**顺带写的，不补写）；要么每次写"
-                              "边车都失败了 —— 往上翻 `lossless frame cache skipped`。")
-        else:
-            header.append("段缓存 H.264 crf10（有损）：拼接会二次编码每段像素，"
-                          "「段缓存像素」选 ffv1 可省掉这一代损失")
-        if resume and reused_count == 0 and total > 1:
-            header.append("注意   本次一段都没复用。若磁盘上本来就有已渲段，"
-                          "往上翻 `本次不复用 —— …` 那几行，那里写了每一段"
-                          "缓存键对不上的具体差异。")
-        # 解码路径 + 成片画质实际生效值点名（2026-12-02 FIX5）：这两个是花屏的
-        # 两个成因旋钮，老工作流 / 环境变量会让它们静默落在非默认值。报告里写出来，
-        # 别让人渲完 40 分钟才发现成片花屏却说不清是哪一步开的单路解码。
-        header.append("解码   高分辨率 %d 路中值%s · 成片 CRF %.0f%s" % (
-            DECODE_PASSES,
-            "（多路抗花屏）" if DECODE_PASSES >= 3 else "（<3 路，留 16×16 花屏风险）",
-            float(crf),
-            "" if crf <= 10 else "（>10，比段缓存多一代量化损失）"))
-
-        report = _format_report(rows, header + _pack_info_block(info),
-                             warnings, ref_rows)
-        _phase_text(cls, "%s：%s" % (_PHASE_LABELS["finish"], progress))
-        routes_mod.set_phase(node_id, None)
-        routes_mod.emit_progress(
-            node_id, event="finish", total=total, session=sess_name,
-            reused_count=reused_count, rendered_count=rendered_count)
-        return io.NodeOutput(
-            _json_dumps(asset), chain, video_out, timeline_img, progress, report,
-            _json_dumps(info),
+        return _assemble_and_deliver(
+            cls, asset=asset, chain=chain, sess=sess, sess_name=sess_name,
+            node_id=node_id, start_index=start_index, total=total,
+            plans=plans, repair_indices=repair_indices, crf=crf,
+            stabilize=stabilize, h264_gop=h264_gop,
+            h264_bframes=h264_bframes, codec_name=codec_name,
+            av1_preset=av1_preset, export_segments=export_segments,
+            build_timeline=build_timeline, settings=settings, resume=resume,
+            reused_count=reused_count, rendered_count=rendered_count,
+            rows=rows, header=header, warnings=warnings,
+            ref_rows=ref_rows, info=info,
         )
+
+
+def _run_repair_segments(
+    *, repair_indices, repair_mode, run_mode, plans, asset, ref_pool,
+    settings, ref_image_size, warnings, ref_rows, ref_seen, pool_ids,
+    start_index, ref_views, ref_view_budget, ref_multiview, chain,
+    chain_state, total, labels, node_id, sess_name, unload_every,
+):
+    """执行单段修复或选择性重渲（双端锚定），返回 ``(chain, rows, cumulative)``。"""
+    rows = []
+    # ★ 2026-12-01：修复 / 选择性重渲**以前完全不参与 unload_every 的计数**。
+    #   单段修复无所谓（跑完链尾那次无条件释放就够），但「选择渲染段」可以
+    #   一次挑 5 段：整轮下来模型一次都不卸载，而用户设 unload_every=2 的
+    #   理由正是内存装不下这套权重（见控件的 tooltip：40GB 内存必须设 0
+    #   才不会在重载时卡死）。这里补上与整条渲染同一套计数与判决 ——
+    #   计数器随 chain 传递，链尾那次无条件释放照旧。
+    _rep_since = int((chain_state or {}).get("since_unload") or 0)
+    if run_mode:
+        log("选择性重渲：第 %s 段（共 %d 段）—— 逐段双端锚定，"
+            "未选中的段原样复用磁盘缓存",
+            ",".join(str(i + 1) for i in repair_indices), len(repair_indices))
+    # ★ 2026-12-05（第 6 轮 N2）：面板的「重渲已渲段（原因）」读
+    #   ``segment_start.resume_note``（``h3_director.js:6880``），而这条修复
+    #   通道以前**不发该键** —— 挑 5 段重渲时括号里恒空，用户只看到
+    #   "重渲已渲段"却没有任何理由。这里的理由是确定的：用户自己点了
+    #   「修复段号 / 选择渲染段」，且必然换种子。键名与主路径保持一致。
+    rep_note = ("单段修复（换种子）" if repair_mode
+                else "选择渲染段（换种子）")
+    for ridx in repair_indices:
+        # 取消只在采样器内部生效；段间质检/编码动辄几分钟，别让
+        # 已经点了取消的队列继续烧下一段。
+        _throw_if_interrupted()
+        item = plans[ridx]
+        rshot = item["shot"]
+        r_plan = item["plan"]
+        r_images = _prepare_shot_images(
+            asset, item, ref_pool, settings, ref_image_size,
+            warnings, ref_rows, ref_seen, pool_ids, start_index + ridx + 1,
+            ref_views=ref_views, ref_view_budget=ref_view_budget,
+            ref_view_mode=ref_multiview)
+        # 修复需要已存在的会话：续接模式直接有 chain_state，否则从磁盘读 manifest
+        if chain is None:
+            _sess = session_mod.Session.from_settings(settings)
+            # 按磁盘补齐：manifest 可能少记了已经渲好的段，不补齐的话
+            # 「重渲第 3 段」会因为只有 1 条记录而报越界。
+            _man = _sess.reconcile(_sess.load())
+            if not _man:
+                # 以前两种模式共用一句「单段修复需要先整条渲染一次」：用「选择渲染段」
+                # 的人看到自己被说成点了修复，照着提示去点修复反而更绕。分开说，并把
+                # 各自真正的出路写出来（首次渲染就该把选择框留空）。
+                if run_mode:
+                    raise FileNotFoundError(
+                        "「选择渲染段」是**选择性重渲**，未选中的段要复用磁盘缓存，"
+                        "而会话 %s 在磁盘上还没有 manifest。首次渲染请把该框留空"
+                        "（空 = 全部渲染）。" % _sess.name)
+                raise FileNotFoundError(
+                    "单段修复需要先整条渲染一次：会话 %s 在磁盘上找不到 manifest。"
+                    % _sess.name)
+            chain = {"session": _sess.name, "dir": _sess.dir,
+                     "segments": _man["segments"], "sess_obj": _sess,
+                     "index": len(_man["segments"]) - 1, "key": None}
+        routes_mod.emit_progress(
+            node_id, event="segment_start", index=ridx + 1, total=total,
+            timeline_index=item.get("timeline_index", ridx + 1),
+            shot_id=labels[ridx],
+            frames=r_plan["frames"], gen_seconds=r_plan["gen_seconds"],
+            task=_infer_task(r_images), refs=len(r_images), session=sess_name,
+            resume_note=rep_note)
+        # 修复必须换种子，否则会逐比特复现上一次的瑕疵。
+        _rep_seed = _repair_reseed(settings, start_index + ridx)
+        log("修复第 %d 段：换种子 %d → %d（否则会复现同一结果）",
+            start_index + ridx + 1,
+            _resolve_seed(settings, {"seed": 0}, start_index + ridx), _rep_seed)
+        # chain_state 的段号是会话全局口径；ridx / 面板事件仍是本批口径。
+        # hard_cut 通过内部 settings 标记下传，修复节点据此断开首尾锚点。
+        r_hard_cut = bool(rshot.get("hard_cut"))
+        r_settings = dict(settings, hard_cut=True) if r_hard_cut else settings
+        r_segment = prepared_segment(item["prompt"], r_images, r_plan)
+        # 传**当前** chain（不是入口那个 chain_state）：修复节点只读它的
+        # reference / since_unload，而这两个值在循环里是会变的。
+        _rep_video, rep_chain, _rep_summary = H3RepairSegmentNode.execute_prepared(
+            r_settings, settings["session_name"], start_index + ridx + 1,
+            r_segment, _rep_seed, not r_hard_cut,
+            chain_state=chain or chain_state)
+        _rep_since += 1
+        _rep_unload = unload_due(_rep_since, unload_every)
+        if _rep_unload:
+            _rep_since = 0
+            log("修复第 %d 段：unload_every=%d 到点 -> 卸载模型、清显存",
+                start_index + ridx + 1, unload_every_int(unload_every))
+        free_between_segments(_rep_unload)
+        routes_mod.emit_progress(
+            node_id, event="segment_done", index=ridx + 1, total=total,
+            timeline_index=item.get("timeline_index", ridx + 1),
+            shot_id=labels[ridx],
+            frames=r_plan["frames"], elapsed=0, session=sess_name)
+        chain = rep_chain
+        rows.append({
+            "no": ridx + 1, "new_seconds": r_plan["new_seconds"],
+            "requested_frames": r_plan["requested_frames"],
+            "frames": r_plan["frames"],
+            "handoff_frames": r_plan["handoff_frames"],
+            "cumulative": item["cumulative"], "elapsed": 0.0,
+            "task": _infer_task(r_images), "refs": len(r_images),
+            "status": "已修复",
+        })
+    cumulative = plans[-1]["cumulative"] if plans else 0.0
+    return chain, rows, cumulative
+
+
+def _assemble_and_deliver(
+    cls, *, asset, chain, sess, sess_name, node_id, start_index, total,
+    plans, repair_indices, crf, stabilize, h264_gop, h264_bframes,
+    codec_name, av1_preset, export_segments, build_timeline, settings,
+    resume, reused_count, rendered_count, rows, header, warnings,
+    ref_rows, info,
+):
+    """拼接成片、写 storyboard/时间线、组装运行报告并返回 ``io.NodeOutput``。"""
+    # 3. Join into one cut (same H3ChainToVideo helper) --------------------
+    _phase_text(cls, _PHASE_LABELS["join"])
+    video_out = VideoFromFile("")
+    if chain is not None and chain.get("segments"):
+        # ★ 2026-09-28 P2 修复：repair/resume 写回 manifest 时
+        #   session.reconcile() 因 .tail 被 cleanup 删除只能写 handoff=0，
+        #   _join_parts 就不裁 39 帧回放 → 每道接缝重复 39 帧。
+        #   join 前用 shots_info 权威 handoff_seconds 回填。
+        for _rec in chain["segments"]:
+            _ri = int(_rec.get("index", -1))
+            _local = _ri - start_index
+            if int(_rec.get("handoff") or 0) > 0 or not 0 <= _local < len(plans):
+                continue
+            _frames = plans[_local]["plan"]["tail_frames"]
+            if _frames > 0:
+                _rec["handoff"] = _frames
+                log("P2 handoff-stamp: seg %d handoff 0 -> %d frames",
+                    _ri + 1, _frames)
+        # 成片路径**只由 Session 算**（``<会话目录>/<目录名>.mp4``）。
+        # 这里以前自己拼了一遍 ``chain["dir"] + chain["session"] + ".mp4"``，
+        # 与 Session.joined_path 是同一条公式的两份副本 —— 布局一改就要记得
+        # 改两处，漏一处的后果是拼片写到会话目录外面去。
+        out_path = sess.joined_path()
+        # ★ P0 保护：局部重渲（只重渲部分段）且旧成片已存在时，先备份原成片
+        #   再写新成片，避免像 Run A 那样重刷第 1 段就把原交付成片永久覆盖。
+        #   备份文件命名符合 cleanup._is_prev_film 白名单，不会被巡检清理掉。
+        if repair_indices is not None and len(repair_indices) < total:
+            _bak = _backup_joined_film(out_path)
+            if _bak:
+                _bak_name = os.path.basename(_bak)
+                _segs_str = ",".join(str(i + 1) for i in repair_indices)
+                _bak_msg = ("局部重渲（第 %s 段 / 共 %d 段）：原成片已备份至 %s"
+                            % (_segs_str, total, _bak_name))
+                log("director: %s", _bak_msg)
+                header.append("保护   %s" % _bak_msg)
+        # join_report：把拼接测到的每道接缝差异带回来，进报告（见 _seam_block）。
+        # 以前 join 只在日志里写一行，成片里哪一道接缝跳了没人说得清。
+        join_report = {}
+        try:
+            joined_path, _frames = video_io.join(
+                _join_parts(chain), out_path,
+                crf=float(crf), stabilize=float(stabilize),
+                gop=h264_gop, bframes=h264_bframes, report=join_report,
+                codec=codec_name, preset=av1_preset)
+            video_out = VideoFromFile(joined_path)
+            log("joined %d segments -> %s",
+                len(chain["segments"]), joined_path)
+        except (FileNotFoundError, ValueError) as exc:
+            # ★ 2026-12-03：以前只记一条 warning 就继续，返回空 video ——
+            #   节点显示绿色成功、报告列着"完成"的段，下游却拿到不存在的
+            #   成片（缺段 / 混画布都是真实故障，不该被降级成提示）。
+            #   留给用户可读的原始错误（两条消息本来就写清了怎么修）。
+            log("director: join failed (%s)", exc)
+            raise
+        # 接缝表进报告。header 是列表，_format_report 在后面才消费它，
+        # 所以在拼接点追加是安全的（成片尺寸/帧数也只有这时候才知道）。
+        header.extend(_seam_block(join_report.get("seams")))
+        # 成片音轨体检（2026-12-21）：段级检查量的是段，成片是拼接之后才有的
+        # 东西 —— 它的电平与接缝从来没被量过。这一块把那一次测量列进报告。
+        header.extend(_audio_block(join_report.get("audio")))
+        # ★ 2026-12-08：修复时钉了纯画面结尾锚的段，它的下一段开头回放的是
+        #   **被替换掉的那一版**的声音（实测 v2 seg_01：声音相关 -0.061，画面
+        #   PSNR 20.29 dB，而其余各段是 0.73~0.99 / 45.7~46.7 dB）。这条接缝
+        #   焊得上波形、接不上内容，必须在成片报告里点名，而不是只留在修复
+        #   那次的日志里。措辞是条件式的：只有关掉 pin_ending 重渲过这一段
+        #   （尾巴被重写）之后，下一段的开头才会换掉。
+        _stale = [int(_r.get("index", -1)) + 1 for _r in chain["segments"]
+                  if isinstance(_r, dict) and _r.get("audio_handoff_stale")]
+        if _stale:
+            _stale_msg = (
+                "第 %s 段是钉着**纯画面**结尾锚修出来的：下一段开头回放的仍是"
+                "被替换掉的那一版的声音与尾巴（除非关掉 pin_ending 重渲过这一段，"
+                "否则尾巴不会被重写）。这些接缝两侧是两条不同的 take —— "
+                "2 ms 焊点接得上波形、接不上内容。"
+                % "、".join(str(_n) for _n in _stale))
+            log("⚠ 接缝提示：%s", _stale_msg)
+            header.extend(["", "── 修复留下的接缝 ────────────────────────────────",
+                           "  " + _stale_msg])
+        # 接缝连续性探针：回答"哪一道接缝真的需要处理"（见 _seam_probe_block）。
+        header.extend(_seam_probe_block(join_report.get("seams")))
+        # 成片实测帧数 vs 规划帧数 —— 报告里那两栏「新增/成片」秒数以前是同一个数。
+        header.extend(_joined_length_block(
+            join_plan.film_frame_count(chain["segments"], chain["dir"],
+                                       _join_tail_probe(chain)),
+            join_report))
+
+    # 4. Save the cleaned JSON next to the session manifest ----------------
+    if chain is not None and chain.get("dir"):
+        try:
+            # 照 chain 已经算好的目录认领，不再从名字推第二遍：两层布局下
+            # ``chain["session"]`` 只是版本名，光凭它推不出剧本那一层。
+            sess_disk = session_mod.Session.from_dir(chain["dir"])
+            write_storyboard(sess_disk.dir, _json_dumps(asset))
+        except Exception as exc:                             # pragma: no cover
+            log("director: storyboard.json not written (%s)", exc)
+
+    # 5. Optional per-segment export ---------------------------------------
+    if export_segments and chain is not None and chain.get("segments"):
+        export_dir = _export_segments(chain)
+        if export_dir:
+            header.append("导出   %s" % export_dir)
+
+    # 6. Timeline thumbnail --------------------------------------------------
+    # ★ F13（2026-12-05）的结论：这一刀**不能**按"输出有没有接线"来省 ——
+    #   本版本 ComfyUI 没有给节点任何查询输出接线状态的 API（core 里搜不到
+    #   is_output_connected 一类入口），V3 的 execute 是 classmethod，拿不到图。
+    #   能省的那一层已经有控件了（build_timeline，关掉省一次逐段抽帧）。
+    timeline_img = _placeholder_timeline()
+    if build_timeline and chain is not None and chain.get("segments"):
+        try:
+            timeline_img = _timeline_image(
+                chain["dir"], chain["segments"],
+                thumb_width=160, gap=10,
+                show_status=True, show_duration=True)
+        except Exception as exc:                             # pragma: no cover
+            log("director: timeline preview failed (%s)", exc)
+
+    # 7. Progress + report ----------------------------------------------------
+    records = (chain or {}).get("segments") or []
+    chain_dir = (chain or {}).get("dir", "")
+    # 只数**本批**（start_index 起 total 段）的产出。append 模式下 chain
+    # 里带着之前整条会话的记录，直接数会出现 "已渲染 8 / 4 段"。
+    done = 0
+    for r in records:
+        if not isinstance(r, dict):
+            continue
+        try:
+            idx = int(r.get("index", -1))
+        except (TypeError, ValueError):
+            continue
+        if start_index <= idx < start_index + total and r.get("file") and \
+                os.path.exists(os.path.join(chain_dir, r["file"])):
+            done += 1
+    progress = "已渲染 %d / %d 段，会话：%s" % (done, total, sess.name)
+    if total and done == 0:
+        progress += "（本次运行未产出，可能是 JSON 为空或每段都被 resume 跳过）"
+
+    if chain:
+        header.append("结果   %s" % _summarize_chain(chain))
+    # 断点续渲到底复用了没有 —— 放进报告，别再让人去翻日志（第 44 轮）
+    header.append("缓存   复用 %d 段 / 重渲 %d 段（共 %d 段）"
+                  % (reused_count, rendered_count, total))
+    # 段缓存像素：与 unload_every 同一个理由 —— 控件是可选 widget，老工作流
+    # 不带这个键时会静默落到默认值，报告里不说出来用户只能猜开关生效了没有。
+    # ★ F13（2026-12-05）：边车统计挪进"开着才数"那一支。以前无条件先扫一遍
+    #   会话目录（listdir + 每个边车一次 stat），而默认口径（H.264）下这两个
+    #   数字根本不会进报告 —— 白做的磁盘 I/O 落在渲染收尾那一帧上。
+    if frames_cache.enabled_for(settings):
+        _sc_n, _sc_bytes = (frames_cache.sidecar_summary(chain_dir)
+                            if chain_dir else (0, 0))
+        header.append("段缓存 FFV1 无损：%d 个边车，共 %.2f GB（%s）"
+                      % (_sc_n, _sc_bytes / 1073741824.0, chain_dir or "无会话目录"))
+        if _sc_n == 0 and rendered_count:
+            header.append("注意   要无损边车，但本次一段都没写出来。要么这些段全部"
+                          "命中缓存（边车是**写段时**顺带写的，不补写）；要么每次写"
+                          "边车都失败了 —— 往上翻 `lossless frame cache skipped`。")
+    else:
+        header.append("段缓存 H.264 crf10（有损）：拼接会二次编码每段像素，"
+                      "「段缓存像素」选 ffv1 可省掉这一代损失")
+    if resume and reused_count == 0 and total > 1:
+        header.append("注意   本次一段都没复用。若磁盘上本来就有已渲段，"
+                      "往上翻 `本次不复用 —— …` 那几行，那里写了每一段"
+                      "缓存键对不上的具体差异。")
+    # 解码路径 + 成片画质实际生效值点名（2026-12-02 FIX5）：这两个是花屏的
+    # 两个成因旋钮，老工作流 / 环境变量会让它们静默落在非默认值。报告里写出来，
+    # 别让人渲完 40 分钟才发现成片花屏却说不清是哪一步开的单路解码。
+    header.append("解码   高分辨率 %d 路中值%s · 成片 CRF %.0f%s" % (
+        DECODE_PASSES,
+        "（多路抗花屏）" if DECODE_PASSES >= 3 else "（<3 路，留 16×16 花屏风险）",
+        float(crf),
+        "" if crf <= 10 else "（>10，比段缓存多一代量化损失）"))
+
+    report = _format_report(rows, header + _pack_info_block(info),
+                         warnings, ref_rows)
+    _phase_text(cls, "%s：%s" % (_PHASE_LABELS["finish"], progress))
+    routes_mod.set_phase(node_id, None)
+    routes_mod.emit_progress(
+        node_id, event="finish", total=total, session=sess_name,
+        reused_count=reused_count, rendered_count=rendered_count)
+    return io.NodeOutput(
+        _json_dumps(asset), chain, video_out, timeline_img, progress, report,
+        _json_dumps(info),
+    )
 
 
 def _summarize_chain(chain):

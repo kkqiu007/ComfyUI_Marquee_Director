@@ -70,6 +70,15 @@ SEAM_DIFF = 0.02
 # 0.46x for the 17 before them), while an ordinary quiet passage sits at 0.7x+.
 REPLAY_STATIC_RATIO = 0.35
 
+# 非末段尾黑 / 接缝深V黑坑判据（2026-12-25 V2 实测 5/5 接缝黑闪）：
+#   V2 段身 Y=79~94 (0.31~0.37)，段尾 Y=5.3~16.3 (0.02~0.06)，接缝 f39 Y=0.5~1.8。
+#   三条件同时满足才判黑坑，避免把全片恒暗场景误报成淡黑：
+#   1) 段身中位亮度 >= TAIL_BLACK_BODY_MIN（段身本身不是黑场）；
+#   2) 尾端/坑底亮度 <= min(body * TAIL_BLACK_DROP_RATIO, TAIL_BLACK_ABS_CEIL)。
+TAIL_BLACK_BODY_MIN = 0.14
+TAIL_BLACK_DROP_RATIO = 0.45
+TAIL_BLACK_ABS_CEIL = 0.10
+
 # 判定"这一帧是复现"的阈值（逐帧归一化互相关 NCC）。
 #
 # ★ 为什么不用"平均绝对亮度差"：真实素材里同一段画面经过
@@ -597,6 +606,32 @@ def continuity_verdict(prev_tail, cur_head, ratio_limit=SEAM_RATIO,
                         % (float(replay.get("median_ncc") or 0.0),
                            float(replay["error"])))
 
+    # 接缝深V黑坑检测（仅连续接缝 k > 0）：前段正文亮、接缝处骤跌至纯黑、后段恢复亮。
+    # 避免把「本该连续的段尾淡黑 -> 继承黑尾淡入」误判为 ok（V2 实测 4/5 道黑坑被漏报）。
+    seam_black_dip = False
+    seam_min_luma = 1.0
+    if k > 0 and prev_luma.shape[0] >= 12 and cur_luma.shape[0] > k + 8:
+        pre_cut = min(15, int(prev_luma.shape[0]) // 2)
+        pre_body = float(np.median(prev_luma[:-pre_cut].mean(axis=(1, 2))))
+        post_start = min(int(cur_luma.shape[0]) - 4, k + 12)
+        post_body = float(np.median(cur_luma[post_start:].mean(axis=(1, 2))))
+        seam_slice = np.concatenate(
+            [prev_luma[-4:], cur_luma[k:min(int(cur_luma.shape[0]), k + 6)]],
+            axis=0)
+        seam_min_luma = float(seam_slice.mean(axis=(1, 2)).min())
+        body_floor = min(pre_body, post_body)
+        seam_black_dip = bool(
+            pre_body >= TAIL_BLACK_BODY_MIN
+            and post_body >= TAIL_BLACK_BODY_MIN
+            and seam_min_luma <= body_floor * TAIL_BLACK_DROP_RATIO
+            and seam_min_luma <= TAIL_BLACK_ABS_CEIL)
+    black_dip_desc = ""
+    if seam_black_dip:
+        black_dip_desc = (
+            "接缝出现深V黑坑（前段正文 %.1f → 坑底 %.1f → 后段恢复 %.1f / 255）"
+            " —— 检查非末段配乐/正文是否误含 fade/dims/drops out 指令，或尾帧本身淡黑"
+            % (pre_body * 255.0, seam_min_luma * 255.0, post_body * 255.0))
+
     if expected_replay is not None:
         expect = int(expected_replay)
         if expect > 0 and k == 0:
@@ -609,6 +644,9 @@ def continuity_verdict(prev_tail, cur_head, ratio_limit=SEAM_RATIO,
         elif expect == 0:
             verdict = "hard_cut"
             reason = "规划里这一段就是硬切（无回放锚定），接缝跳变不作为事故处理"
+        elif seam_black_dip:
+            verdict = "black_dip"
+            reason = black_dip_desc
         elif replay_static:
             verdict = "stutter"
             reason = ("%s本身是静止画面，接缝读成卡顿 —— 对应社区的 "
@@ -626,7 +664,10 @@ def continuity_verdict(prev_tail, cur_head, ratio_limit=SEAM_RATIO,
                       % (replay_desc, seam_diff, base, ratio))
     else:
         # 纯像素模式：靠"有没有复现窗口"推断硬切（启发式）
-        if replay_static:
+        if seam_black_dip:
+            verdict = "black_dip"
+            reason = black_dip_desc
+        elif replay_static:
             verdict = "stutter"
             reason = ("%s本身是静止画面，接缝读成卡顿 —— 对应社区的 "
                       "geiru_drop 场景（换锚点或丢弃复现帧）" % replay_desc)
@@ -665,6 +706,8 @@ def continuity_verdict(prev_tail, cur_head, ratio_limit=SEAM_RATIO,
         "replay_static": replay_static,
         "replay_motion": float(replay_motion),
         "segment_motion": float(prev_profile["median"]),
+        "seam_black_dip": seam_black_dip,
+        "seam_min_luma": float(seam_min_luma),
         "new_freeze": new_freeze,
         "verdict": verdict,
         "reason": reason,
@@ -691,7 +734,7 @@ def score_candidate(prev_tail, cand_frames, face_score=None,
                                   replay_tol=replay_tol,
                                   expected_replay=expected_replay)
     seam_score = 1.0
-    if verdict["verdict"] in ("jump", "no_anchor"):
+    if verdict["verdict"] in ("jump", "no_anchor", "black_dip"):
         seam_score = 0.0
     elif verdict["verdict"] == "hard_cut":
         seam_score = 0.45
@@ -859,6 +902,85 @@ def format_rank_table(rows):
 def _median(values):
     ordered = sorted(values)
     return ordered[len(ordered) // 2] if ordered else 0.0
+
+
+def tail_black_dip(frames, tail_frames=39, replay_frames=0,
+                   body_min=TAIL_BLACK_BODY_MIN,
+                   drop_ratio=TAIL_BLACK_DROP_RATIO,
+                   abs_ceil=TAIL_BLACK_ABS_CEIL):
+    """检测非末段结尾是否异常淡黑（会导致下一段继承黑尾并在接缝处形成黑坑）。
+
+    ``frames`` 支持 4D RGB、3D 灰度序列或 1D 逐帧亮度均值序列（0..1 或 0..255）。
+    仅当段身中位亮度 >= ``body_min`` 且段尾末 4 帧最低亮度 <=
+    ``min(body_luma * drop_ratio, abs_ceil)`` 时判 ``dip=True``，避免误报全片恒暗镜头。
+    """
+    if frames is None:
+        return None
+    arr = np.asarray(frames)
+    if arr.size == 0:
+        return None
+    if arr.ndim == 1:
+        seq = arr.astype(np.float32)
+        if seq.size > 0 and float(seq.max()) > 1.5:
+            seq = seq / 255.0
+    else:
+        luma = _as_luma(arr)
+        if luma is None:
+            return None
+        seq = luma.mean(axis=(1, 2)).astype(np.float32)
+    n = int(seq.shape[0])
+    tail_n = max(4, min(int(tail_frames or 39), n))
+    rep_n = max(0, min(int(replay_frames or 0), n - tail_n))
+    if n < 12:
+        return None
+    body_slice = seq[rep_n:n - tail_n]
+    if body_slice.size < 4:
+        fallback_cut = min(17, tail_n, max(4, n // 3))
+        body_slice = seq[rep_n:n - fallback_cut]
+    if body_slice.size < 4:
+        return None
+    body_luma = float(np.median(body_slice))
+    tail_end = seq[max(0, n - 4):]
+    min_local = int(np.argmin(tail_end))
+    min_frame = max(0, n - int(tail_end.shape[0])) + min_local
+    end_luma = float(tail_end[min_local])
+    threshold = min(body_luma * float(drop_ratio), float(abs_ceil))
+    dip = bool(body_luma >= float(body_min) and end_luma <= threshold)
+    start_frame = None
+    if dip:
+        drop_mark = body_luma * 0.70
+        scan_lo = max(0, n - tail_n)
+        for idx in range(n - 1, scan_lo - 1, -1):
+            if float(seq[idx]) >= drop_mark:
+                start_frame = min(n - 1, idx + 1)
+                break
+        if start_frame is None:
+            start_frame = scan_lo
+    return {
+        "dip": dip,
+        "body_luma": body_luma,
+        "end_luma": end_luma,
+        "threshold": float(threshold),
+        "drop_ratio": (end_luma / body_luma) if body_luma > 1e-6 else 1.0,
+        "min_frame": int(min_frame),
+        "start_frame": start_frame,
+        "frames": n,
+    }
+
+
+def tail_black_dip_note(info):
+    """把 :func:`tail_black_dip` 的结果格式化为一行告警文案；正常时返回 ``None``。"""
+    if not info or not info.get("dip"):
+        return None
+    return (
+        "尾黑告警：非末段结尾亮度从段身 %.1f 骤跌到 %.1f/255（第 %s 帧起跌，最低第 %d 帧）"
+        " —— 下一段会继承该黑尾并在接缝处形成黑闪坑；请检查非末段提示词是否误含 "
+        "dims/fade/drops out 等片尾收尾指令（或设 MARQUEE_TAIL_BLACK_VETO=1 自动换种子重采）"
+        % (float(info["body_luma"]) * 255.0,
+           float(info["end_luma"]) * 255.0,
+           str(info["start_frame"]) if info.get("start_frame") is not None else "?",
+           int(info["min_frame"]))
+    )
 
 
 def tail_wind_down(mad, keep, ratio=REPLAY_STATIC_RATIO):

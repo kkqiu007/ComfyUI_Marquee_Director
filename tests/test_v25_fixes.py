@@ -160,8 +160,7 @@ class DecodeGateTests(unittest.TestCase):
               "DECODE_CONSENSUS_MIN_PIXELS": 300_000}
         ns.update(extra or {})
         FLOW._load_defs(SOURCE / "engine.py",
-                        {"_decode_pixels", "_consensus_applies", "_dequant_applies",
-                         "_decode_video"}, ns)
+                        {"_decode_pixels", "_consensus_applies", "_decode_video"}, ns)
         return ns
 
     @staticmethod
@@ -204,8 +203,7 @@ class DecodeGateTests(unittest.TestCase):
 
     def test_decode_video_routes_single_geometry_when_the_gate_is_off(self):
         ns = self._load({"_decode_with_attention": lambda vae, latent: "native",
-                         "_decode_video_consensus": lambda vae, latent: "consensus",
-                         "_decode_video_gpu_unquantized": lambda vae, latent: "dequant"})
+                         "_decode_video_consensus": lambda vae, latent: "consensus"})
         # ★ fixture 必须真的低于共识门槛：门槛 12-02 从 320k 降到 300k（把
         #   736x416 = 306,176 px 纳入三路保护），480x640 = 307,200 px 因此**应该**
         #   走中值 —— 本条验的是分派接线，不是门槛语义，画幅取 480x608 = 291,840 px。

@@ -24,6 +24,31 @@ Chain any number of MiniMax H3 renders into **one unbroken take**.
 > via GitHub Issues). Upstream MIT / Apache-2.0 rights are unaffected. See
 > [License](#license). Not an OSI-approved open-source license.
 
+## v0.3 · 四阶归位：事件循环不阻塞、解码防崩、前端 ES 模块化与统一测试入口 · 2026-12-26
+
+本轮按 **P0 → P3** 四个阶段系统收口，把「卡、崩、乱、散」四类问题一次归位：
+
+### 阶段一（P0）· 事件循环阻塞、上传限额与规范修复
+
+* 面板全部同步重活（预检、PACK 预览/重建、输入图与 LoRA 扫描、output 树扫描与清理、导出建包、上传解压校验）统一放进 `asyncio.to_thread`，aiohttp 事件循环不再被磁盘 I/O 和解码卡住。
+* 上传链路加上 `MAX_UPLOAD_BYTES` 限额与分块落盘，配合规范 PACK 转换修复，避免超限包与异常规范化把面板打挂。
+
+### 阶段二（P1）· 拼接多轮解码优化、共识解码防崩与环境变量工具收口
+
+* 拼接与段末解码改为多轮解码（`MARQUEE_VAE_DECODE_PASSES`，1–3 轮），共识解码按实测画布面积设门槛，小画幅与异常轮次都有防护，避免共识路径误判与崩溃。
+* 所有 `MARQUEE_*` 旋钮统一收口到 `core/env.py`（`env_int` / `env_float` / `env_bool`）：写错值只告警并回默认、钳进区间，不再在 import 期抛异常让整个节点包消失。
+
+### 阶段三（P2）· 死代码清理、导演主流程拆分与前端 ES 模块化
+
+* 清理死代码与重复路径，导演主流程按职责拆分，单文件膨胀与耦合度下降。
+* 前端 `web/js/h3_director.js` 拆成 `web/js/h3/` 下的 ES 模块（constants / styles / pack_io / preflight_panel），入口只保留装配与状态；契约测试改为合并读取全部模块，保证拆分不漏检。
+
+### 阶段四（P3）· 仓库归档与统一测试入口
+
+* 一次性探针/实验脚本归档到 `tools/probes/`，仓库根目录回归干净。
+* 新增零依赖统一入口 `tools/run_tests.py`：`--fast`（核心契约与近期回归，默认）、`--all`、`--js-check`（node 语法校验全量前端 JS），并补齐 v82 / v83 回归用例。
+* 清理测试缓存与临时产物，版本号统一为 `0.3.0`（`version.py` / `pyproject.toml` / 前端水印三处同步）；磁盘契约版本未动，旧会话与旧导演包照常可读。
+
 ## v0.2 · 稳如一条片：v70–v81 全链路打磨、8 节点精简与画质保真 · 2026-12-25
 
 自 v0.1.0（2026-12-13）以来的十二轮实测打磨一次同步。这一版的主线不是「又多了几个开关」，
@@ -91,12 +116,12 @@ res_multistep、TeaCache 关着，一切看着都正常。
     另一套 schema（`source_format` / `training_rank` / `swi_glu_mapping`），两者的
     配方不同，不能互相套。
 * **三份优化工作流**（原文件一个字没动）：
-  * `workflows/h3_director_integrated_fast_quality_optimized_v2.json`
+  * `h3_director_integrated_fast_quality_optimized_v2.json`
     —— 稀疏换 Spark + 补上 v71 新增的「接缝端释放」控件 + `crf` 14→10、
     `stabilize` 0→1.0（后两个**只发生在拼接/编码阶段**，不烧显卡、不触发重渲）。
-  * `workflows/h3_director_integrated_fast_quality_optimized_v3_ref1024.json`
+  * `h3_director_integrated_fast_quality_optimized_v3_ref1024.json`
     —— 再把参考图尺寸提上去（导演节点 1024 + 链路设置 max，见下）。
-  * `workflows/h3_director_integrated_fast_quality_optimized_v4_multiview.json`
+  * `h3_director_integrated_fast_quality_optimized_v4_multiview.json`
     —— **推荐先跑这一份**：把「多视图拆分」打开成 `replace`。
 
   v2 把原来那两个 `LazySwitch` 分支（底板 + 20 步 / flex LoRA + 10 步）**收成一条**：
@@ -153,7 +178,9 @@ comfy-kitchen 只在 `key_order_from` 被设时才走它，而 ComfyUI **只对 
 
 工作流侧的交付（都在 `workflows/` 下，用户自己的副本在 `C:\Users\kk\Downloads\`）：
 
-* **`workflows/h3_director_integrated_fast_quality_optimized_v6_dense_only.json`
+* [`workflows/h3_director_integrated_dmad_8step_8gb.json`](workflows/h3_director_integrated_dmad_8step_8gb.json)（**DMAD 8 步 8GB 专用工作流**：`dmad_minimax_h3_8step_full_critic_comfyui.safetensors` LoRA + `MiniMaxH3SigmaShift(12/2)` + `BasicScheduler(simple, 8)` + `ref_image_size=1024` / `handoff_seconds=1.625` / `stabilize=0.35` / `AV1+FFV1`）。
+* [`workflows/h3_director_integrated_fast_quality_optimized_v6_dense_only.json`](workflows/h3_director_integrated_fast_quality_optimized_v6_dense_only.json)（**双档一体化主工作流**：Flex Ref2VA 6+1 步快速档 / W6A8 TurboFusion 8 步质量档，dense-only 稳态，`ref_image_size=1024` / `handoff_seconds=1.625` / `stabilize=0.35` / `AV1+FFV1`）。
+* 历史说明：`h3_director_integrated_fast_quality_optimized_v6_dense_only.json`
   —— 只作**对照实验档**，17:16 之后**不再建议当"下一趟该跑的那一份"**：它与 v5 只差一个控件
   （`min_tokens` 20000 → 1048576 ⇒ 每一步都留在 dense，Sol 与 Spark 两条一起掐掉）。
   ★ 实测（17:06 / 17:16，同一批替位参考图、各自身为进程第一个 job）：**dense 6/6 走完（5:01），
@@ -161,18 +188,18 @@ comfy-kitchen 只在 `key_order_from` 被设时才走它，而 ComfyUI **只对 
   `min_tokens` 既不是崩溃的原因，也不是止血的开关（详见「四之九」）。
   ★ 顺带一条效率实测：这两趟里稀疏**没有省时间**（43075 tokens 上 5:21 vs 5:01，各只跑一次、
   不作结论）—— 本机此前"稀疏=提速"的印象在这一档上没有证据。
-* **`workflows/h3_director_integrated_fast_quality_optimized_v5_multiview_sol.json`
+* **`h3_director_integrated_fast_quality_optimized_v5_multiview_sol.json`
   ——  仍是**候选日常档**：多视图拆分 `replace` + **稀疏留在 Sol-Attn** +
   接缝端释放 0.80 + `crf` 10 + `stabilize` 1.0。
   ★ 本机带这一份崩过两趟（15:24 / 16:23，都在 3/6 步），而 17:16 用**替位参考图**跑同样的
   稀疏配置跑完了 6/6 ⇒ "崩"与"跑完"之间的差异目前落在**参考图内容／序列长度**上，
   不再落在开关上。要定这一条只能拿**出问题那批图原样**复现（`tools/check_workflow.py`
   现在能先查出那批图还在不在，见「四之九之三」）。
-* `workflows/h3_director_integrated_fast_quality_optimized_v2.json` —— 稀疏换 Spark +
+* `h3_director_integrated_fast_quality_optimized_v2.json` —— 稀疏换 Spark +
   补上 v71 新增的「接缝端释放」控件 + `crf` 14→10、`stabilize` 0→1.0。
-* `workflows/h3_director_integrated_fast_quality_optimized_v3_ref1024.json` —— 再把
+* `h3_director_integrated_fast_quality_optimized_v3_ref1024.json` —— 再把
   参考图尺寸提上去（见下）。
-* `workflows/h3_director_integrated_fast_quality_optimized_v4_multiview.json` ——
+* `h3_director_integrated_fast_quality_optimized_v4_multiview.json` ——
   多视图拆分 `replace` + 稀疏是 Spark。
 
 **v2 / v3 / v4 三份都带 Spark**，本机在 Spark 的 key 分组上崩过两趟（14:52 / 15:30，
@@ -1036,7 +1063,7 @@ match / max 两档，**照着改不了**。真实行为见「一之三」那张�
   → `FAIL: 无 —— 前端静态断言全部通过`（v24.22.1）。要它自动进守卫，就给
   `run_all._node_bin()` 加这道 fallback（连带 spawn 时设 `ELECTRON_RUN_AS_NODE=1`）。
 * ★ **已按建议改工作流**（用户点头后）：交付档
-  [`workflows/h3_director_quality_20step.json`](workflows/h3_director_quality_20step.json)
+  `h3_director_quality_20step.json`
   与桌面副本的 node 9 `teacache_thresh` **0.1 → 0**；存盘 JSON 每个控件值有**两份拷贝**
   （`widgets_values` 按位置 + `widgets_values_named` 按名字，谁生效看浏览器设置），
   所以两份一起改，只改一份会被另一份顶回去。节点标题的"8步"是错标签（调度器 20 步）
@@ -1052,7 +1079,7 @@ match / max 两档，**照着改不了**。真实行为见「一之三」那张�
 ## v31b · 量化 10 步那份也优化（同日续）
 
 用户接着要求把粗筛档
-[`workflows/h3_director_unlimited_storyboard_w6a8_turbofusion8.json`](workflows/h3_director_unlimited_storyboard_w6a8_turbofusion8.json)
+`h3_director_unlimited_storyboard_w6a8_turbofusion8.json`
 也过一遍 —— 那份正是跑出"玻璃感"成片的配置。动手前先撞上一件更要紧的事。
 
 * ★ **存盘 ≠ 在跑**。`GET /queue` 里正在渲染的图，底板是官方
@@ -1257,7 +1284,7 @@ match / max 两档，**照着改不了**。真实行为见「一之三」那张�
   「合计 69：通过 29，失败 40」的**假红**（缺 torch/numpy），一个缺陷都没有。
   ★ 顺带把 `test_*.js` 收进套件 —— `test_v03_frontend.js` 因为一直没人跑，
   烂了两轮（还在按中文正则匹配「会话目录不存在」，而前端早换成 `SESSION_NOT_FOUND`）。
-* **新增重写版工作流** `workflows/h3_director_quality_20step.json`（保留旧图不动）：
+* **新增重写版工作流** `h3_director_quality_20step.json`（保留旧图不动）：
   20 步唯一调度、TeaCache 0.15→0.10、成片 CRF 14→10、段缓存 `ffv1`、
   `unload_every` 0→2、两个「参考图尺寸」统一为 match；删掉强度 0.0 的
   LoRA 与两条互指的 LazySwitch/BOOLConstant 死分支（34→30 节点）。
@@ -1549,7 +1576,7 @@ match / max 两档，**照着改不了**。真实行为见「一之三」那张�
 > · ComfyUI **工作流库**里的 `h3_director_unlimited_storyboard.json`（`User → workflows`，
 >   12-01 的基线）—— **12-21 复核时那个目录已经空了**，本机也搜不到同名文件。
 >   下面凡是提到"库内那份"的地方，都是 12-05 当天的历史对照，不是当前盘上状态。
-> · 本包 `workflows/h3_director_unlimited_storyboard_w6a8_turbofusion8.json`
+> · 本包 `h3_director_unlimited_storyboard_w6a8_turbofusion8.json`
 >   （盘上文件 mtime 2026-12-13）—— **现在唯一可复现的一份**。
 >   ★ **2026-12-21 按盘上文件复核过**：35 个节点 / 34 条连线；节点 2 `UNETLoader`
 >   载的是 `minimax_h3_ref2va_pruned_int8_convrot.safetensors`（**int8 底板**），
@@ -1728,7 +1755,7 @@ rather than an unexplained empty dropdown.
 ### 3. Open a workflow
 
 The panel-driven director workflow described below exists **in this package**
-(`workflows/h3_director_unlimited_storyboard_w6a8_turbofusion8.json` — the package
+(`h3_director_unlimited_storyboard_w6a8_turbofusion8.json` — the package
 directory is no longer empty). Measured on disk 2026-12-21: **35 nodes / 34 links**,
 file mtime 2026-12-13; node 2 `UNETLoader` loads
 `minimax_h3_ref2va_pruned_int8_convrot.safetensors` (the INT8 base), node 3 adds
@@ -1750,18 +1777,18 @@ Note this is inferred from the files on disk: unsaved UI edits cannot be checked
 the story text is not in the file (it is typed into the director panel at run time).
 
 The package also ships two panel-driven derivatives of the same chain:
-[`workflows/h3_director_quality_20step.json`](workflows/h3_director_quality_20step.json)
+`h3_director_quality_20step.json`
 (the 20-step delivery tune, see the v31 changelog above — 30 nodes / 27 links on
 disk) and
-[`workflows/h3_director_integrated_fast_quality.json`](workflows/h3_director_integrated_fast_quality.json)
+`h3_director_integrated_fast_quality.json`
 (36 nodes / 35 links on disk, file mtime 2026-12-13 — the integrated fast-quality
 take of the same chain, with four extra image loaders added as face/body crop slots
 the operator fills at run time; the copy this film was rendered from.
 **★ 2026-12-21：这一份连同样例一共七份，在 17:51 前后从包内 `workflows/` 消失了**
 （目录 mtime 与那次 Desktop 后端重启同一分钟；`D:\`、Downloads、安装目录当时都找过，没有）。
 18:40 从 12-13 的审计快照 `C:/Users/kk/Documents/Qoder/2026-12-20/b8c32d62/audit/md1213/`
-逐字节恢复回来 —— 快照里这一份 + `workflows/h3_director_quality_20step.json` +
-`workflows/h3_director_unlimited_storyboard_w6a8_turbofusion8.json` 的 mtime 都是
+逐字节恢复回来 —— 快照里这一份 + `h3_director_quality_20step.json` +
+`h3_director_unlimited_storyboard_w6a8_turbofusion8.json` 的 mtime 都是
 12-13 11:01，和这里写的"file mtime 2026-12-13"对得上，所以它们就是被抹掉之前包里的原物。
 ★ 但这次能救回来靠的是**当天恰好做过审计拷贝**，不是包自己的机制（本包不在任何 git 仓库里），
 别把它当备份方案。中途从 `D:\` 根目录 / Downloads 拿的那两份是**另一支**（9:16 竖屏 +
@@ -1770,14 +1797,14 @@ the operator fills at run time; the copy this film was rendered from.
 与 h3_director_integrated_fast_quality_optimized_v6_dense_only.json —— 上面
 「四之二 ~ 四之九」的实测就是照着 v5 那档的配置复现的。）
 
-> **The earlier hand-wired example is gone.** workflows/h3_continuous.json — one
+> **The earlier hand-wired example is gone.** `h3_continuous.json` — one
 > **H3 渲染单段** node per shot, wired in a line — referenced the retired node
 > set and was removed along with it, so that path deliberately does not exist. **H3 导演** does that job in one node, so the
 > example to copy is the director workflow.
 
 ---
 
-#### A — `workflows/h3_director_unlimited_storyboard_w6a8_turbofusion8.json` · panel-driven, needs setup
+#### A — `h3_director_unlimited_storyboard_w6a8_turbofusion8.json` · panel-driven, needs setup
 
 (The same 35-node chain used to sit in ComfyUI's workflow library as well; that copy
 is **no longer on disk** — verified 2026-12-21. The in-package copy above is the one
@@ -2001,13 +2028,11 @@ change output silently, so treat this table as the only list that is guaranteed 
 | Variable | Default | Range | What it moves |
 |---|---|---|---|
 | `MARQUEE_VAE_DECODE_PASSES` | `3` | 1–3 | Multi-geometry median decode. **Below 3 re-enables the 16×16 macroblock glitch** on high-resolution segments; 「H3 渲染前体检」 flags it before you burn 40 minutes. |
-| `MARQUEE_VAE_DEQUANT` | `0` | `0`/`1` | A/B only: route the high-resolution decode through the CPU-dequantized VAE. Measured *worse* (it invents NaNs from a clean latent) — kept purely as the control. |
-| `MARQUEE_GRID_DEBLOCK` | `0` | `0`/`1` | Pixel-domain attempt at the 16×16 dark-area checkerboard. **Off, because it was measured to be the wrong tool**: what the eye sees is *block-level DC* disagreement — 6.25 grey on the 2026-12-07 render, 6.91 on the accepted 12-06 one (`tools/grid_shape_probe.py`; the standing pattern is the same in both, so this is not a regression) — while the two pixels on each grid boundary carry only ≈1.6 grey, so flattening them removes nothing. On 96 frames of real footage: ratio 1.364 → 1.343 at mean weight 0.02; unweighted boundary flattening made it **worse** (1.364 → 2.368). On synthetic boundary-only steps it works (2.408 → 1.794), which is exactly why the code is kept: it is the control that proves the step is not at the boundary. Real reduction needs the decode side (`MARQUEE_VAE_DECODE_PASSES`, `MARQUEE_VAE_DEQUANT`). |
-| `MARQUEE_GRID_DEBLOCK_MIN_RATIO` | `1.1` | 1.0–3.0 | Leave the pixels alone unless the pre-pass dark-grid ratio (`max` of the two axes) is at least this. Only consulted when `MARQUEE_GRID_DEBLOCK=1`. |
-| `MARQUEE_GRID_DEBLOCK_STRENGTH` | `0.7` | 0–1 | Scales the per-boundary evidence weight before it moves pixels. Only consulted when `MARQUEE_GRID_DEBLOCK=1`. |
-| `MARQUEE_GRID_DEBLOCK_PLATEAU` | `4` | 2–8 | How many pixels per side count as that block's *level*. Deliberately excludes the boundary pixel itself — including it lets the metric flatten itself and no step survives. Only consulted when `MARQUEE_GRID_DEBLOCK=1`. |
-| `MARQUEE_GRID_DEBLOCK_MIN_STEP` | `0.01` | 0–0.5 | Floor on the boundary step (0–1 luma, so `0.01` ≈ 2.5 grey) before the evidence ratio is trusted: near a flat area numerator and denominator both go to 0 and the ratio means nothing. Only consulted when `MARQUEE_GRID_DEBLOCK=1`. |
-| `MARQUEE_GRID_DEBLOCK_MAX_SHIFT` | `0.06` | 0–0.5 | Largest displacement any single boundary pixel may take (≈15 grey), so a misread content edge cannot be erased. Only consulted when `MARQUEE_GRID_DEBLOCK=1`. |
+| `MARQUEE_RELEASE_DIT_PIN_BEFORE_TE` | auto | `0`/`1` | Release DiT pinned host RAM before text encoding when system headroom is tight; `0` disables. |
+| `MARQUEE_RELEASE_STAGE_VRAM` | `1` | `0`/`1` | Release staged VRAM buffers after decode/QC before moving to the next stage; `0` disables. |
+| `MARQUEE_TE_REF_SIZE` | `auto` | `auto`/`match`/`same` | Controls reference image sizing fed to the text encoder (`auto` caps long edge via `MARQUEE_TE_REF_MAX_EDGE` while keeping VAE high-res). |
+| `MARQUEE_TE_REF_MAX_EDGE` | `768` | ≥128 | Maximum long edge (px) for text-encoder reference images when `MARQUEE_TE_REF_SIZE=auto`. |
+| `MARQUEE_TAIL_BLACK_VETO` | `1` | `0`/`1` | Veto and reseed segments that end with a black-dip tail fade (non-final segments only); `0` warns without rejecting. |
 | `MARQUEE_COLOR_NOISE_WARN` | `0.15` | 0.01–0.99 | Per-frame 16×16 bad-block coverage that starts *logging and dumping evidence* (`output/marquee_qc/*.png`, original next to the mask). No reseed. |
 | `MARQUEE_COLOR_NOISE_VETO` | `0.45` | 0.01–0.99 | Coverage that rejects the segment and reseeds. The two bands it splits are measured, not guessed: visually reviewed macroblock garbage read 0.53–0.70, while ordinary clean stills resized to the render canvas reach 0.29. Between them is a grey zone — rejecting there burned 3 × 16 min per segment on 2026-12-05 for a picture nobody could inspect, because the rejection discarded the frames. |
 | `MARQUEE_COLOR_NOISE_GATE` | `1` | `0`/`1` | `0` disables the veto (the grey-zone log line still prints). Escape hatch for when you have looked at the evidence images and disagree with the gate. |
@@ -2018,12 +2043,14 @@ change output silently, so treat this table as the only list that is guaranteed 
 | `MARQUEE_H264_PRESET` | `medium` | any x264 preset | Encode speed vs. size. |
 | `MARQUEE_AV1_CRF` | `14.0` | 0–63 | Quality of the AV1 delivery path (`交付编码器 = av1`). SVT-AV1's CRF goes to 63 where x264 stops at 51; the node's slider still tops at 51, values above it only arrive from a hand-written workflow. Measured in one run on a real 49-frame 544×960 segment against its own FFV1 lossless sidecar, both paths through the node's delivery settings: AV1 10-bit crf14 = 1.17 MB / PSNR 44.34 dB, x264 crf10 = 3.61 MB / 41.30 dB — 3.1× smaller **and** 3.0 dB better. Both keep the tonal range intact (IQR 47.6 vs 47.7 lossless). Encoder knob, not a render input: not in `segment_key`, so switching it re-encodes nothing. |
 | `MARQUEE_AV1_PRESET` | `6` | 0–12 | SVT-AV1 speed preset: `0` slowest/smallest, `12` fastest (v4.2 maps 12→11 and logs it). Measured on 294 frames @ 544×960: p8 = 1.7 s, p6 = 3.7 s, p0 = 74.4 s for ~7% fewer bytes. A single segment takes ~80 min to render, so encode time here is noise — 6 is a default, not a tradeoff you need to spend attention on. |
+| `MARQUEE_AV1_SVT_PARAMS` | `tune=0:enable-variance-boost=1:sharpness=2` | SVT params string | Extra SVT-AV1 options preserving fine detail and sharpness; set empty string to restore libsvtav1 defaults. |
 | `MARQUEE_JOIN_CRF` | `10.0` | 0–51 | Quality of the joined film re-encode. |
 | `MARQUEE_AAC_KBPS` | `192` | 0–512 | AAC bitrate for segment clips and the joined film; `0` restores libavcodec's own default (128 kbps @ 32 kHz stereo, measured 129012/128745 bps on the delivered segments). 32 kHz stereo at 128 kbps is ≈2 bit/sample/channel — sibilants and low-end transients lose detail there and nothing downstream can get it back, because this encode is the lossy end of the chain. Only affects **newly encoded** files: it is an encoder knob, not a render input, so it is not in `segment_key` and no segment re-renders. |
 | `MARQUEE_SEAM_WELD_MS` | `2.0` | 0–500 | In-place cosine micro-fade per side at each audio seam; `0` disables it. Was `20.0`, which produced a 40 ms digital-silence pit (measured 31.6–38.9 dB deep) at every seam. |
-| `MARQUEE_SEAM_RIDE_MS` | `0.0` | 0–1000 | Opt-in gain ride that spreads the level step across a seam over this many ms (half per side); `0` disables it. Off by default: the seam is a content boundary (measured cross-correlation ≈ 0), so most of the step is content, not mastering. |
-| `MARQUEE_SEAM_MEASURE_MS` | `150.0` | 10–1000 | Window used to measure both sides of a seam before riding. Only consulted when `MARQUEE_SEAM_RIDE_MS` > 0. |
-| `MARQUEE_SEAM_RIDE_MAX_DB` | `12.0` | 0–60 | Largest level step the gain ride will flatten; anything bigger is treated as a content change and left alone. Measured too tight for one real seam (-12.46 dB was skipped), but the median estimator was also measured to ride the wrong way on another, so widening it is not automatically better. Only consulted when `MARQUEE_SEAM_RIDE_MS` > 0. |
+| `MARQUEE_SEAM_BLEND_FRAMES` | `5` | 0–17 | Width (frames) of the NCC-gated S-curve overlap blend across aligned video seams (`17k+5` tail group); `0` falls back to hard cut. |
+| `MARQUEE_SEAM_BLEND_MIN_NCC` | `0.92` | 0.5–0.999 | Minimum frame NCC required before video seam blending activates (guards deliberate hard cuts). |
+| `MARQUEE_SEAM_BLEND_MAX_LUMA_DIFF` | `0.08` | 0.01–0.5 | Maximum mean luma delta allowed for video seam blending. |
+| `MARQUEE_SEAM_XFADE_MS` | `15.0` | 0–100 | Equal-power overlap audio crossfade width (ms) using the trimmed replay lead-in window; `0` falls back to `MARQUEE_SEAM_WELD_MS`. |
 | `MARQUEE_SUBTITLE_QC` | `3` | ≥0 | Burned-in-subtitle re-render attempts per segment. |
 | `MARQUEE_SUBTITLE_QC_STEP` | `3` | ≥1 | Frames trimmed between subtitle-QC attempts. |
 | `MARQUEE_SUBTITLE_QC_COPY` | `0` | `0`/`1` | Stop-loss for the one burned-subtitle class that reseeding does not reliably clear: the OCR hit **is** the segment's own `<d>` dialogue painted into the picture (matched by `subtitle_qc.dialogue_copy`, overlap ≥ 0.62). `1` stops after the first re-render and ships the segment with `subtitle_qc=copy` — a fourth verdict, deliberately *not* `clean`: it says “there is text and we know which line”. Added after the 2026-12-24 run, where segments 3 and 4 exhausted all 4 takes on exactly this class at a measured 150–350 s/step (30–90 min per cut). Default **off** because the same run also measured segment 2 — same class, clean after one retry — so cutting the budget by rule would ship fixable segments as burned. A `copy` segment is not re-scanned on resume (the verdict already records the text); re-scanning would reject the file and re-render it on every resume, i.e. re-pay the cut the operator asked to stop paying.

@@ -315,12 +315,21 @@ def normalize(text, *, language="auto", default_duration=11.0, auto_fix=True,
     form = _layout_form.get(str(meta.get("layout") or ""), form)
 
     changes = []
-    if form == FORM_SINGLE:
+    if str(meta.get("layout") or "") == "pack-single":
+        changes.append("形态 pack-single → en-pack（补 ENGLISH VERSION 分区与标准收尾）")
+    elif form == FORM_SINGLE:
         changes.append("形态 en-single → en-pack（补头部 8 行与段标题）")
     elif form == FORM_SHOTS:
         changes.append("形态 shot-script → en-pack（一镜一段，按镜头边界补段标题）")
     elif form == FORM_BILINGUAL:
         changes.append("形态 双语 PACK → en-pack（只取英文侧）")
+
+    for seg in segments:
+        if seg.get("shorthand_expanded"):
+            changes.append(
+                "%s：展开跨段省略占位符（%s）→ 补全首段完整内容（SKILL §4）"
+                % (seg.get("id"), "、".join(seg["shorthand_expanded"]))
+            )
 
     for seg in segments:
         fields = seg.get("fields") or {}

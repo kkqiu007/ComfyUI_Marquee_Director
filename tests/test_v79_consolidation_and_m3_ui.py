@@ -150,7 +150,8 @@ class TestNodeConsolidation(unittest.TestCase):
 class TestMaterialDesign3Frontend(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.js = (ROOT / "web" / "js" / "h3_director.js").read_text(encoding="utf-8")
+        from _frontend_source import read_frontend_js
+        cls.js = read_frontend_js(ROOT)
 
     def test_m3_tokens_and_no_glass_backdrop_blur(self):
         for token in ("--md-surface:", "--md-surface-container:", "--md-primary:",

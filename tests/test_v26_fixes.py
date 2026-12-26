@@ -207,8 +207,7 @@ class EngineDequantGateTests(unittest.TestCase):
               "DECODE_CONSENSUS_MIN_PIXELS": 300_000}
         ns.update(extra or {})
         FLOW._load_defs(SOURCE / "engine.py",
-                        {"_decode_pixels", "_consensus_applies",
-                         "_dequant_applies", "_decode_video"}, ns)
+                        {"_decode_pixels", "_consensus_applies", "_decode_video"}, ns)
         return ns
 
     @staticmethod
@@ -217,49 +216,15 @@ class EngineDequantGateTests(unittest.TestCase):
             device=types.SimpleNamespace(type=kind),
             first_stage_model=types.SimpleNamespace(vae_ratio=16, tile_size=256))
 
-    @contextlib.contextmanager
-    def _env(self, value):
-        old = os.environ.pop("MARQUEE_VAE_DEQUANT", None)
-        try:
-            if value is not None:
-                os.environ["MARQUEE_VAE_DEQUANT"] = value
-            yield
-        finally:
-            os.environ.pop("MARQUEE_VAE_DEQUANT", None)
-            if old is not None:
-                os.environ["MARQUEE_VAE_DEQUANT"] = old
-
-    def test_dequant_needs_cuda_env_and_a_big_canvas(self):
-        ns = self._load()
-        # ★ 480x608 = 291,840 px：真低于共识门槛 300k（480x640 = 307,200 px 在
-        #   12-02 门槛 320k→300k 之后**高于**门槛，反量化分支照走 —— 那是设计，
-        #   不是回归；这条矩阵验的是"开关/设备/画幅"三条件本身）。
-        small = types.SimpleNamespace(shape=(1, 24, 1, 30, 38))   # 480x608
-        big = types.SimpleNamespace(shape=(1, 24, 1, 30, 54))     # 480x864
-        cases = [
-            ("cpu", None, big, False),
-            ("cpu", "1", big, False),      # 开关打开也不能在 CPU 上反量化
-            ("cuda", "0", big, False),
-            ("cuda", "1", small, False),
-            ("cuda", "1", big, True),
-        ]
-        for kind, env, latent, expected in cases:
-            with self._env(env):
-                self.assertEqual(ns["_dequant_applies"](self._vae(kind), latent),
-                                 expected, (kind, env, latent.shape))
-
-    def test_dequant_branch_wins_over_consensus_so_the_repair_gate_runs(self):
-        ns = {"os": os, "torch": importlib.import_module("torch"),
-              "log": lambda *a, **k: None,
-              "DECODE_PASSES": 3, "DECODE_TILE_SIZES": (256, 384, 192),
-              "DECODE_CONSENSUS_MIN_PIXELS": 300_000,
-              "_dequant_applies": lambda vae, latent: True,
-              "_consensus_applies": lambda vae, latent: True,
-              "_decode_video_gpu_unquantized": lambda vae, latent: "dequant",
-              "_decode_video_consensus": lambda vae, latent: "consensus",
-              "_decode_with_attention": lambda vae, latent: "native"}
-        FLOW._load_defs(SOURCE / "engine.py", {"_decode_video"}, ns)
-        self.assertEqual(ns["_decode_video"](None, None), "dequant")
+    def test_decode_video_uses_consensus_or_native_only(self):
+        ns = self._load({
+            "_decode_video_consensus": lambda vae, latent: "consensus",
+            "_decode_with_attention": lambda vae, latent: "native",
+        })
+        small = types.SimpleNamespace(shape=(1, 24, 1, 30, 38))
+        big = types.SimpleNamespace(shape=(1, 24, 1, 30, 54))
+        self.assertEqual(ns["_decode_video"](self._vae("cuda"), small), "native")
+        self.assertEqual(ns["_decode_video"](self._vae("cuda"), big), "consensus")
 
 
 def _images(seed=7, frames=4, height=32, width=48):

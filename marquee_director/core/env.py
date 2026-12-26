@@ -48,3 +48,21 @@ def env_float(name: str, default: float, lo=None, hi=None) -> float:
     if hi is not None:
         value = min(float(hi), value)
     return float(value)
+
+
+_BOOL_TRUE = frozenset({"1", "true", "yes", "on"})
+_BOOL_FALSE = frozenset({"0", "false", "no", "off"})
+
+
+def env_bool(name: str, default: bool = False) -> bool:
+    """读取布尔环境变量；空串走默认，非法值告警并退回默认。"""
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return bool(default)
+    text = str(raw).strip().lower()
+    if text in _BOOL_TRUE:
+        return True
+    if text in _BOOL_FALSE:
+        return False
+    warn("%s=%r 不是布尔值，按默认值 %s 处理。", name, raw, default)
+    return bool(default)

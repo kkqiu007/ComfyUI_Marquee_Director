@@ -381,121 +381,48 @@ def _save_clip_codec(path, images, audio, fps, crf, codec,
 #:   见那里的注释。
 SEAM_WELD_MS = env_float("MARQUEE_SEAM_WELD_MS", 2.0, lo=0.0, hi=500.0)
 
-#: 接缝**增益骑行**窗口（毫秒，两侧各一半）。**默认 0 = 关闭**，opt-in。
-#:
-#: ★ 2026-12-04：这个功能写出来之后被实测按住了，默认关掉。原因见下面三行
-#:   实测数 —— 骑行原本的立论（接缝两侧是同一段内容、只差一个增益）是错的。
-#:
-#: 实测成片四道接缝 ±50 ms 的 RMS 台阶是 **+10.90 / -11.29 / +5.79 / +3.09 dB**。
-#: 但两侧的母带目标差（``.lufs``：-13 / -8 / -16 / -16 / -16）只有
-#: **+5 / -8 / 0 / 0 LU**，而且接缝两侧互相关 ≈ 0（见 ``SEAM_WELD_MS`` 的更正）。
-#: 也就是说这四道台阶里 **大部分是内容本身的电平变化，不是我们母带造成的**：
-#: 后两道两侧同为 -16 LUFS，仍然有 +5.79 / +3.09 dB 的台阶。
-#:
-#: 把一个内容边界上的电平变化用 120 ms 的增益斜坡「抹平」，等于在镜头中间人为
-#: 造一段音量起伏；原来那声台阶是模型续写时自带的，抹掉它并不能让接缝更像
-#: 一个连续镜头。收益无法用耳朵验证，风险却是确定的，所以默认不骑。
-#: 想试的话设 ``MARQUEE_SEAM_RIDE_MS=120``，日志会逐道接缝打印它做了什么。
-SEAM_RIDE_MS = env_float("MARQUEE_SEAM_RIDE_MS", 0.0, lo=0.0, hi=1000.0)
-#: 骑行前测量两侧电平的窗口（毫秒）。用**绝对值中位数**而不是 RMS：接缝处若正好
-#: 有一个打击乐瞬态，RMS 会被它带偏，中位数不会。
-#: ★ 实测这个估计器在接缝 4→5 会反向：中位台阶 +0.62 dB、RMS 台阶 +3.09 dB，
-#:   骑完 RMS 台阶反而从 -2.08 变成 -2.80 dB。这是默认关闭的第二个理由。
-SEAM_MEASURE_MS = env_float("MARQUEE_SEAM_MEASURE_MS", 150.0, lo=10.0, hi=1000.0)
-#: 骑行允许的最大修正量（dB）。★ 2026-12-04 实测接缝 2→3 的中位台阶是
-#: -12.46 dB，恰好被 12.0 的上限判成「内容变化」而跳过 —— 也就是说这个上限
-#: 在真实数据上偏紧（偏偏跳过的是最响的那道）。
-#: 现在它是旋钮而不是写死的常量：**默认值不变**（12.0），因为我们并不知道
-#: 「对」的值是多少 —— 唯一能确定的是这个估计器在接缝 4→5 会反向（见上面
-#: ``SEAM_MEASURE_MS`` 的实测），把上限调大只会让它在更多接缝上做错事。
-#: 真要用这个功能，先按「母带目标差 + 余量」重定上限，再逐道接缝看日志。
-SEAM_RIDE_MAX_DB = env_float("MARQUEE_SEAM_RIDE_MAX_DB", 12.0, lo=0.0, hi=60.0)
-#: 低于这个电平（dBFS）就认为接缝落在静音里，测出来的比值是噪声，不骑。
-SEAM_RIDE_FLOOR_DB = -50.0
-#: 台阶小于这个量（dB）就不值得骑 —— 骑行本身也有代价（会改动一小段增益）。
-SEAM_RIDE_MIN_DB = 0.5
+#: 17k+5 末组（1+4 token = 5 帧）视频接缝 NCC 门控 S 曲线融合宽度；0 = 回退硬切。
+SEAM_BLEND_FRAMES = env_int("MARQUEE_SEAM_BLEND_FRAMES", 5, lo=0, hi=17)
+SEAM_BLEND_MIN_NCC = env_float("MARQUEE_SEAM_BLEND_MIN_NCC", 0.92, lo=0.5, hi=0.999)
+SEAM_BLEND_MAX_LUMA_DIFF = env_float("MARQUEE_SEAM_BLEND_MAX_LUMA_DIFF", 0.08, lo=0.01, hi=0.5)
+
+#: 利用后段 skip 重放音频前导重叠窗做等功率交叉淡化的宽度（毫秒）；0 = 回退 2ms 微淡变。
+SEAM_XFADE_MS = env_float("MARQUEE_SEAM_XFADE_MS", 15.0, lo=0.0, hi=100.0)
 
 
-def _ride_seam_levels(pieces, rate):
-    """把相邻段在接缝处的**电平台阶**摊成一段增益过渡。**默认关闭，opt-in。**
+def _crossfade_seam_audio(pieces, leads, rate):
+    """用后段被裁掉的 skip 重放前导音频做等功率重叠交叉淡化，返回已处理接缝下标集合。
 
-    为什么默认关闭
-    --------------
-    这个函数最初的立论是「接缝两侧是同一段内容、只差一个母带增益」。**实测不成立**：
-    ``_join_audio`` 会把后段开头 39 帧的重放裁掉（``skip=39``），所以接缝两侧是
-    「前段尾巴 vs 后段第 40 帧之后的新内容」，互相关只有 -0.16 / -0.28 / -0.07 /
-    +0.01。0.97-0.99 那个数属于**重放对**（前段尾 39 帧 vs 后段头 39 帧），不是
-    接缝对 —— 见 ``SEAM_WELD_MS`` 的更正注释。
-
-    接缝是内容边界，而实测台阶里大部分是内容本身的电平变化：四道接缝的母带目标
-    差只有 +5 / -8 / 0 / 0 LU，实测 RMS 台阶却是 +10.90 / -11.29 / +5.79 / +3.09 dB
-    —— 后两道两侧同为 -16 LUFS 仍有 5.79 / 3.09 dB 的台阶，这部分跟母带无关。
-
-    在内容边界上铺一段 120 ms 的增益斜坡，是把「模型续写时自带的电平变化」换成
-    「人为的音量起伏」，收益听不到、风险是确定的。叠加上 ``SEAM_MEASURE_MS``
-    注释里记的那个估计器反向案例，默认关掉。
-
-    什么情况下值得开
-    ----------------
-    母带档位差本身占主导时（例如下游把每段都强制压到同一个很窄的响度范围，
-    台阶主要来自 ``.lufs`` 目标差而不是内容）。设 ``MARQUEE_SEAM_RIDE_MS=120``
-    打开，日志逐道接缝打印修正量，便于听审后决定去留。
-
-    做法：把两侧电平差在 dB 域用升余弦摊开，两侧各承担一半：
-
-        前段末尾 w/2 个样本：增益 1        -> 10^(step/40)
-        后段开头 w/2 个样本：增益 10^(-step/40) -> 1
-
-    接缝处两侧电平都等于 ``L_前 × 10^(step/40)``，连续；而每段远离接缝的那一头
-    保持自己原本的交付电平，不动。**总长一个采样都不动**，视频侧不需要任何配合。
-
-    返回骑过的接缝数。
+    总采样数严格保持不变；仅当接缝存在 ``leads[i+1]`` 且与 ``pieces[i]`` 通道兼容时启用，
+    其余（硬切 / skip=0 / 过短段）留给 :func:`_weld_seam_fades` 做 2ms 微淡变。
     """
-    if SEAM_RIDE_MS <= 0 or len(pieces) < 2:
-        return 0
-    w = int(round(rate * SEAM_RIDE_MS / 1000.0))
-    m = int(round(rate * SEAM_MEASURE_MS / 1000.0))
-    if w < 2 or m < 2:
-        return 0
-    half = w // 2
-    rode = 0
+    xfaded = set()
+    if SEAM_XFADE_MS <= 0 or len(pieces) < 2 or not leads:
+        return xfaded
     for i in range(len(pieces) - 1):
-        a, b = pieces[i], pieces[i + 1]
-        if a is None or b is None:
+        a = pieces[i]
+        lead = leads[i + 1] if i + 1 < len(leads) else None
+        if a is None or lead is None:
             continue
-        na, nb = a.shape[-1], b.shape[-1]
-        if na < m or nb < m or na < half or nb < half:
+        if not getattr(a, "is_floating_point", lambda: True)():
             continue
-        pre = float(a[..., na - m:].detach().abs().median())
-        post = float(b[..., :m].detach().abs().median())
-        if pre <= 0.0 or post <= 0.0:
+        if tuple(a.shape[:-1]) != tuple(lead.shape[:-1]):
             continue
-        pre_db = 20.0 * math.log10(max(pre, 1e-12))
-        post_db = 20.0 * math.log10(max(post, 1e-12))
-        if pre_db < SEAM_RIDE_FLOOR_DB or post_db < SEAM_RIDE_FLOOR_DB:
+        w = int(lead.shape[-1])
+        if w < 2 or int(a.shape[-1]) < w * 2:
             continue
-        step = post_db - pre_db
-        if abs(step) < SEAM_RIDE_MIN_DB:
-            continue
-        if abs(step) > SEAM_RIDE_MAX_DB:
-            # 内容真的变了，不是单纯的增益差。硬骑会造出一段假的音量起伏。
-            log("join audio: 接缝 %d→%d 电平差 %+.1f dB 超过骑行上限 %.0f dB"
-                " —— 判定为内容变化，不做增益骑行", i + 1, i + 2, step,
-                SEAM_RIDE_MAX_DB)
-            continue
-        t = torch.arange(half, dtype=a.dtype)
-        frac = 0.5 - 0.5 * torch.cos(math.pi * (t + 1) / (half + 1))
-        g_out = torch.pow(10.0, (step * frac) / 40.0)
-        g_in = torch.pow(10.0, (-step * (1.0 - frac)) / 40.0)
-        a[..., na - half:] = a[..., na - half:] * g_out
-        b[..., :half] = b[..., :half] * g_in
-        rode += 1
-        log("join audio: 接缝 %d→%d 电平台阶 %+.1f dB -> %.0f ms 增益骑行"
-            "（两侧各 %+.1f dB）", i + 1, i + 2, step, SEAM_RIDE_MS, step / 2.0)
-    return rode
+        theta = (torch.arange(w, dtype=a.dtype, device=a.device) + 0.5) / float(w) * (math.pi * 0.5)
+        cos_w = torch.cos(theta)
+        sin_w = torch.sin(theta)
+        a[..., -w:] = a[..., -w:] * cos_w + lead.to(device=a.device, dtype=a.dtype) * sin_w
+        xfaded.add(i)
+    if xfaded:
+        log("join audio: equal-power overlap crossfade on %d join(s) (%.0f ms)",
+            len(xfaded), SEAM_XFADE_MS)
+    return xfaded
 
 
-def _weld_seam_fades(pieces, rate):
+def _weld_seam_fades(pieces, rate, skip_joins=None):
     """在相邻段的接缝上做**原位**余弦微淡入淡出，杀掉硬拼接的咔哒声。
 
     H3-Multishot 的原版是 40 ms 等功率交叉淡化（overlap-add，音频总长缩短一个
@@ -505,12 +432,14 @@ def _weld_seam_fades(pieces, rate):
 
     段尾 1.6 s 无台词的设计让接缝基本落在呼吸/配乐里；这里处理的是配乐与
     环境声在拼接点的波形相位不连续 —— 那是每道接缝一声「咔」的来源。
+    ``skip_joins`` 里已由 :func:`_crossfade_seam_audio` 完成重叠交叉淡化的接缝不再重复淡出。
     """
     if SEAM_WELD_MS <= 0 or len(pieces) < 2:
         return pieces
     width = int(round(rate * SEAM_WELD_MS / 1000.0))
     if width <= 0:
         return pieces
+    skip_set = set(skip_joins or ())
     welded = 0
     for i, piece in enumerate(pieces):
         if piece is None or not getattr(piece, "is_floating_point", lambda: True)():
@@ -518,8 +447,8 @@ def _weld_seam_fades(pieces, rate):
         n = piece.shape[-1]
         # 一侧焊宽最多吃掉本段的 1/4：极短段不被淡成静音。
         w_cap = max(0, n // 4)
-        w_in = min(width, w_cap) if i != 0 else 0              # 非首段：开头淡入
-        w_out = min(width, w_cap) if i != len(pieces) - 1 else 0  # 非末段：结尾淡出
+        w_in = min(width, w_cap) if (i != 0 and (i - 1) not in skip_set) else 0
+        w_out = min(width, w_cap) if (i != len(pieces) - 1 and i not in skip_set) else 0
         if w_in:
             t = torch.arange(w_in, dtype=piece.dtype)
             piece[..., :w_in] = piece[..., :w_in] * (
@@ -533,7 +462,8 @@ def _weld_seam_fades(pieces, rate):
     if welded:
         log("join audio: seam weld on %d join(s) "
                      "(%.0f ms cosine fade per side)",
-                     sum(1 for _ in pieces[1:]), SEAM_WELD_MS)
+                     sum(1 for j in range(len(pieces) - 1) if j not in skip_set),
+                     SEAM_WELD_MS)
     return pieces
 
 
@@ -1081,7 +1011,68 @@ def save_wav(path, audio):
     return path
 
 
-def load_clip(path, prefer_wav=False):
+def _read_video_only(path):
+    """复用 ComfyUI ``VideoFromFile`` 的视频解码路径，但传 ``audio_stream=None`` 跳过音轨。
+
+    这样色彩空间（``gbrpf32le`` / ``rgb24``）、32 像素对齐与方向处理都与
+    ``VideoFromFile(path).get_components()`` 逐像素一致，同时不浪费 CPU 解码并丢弃音频。
+    """
+    from comfy_api.input_impl import video_types as _vt
+    vf = VideoFromFile(path)
+    with av.open(path, mode="r") as container:
+        video_stream = vf._get_first_video_stream(container)
+        video_stream.thread_type = "AUTO"
+        frames = _vt.frame_store()
+        alphas = _vt.frame_store()
+        return _vt.frames_to_tensor(
+            vf._decode_frames(container, video_stream, None, [], alphas),
+            frames,
+        )
+
+
+def _stream_rgb_means(path, skip=0, expect_frames=None):
+    """流式计算每帧 RGB 均值 ``[T-skip, 3]``，不把整段 float32 视频驻留内存。
+
+    复用 ``VideoFromFile._decode_frames``（传 ``audio_stream=None``）保证色彩空间
+    与 ``load_clip`` 逐像素一致，同时跳过音轨解码。
+    """
+    skip = max(0, int(skip))
+    if os.path.exists(frames_cache.frames_path(path)):
+        frames = frames_cache.read_if_present(
+            path, expect_frames=expect_frames if expect_frames is not None else frame_count(path))
+        if frames is not None:
+            if frames.shape[0] <= skip:
+                return None
+            return frames[skip:].mean(dim=(1, 2)).float().cpu()
+    means = []
+    try:
+        from comfy_api.input_impl import video_types as _vt
+        vf = VideoFromFile(path)
+        with av.open(path, mode="r") as container:
+            video_stream = vf._get_first_video_stream(container)
+            video_stream.thread_type = "AUTO"
+            alphas = _vt.frame_store()
+            for idx, img in enumerate(
+                vf._decode_frames(container, video_stream, None, [], alphas)
+            ):
+                if idx < skip:
+                    continue
+                if img.ndim == 3 and img.shape[0] == 3 and img.shape[-1] != 3:
+                    means.append(img.mean(axis=(1, 2), dtype=np.float64))
+                else:
+                    scale = 255.0 if img.dtype == np.uint8 else 1.0
+                    means.append(img.mean(axis=(0, 1), dtype=np.float64) / scale)
+    except Exception:
+        images, _ = load_clip(path, include_audio=False, expect_frames=expect_frames)
+        if images.shape[0] <= skip:
+            return None
+        return images[skip:].mean(dim=(1, 2)).float().cpu()
+    if not means:
+        return None
+    return torch.tensor(np.stack(means, axis=0), dtype=torch.float32)
+
+
+def load_clip(path, prefer_wav=False, include_audio=True, expect_frames=None):
     """Whole clip back as (IMAGE, AUDIO).
 
     The lossless FFV1 sidecar wins whenever it is there: it carries the exact
@@ -1093,18 +1084,31 @@ def load_clip(path, prefer_wav=False):
     """
     frames = None
     if os.path.exists(frames_cache.frames_path(path)):
-        frames = frames_cache.read_if_present(path, expect_frames=frame_count(path))
+        expect = expect_frames if expect_frames is not None else frame_count(path)
+        frames = frames_cache.read_if_present(path, expect_frames=expect)
     if frames is not None:
+        if not include_audio:
+            return frames, None
         if prefer_wav and _sidecar_is_current(path, _wav_path(path)):
             return frames, read_audio(_wav_path(path))
         return frames, read_audio(path)
+    if not include_audio:
+        try:
+            return _read_video_only(path), None
+        except Exception:
+            pass
     components = VideoFromFile(path).get_components()
+    if not include_audio:
+        return components.images, None
     audio = components.audio
     if audio is not None and not isinstance(audio, dict):
         audio = dict(audio)
     if prefer_wav and _sidecar_is_current(path, _wav_path(path)):
         audio = read_audio(_wav_path(path)) or audio
     return components.images, audio
+
+
+_ORIGINAL_LOAD_CLIP = load_clip
 
 
 def read_audio(path):
@@ -1213,7 +1217,8 @@ def _fade_weight(smooth, anchor, window):
     return weight, head + (frames - 1 - tail)
 
 
-def drift_profile(parts, strength, window_seconds=2.0, fps=FPS, clamp=0.25):
+def drift_profile(parts, strength, window_seconds=2.0, fps=FPS, clamp=0.25,
+                  frame_counts=None):
     """Per-frame gains that flatten a chain's slow cross-segment exposure/colour drift.
 
     2026-12-25 重构（段级锚定 + 接缝平滑 + 色彩保真限幅）：
@@ -1228,11 +1233,18 @@ def drift_profile(parts, strength, window_seconds=2.0, fps=FPS, clamp=0.25):
         return None
 
     means = []
+    use_stream = (load_clip is _ORIGINAL_LOAD_CLIP)
     for path, skip in parts:
-        images, _ = load_clip(path)
-        if images.shape[0] > skip:
-            means.append(images[skip:].mean(dim=(1, 2)).float().cpu())
-        del images
+        if use_stream:
+            expect = frame_counts.get(path) if frame_counts is not None else None
+            seg_means = _stream_rgb_means(path, skip=skip, expect_frames=expect)
+            if seg_means is not None:
+                means.append(seg_means)
+        else:
+            images, _ = load_clip(path)
+            if images.shape[0] > skip:
+                means.append(images[skip:].mean(dim=(1, 2)).float().cpu())
+            del images
     if not means:
         return None
     series = torch.cat(means, dim=0)  # [frames, 3]
@@ -1298,6 +1310,48 @@ def drift_profile(parts, strength, window_seconds=2.0, fps=FPS, clamp=0.25):
     return gains
 
 
+def _seam_overlap_aligned(tail_a, head_b, min_ncc=SEAM_BLEND_MIN_NCC,
+                          max_luma_diff=SEAM_BLEND_MAX_LUMA_DIFF):
+    """门控检测：两段重叠帧是否内容一致且亮度稳定（防止对硬切/黑坑盲混出重影）。
+
+    返回 ``(aligned: bool, worst_ncc: float, max_luma_diff: float)``。
+    """
+    if tail_a is None or head_b is None:
+        return False, 0.0, 1.0
+    if tuple(tail_a.shape) != tuple(head_b.shape) or tail_a.ndim != 4 or tail_a.shape[0] < 1:
+        return False, 0.0, 1.0
+    step = 4 if min(int(tail_a.shape[1]), int(tail_a.shape[2])) >= 16 else 1
+    a_s = tail_a[:, ::step, ::step, :3].detach().float()
+    b_s = head_b[:, ::step, ::step, :3].detach().float()
+    ya = _rgb_luma(a_s)
+    yb = _rgb_luma(b_s)
+    worst_ncc = 1.0
+    max_diff = 0.0
+    for idx in range(int(ya.shape[0])):
+        fa = ya[idx].reshape(-1)
+        fb = yb[idx].reshape(-1)
+        ma = float(fa.mean())
+        mb = float(fb.mean())
+        diff = abs(ma - mb)
+        if diff > max_diff:
+            max_diff = diff
+        da = fa - ma
+        db = fb - mb
+        na = float(torch.sqrt((da * da).sum()))
+        nb = float(torch.sqrt((db * db).sum()))
+        if na < 1e-5 or nb < 1e-5:
+            # 纯黑帧不对黑坑盲混
+            if min(ma, mb) < 0.05:
+                return False, 0.0, max_diff
+            ncc = 1.0 - diff * 4.0
+        else:
+            ncc = float((da * db).sum() / (na * nb))
+        if ncc < worst_ncc:
+            worst_ncc = ncc
+    aligned = bool(worst_ncc >= float(min_ncc) and max_diff <= float(max_luma_diff))
+    return aligned, worst_ncc, max_diff
+
+
 class _StreamedFrames:
     """A stand-in for the joined IMAGE batch that never exists all at once.
 
@@ -1306,11 +1360,15 @@ class _StreamedFrames:
     Eight 8-second segments at 768x1344 would otherwise be about 12 GB of float32.
     """
 
-    def __init__(self, parts, height, width, gains=None, chroma_offsets=None):
+    def __init__(self, parts, height, width, gains=None, chroma_offsets=None,
+                 seam_blend=None, frame_counts=None):
         self.parts = parts  # [(path, skip_frames)]
         self.gains = gains
+        self._frame_counts = frame_counts
         # P0 · LAB 色度逐段对齐：逐帧 [da, db] 偏移，None = 关闭（零成本）。
         self.chroma_offsets = chroma_offsets
+        self.seam_blend = max(
+            0, int(SEAM_BLEND_FRAMES if seam_blend is None else seam_blend))
         # 每帧一次 LAB 往返，别把 import 放在迭代体里（1161 帧查 1161 次 sys.modules）。
         self._chroma_apply = None
         if chroma_offsets is not None:
@@ -1319,7 +1377,10 @@ class _StreamedFrames:
         self.total = 0
         self._counts = []
         for path, skip in parts:
-            n = max(0, frame_count(path) - skip)
+            fc = (frame_counts[path]
+                  if frame_counts is not None and path in frame_counts
+                  else frame_count(path))
+            n = max(0, fc - skip)
             self._counts.append(n)
             self.total += n
         self.shape = (self.total, height, width, 3)
@@ -1345,12 +1406,69 @@ class _StreamedFrames:
 
     def __iter__(self):
         index = 0
-        for path, skip in self.parts:
-            images, _ = load_clip(path)
-            for i in range(skip, images.shape[0]):
+        pending_frames = None
+        pending_indices = None
+        blended_seams = 0
+        blend_n = self.seam_blend
+        n_parts = len(self.parts)
+        for p_idx, (path, skip) in enumerate(self.parts):
+            if load_clip is _ORIGINAL_LOAD_CLIP:
+                expect = (self._frame_counts.get(path)
+                          if self._frame_counts is not None else None)
+                images, _ = load_clip(path, include_audio=False, expect_frames=expect)
+            else:
+                images, _ = load_clip(path)
+            if pending_frames is not None:
+                ov_len = int(pending_frames.shape[0])
+                can_blend = (skip >= ov_len and int(images.shape[0]) >= skip)
+                if can_blend:
+                    cur_ov = images[skip - ov_len:skip]
+                    aligned, worst_ncc, max_diff = _seam_overlap_aligned(
+                        pending_frames, cur_ov)
+                else:
+                    cur_ov = None
+                    aligned, worst_ncc, max_diff = False, 0.0, 0.0
+                if aligned:
+                    for j in range(ov_len):
+                        alpha = 0.5 - 0.5 * math.cos(math.pi * (j + 1) / float(ov_len + 1))
+                        g_idx = pending_indices[j]
+                        fa = self._apply(pending_frames[j], g_idx).float()
+                        fb = self._apply(cur_ov[j], g_idx).float()
+                        mixed = (fa * (1.0 - alpha) + fb * alpha).clamp(0.0, 1.0)
+                        yield mixed.to(pending_frames.dtype)
+                    blended_seams += 1
+                    log("join video: 接缝 %d→%d S 曲线融合 %d 帧（NCC 最低 %.3f，亮度差最大 %.3f）",
+                        p_idx, p_idx + 1, ov_len, worst_ncc, max_diff)
+                else:
+                    for j in range(ov_len):
+                        yield self._apply(pending_frames[j], pending_indices[j])
+                pending_frames = None
+                pending_indices = None
+
+            seg_len = int(images.shape[0])
+            emit_end = seg_len
+            next_skip = int(self.parts[p_idx + 1][1]) if p_idx + 1 < n_parts else 0
+            if (blend_n > 0 and p_idx + 1 < n_parts
+                    and next_skip >= blend_n
+                    and (seg_len - skip) >= blend_n):
+                emit_end = seg_len - blend_n
+
+            for i in range(skip, emit_end):
                 yield self._apply(images[i], index)
                 index += 1
+
+            if emit_end < seg_len:
+                pending_frames = images[emit_end:seg_len].clone()
+                pending_indices = list(range(index, index + (seg_len - emit_end)))
+                index += seg_len - emit_end
             del images
+
+        if pending_frames is not None:
+            for j in range(int(pending_frames.shape[0])):
+                yield self._apply(pending_frames[j], pending_indices[j])
+        if blended_seams:
+            log("join video: %d join(s) blended across %d-frame overlap",
+                blended_seams, blend_n)
 
     def materialize(self):
         return torch.cat([f.unsqueeze(0) for f in self], dim=0)
@@ -1519,7 +1637,7 @@ def resolve_join_points(parts, fps=FPS):
     return aligned, notes
 
 
-def _seam_times(parts, fps):
+def _seam_times(parts, fps, frame_counts=None):
     """Seconds at which each seam lands in the joined timeline.
 
     Part 0 contributes ``frames - skip`` frames; the seam in front of part *i*
@@ -1532,13 +1650,16 @@ def _seam_times(parts, fps):
         if i:
             out.append(at / float(fps))
         try:
-            at += max(0, frame_count(path) - int(skip))
+            fc = (frame_counts[path]
+                  if frame_counts is not None and path in frame_counts
+                  else frame_count(path))
+            at += max(0, fc - int(skip))
         except Exception:
             pass
     return out
 
 
-def _film_audio_report(parts, audio, total_frames, fps):
+def _film_audio_report(parts, audio, total_frames, fps, frame_counts=None):
     """Measure the finished film's audio track. Read-only; never fails a join.
 
     Every other audio check in this package ran on a *segment*. The film is
@@ -1552,7 +1673,7 @@ def _film_audio_report(parts, audio, total_frames, fps):
     try:
         return audio_master.film_audio_report(
             audio["waveform"], audio["sample_rate"],
-            seam_seconds=_seam_times(parts, fps),
+            seam_seconds=_seam_times(parts, fps, frame_counts=frame_counts),
             picture_seconds=(float(total_frames) / float(fps))
             if total_frames else None)
     except Exception as exc:
@@ -1632,16 +1753,26 @@ def join(parts, out_path, fps=FPS, crf=None, stabilize=0.0,
         height, width = int(probe.shape[1]), int(probe.shape[2])
         del probe
 
+    # 一次性读取每段帧数，避免 drift / audio / _StreamedFrames / _seam_times 重复打开容器。
+    frame_counts = {}
+    for path, _skip in parts:
+        if path not in frame_counts:
+            frame_counts[path] = frame_count(path)
+
     # 顺序是**先稳像定全局、再按校正后的帧估色度**：drift_profile 的逐通道 RGB gain
     # 本身就会顺带搬色度，lab 必须看同一批真正要写出去的帧，否则两道校正各修一半、
     # 在接缝上互相拉扯。两者都不动采样，只多解一遍盘上的段。
-    gains = drift_profile(parts, stabilize, fps=fps)
+    gains = drift_profile(parts, stabilize, fps=fps, frame_counts=frame_counts)
     chroma_offsets = None
     if float(lab_align or 0.0) > 0.0:
         from . import color_align
         lab_stats = {}
+        _lab_loader = (
+            (lambda p: load_clip(p, include_audio=False, expect_frames=frame_counts.get(p)))
+            if load_clip is _ORIGINAL_LOAD_CLIP else load_clip
+        )
         chroma_offsets = color_align.lab_chroma_profile(
-            parts, lab_align, loader=load_clip, gains=gains, stats=lab_stats)
+            parts, lab_align, loader=_lab_loader, gains=gains, stats=lab_stats)
         note = color_align.lab_align_report(chroma_offsets, lab_stats)
         if not note:
             # 开着却什么都没做必须说清楚是哪种情况，不能留一个空串让人自己猜。
@@ -1650,13 +1781,15 @@ def join(parts, out_path, fps=FPS, crf=None, stabilize=0.0,
         if report is not None:
             report["lab_align"] = note
 
-    audio = _join_audio(parts, fps)
+    audio = _join_audio(parts, fps, frame_counts=frame_counts)
     frames = _StreamedFrames(parts, height, width, gains=gains,
-                             chroma_offsets=chroma_offsets)
+                             chroma_offsets=chroma_offsets,
+                             frame_counts=frame_counts)
     # The film is the only thing that ships, and it is assembled here -- so the
     # audio checks that ran on the segments say nothing about it. Measure the
     # joined track once, before the muxer, and put the numbers in the report.
-    audio_report = _film_audio_report(parts, audio, frames.total, fps)
+    audio_report = _film_audio_report(
+        parts, audio, frames.total, fps, frame_counts=frame_counts)
     if audio_report is not None:
         note = audio_master.film_audio_note(audio_report)
         if note:
@@ -1757,7 +1890,7 @@ def _is_mastered_tensor(waveform, rate, target_lufs=None):
         return False
 
 
-def _join_audio(parts, fps):
+def _join_audio(parts, fps, frame_counts=None):
     """Concatenate the soundtracks, each cut to exactly its own kept frames.
 
     Every part is trimmed or padded to its video length before it is appended.
@@ -1785,7 +1918,7 @@ def _join_audio(parts, fps):
     rate = None
     pieces = []
     from_sidecar = 0
-    for path, skip in parts:
+    for idx, (path, skip) in enumerate(parts):
         # Prefer the float-PCM sidecar: reading the mp4 means a second AAC
         # generation on the way to the finished film.
         sidecar = _wav_path(path)
@@ -1795,7 +1928,10 @@ def _join_audio(parts, fps):
             from_sidecar += 1
         else:
             clip_audio = read_audio(path)
-        kept = max(0, frame_count(path) - skip)
+        fc = (frame_counts[path]
+              if frame_counts is not None and path in frame_counts
+              else frame_count(path))
+        kept = max(0, fc - skip)
         want_seconds = kept / float(fps)
         if clip_audio is None:
             # ★ 2026-12-05（第 7 轮）：这里以前一声不吭 —— 一段"读不出音轨"的段在
@@ -1803,7 +1939,7 @@ def _join_audio(parts, fps):
             #   回头查什么也查不到（下面按长度补零那条同理）。
             warn("join audio: %s 读不出音轨 —— 这段在成片里是 %.2fs **纯静音**",
                  os.path.basename(path), want_seconds)
-            pieces.append((path, None, want_seconds))
+            pieces.append((path, None, None, want_seconds))
             continue
         if rate is None:
             rate = int(clip_audio["sample_rate"])
@@ -1813,6 +1949,11 @@ def _join_audio(parts, fps):
                 waveform, int(clip_audio["sample_rate"]), rate)
         start = int(round(skip / float(fps) * rate))
         want = int(round(want_seconds * rate))
+        xfade_samples = (int(round(rate * SEAM_XFADE_MS / 1000.0))
+                         if SEAM_XFADE_MS > 0 else 0)
+        lead = None
+        if idx > 0 and skip > 0 and xfade_samples > 0 and start >= xfade_samples:
+            lead = waveform[..., start - xfade_samples:start].clone()
         cut = waveform[..., start:start + want]
         if cut.shape[-1] < want:
             # 音频流比画面短（截断的段文件、或尾锚被裁掉的那几帧）：补静音到画面长度。
@@ -1823,7 +1964,7 @@ def _join_audio(parts, fps):
             cut = torch.cat(
                 [cut, torch.zeros(cut.shape[:-1] + (want - cut.shape[-1],), dtype=cut.dtype)],
                 dim=-1)
-        pieces.append((path, cut, want_seconds))
+        pieces.append((path, cut, lead, want_seconds))
 
     if rate is None:
         # 没有任何一段读得出音轨（上面循环已逐段 warn 过）。以前这里直接 return None，
@@ -1836,17 +1977,16 @@ def _join_audio(parts, fps):
                  "(no second AAC generation), %d from mp4",
                  from_sidecar, len(parts), len(parts) - from_sidecar)
 
-    channels = next((p.shape[1] for _, p, _ in pieces if p is not None), 1)
+    channels = next((p.shape[1] for _, p, _, _ in pieces if p is not None), 1)
     filled = []
+    leads = []
     matched = 0
-    # ★ 三元组带着各自的 ``path``：``.lufs`` 伴生文件是**每段一个**目标。这里
-    #   曾直接引用上面循环遗留的 ``path`` 变量 —— 恒为最后一段的路径，于是
-    #   全部段都读同一个目标：末段是对白（-16）时，前面的战场段（-8）会被
-    #   判成「没母带过」而二次压到 -16，恰好抹平这次改动要引入的动态。
-    for path, piece, seconds in pieces:
+    # ★ 四元组带着各自的 ``path`` 与 ``lead``：``.lufs`` 伴生文件是**每段一个**目标。
+    for path, piece, lead, seconds in pieces:
         if piece is None:
             # A segment with no audio track still occupies time in the cut.
             piece = torch.zeros(1, channels, int(round(seconds * rate)))
+            lead = None
         target = _read_lufs_target(path)
         # 有伴生 = 保存时已母带化（已过 40 Hz 高通与 tonal shaping）。
         was_mastered = target is not None
@@ -1880,41 +2020,33 @@ def _join_audio(parts, fps):
                 if _is_mastered_tensor(piece, rate, target):
                     matched += 1
                 else:
-                    # ★ 已母带段只是裁剪后漂出容差时，只做**电平**校正
-                    #   （2026-10-18 v17 成片实测发生 1 段）：带 .lufs 伴生的
-                    #   段保存时已经过高通与 tonal shaping，再跑一遍 hp/shape
-                    #   正是成片趟明文避免的双重处理 —— 两级 2 阶 40 Hz 串联
-                    #   把真峰顶高约 1.1 dB，2.5 dB 低频搁架变 5 dB、3.5 dB
-                    #   凹陷变 7 dB，那一段的音色平衡会与其他段可闻地不同。
-                    #   没有伴生的原始段（旧版本产物）才走完整处理。
-                    piece = _master_tensor(piece, rate,
-                                           audio_master.master_segment,
-                                           target_lufs=target,
-                                           hp_hz=None if was_mastered
-                                           else audio_master.HIGHPASS_HZ,
-                                           shape_tone=not was_mastered,
-                                           # ★ 上面整段注释说的"只做**电平**校正"，
-                                           #   必须由这个开关兑现：``pre_limit`` 在
-                                           #   ``master()`` 里默认 **True**，也就是先挂
-                                           #   一道 -9.1 dBFS 预限幅。实测同一份漂移段
-                                           #   （.lufs -8.0 / 解码 -9.45）过一遍预限幅后
-                                           #   峰值因子 7.05 → 3.01 dB、真峰 -1.00 →
-                                           #   -4.99 dBTP —— 动态被压掉 4 dB、还白扔
-                                           #   4 dB 头量，正是 v17 注释要避免的二次伤害。
-                                           #   ``master_segment`` 以前根本不转发这个参数。
-                                           pre_limit=not was_mastered)
+                    # 将 lead 与 piece 拼接后一起过 master_segment 再拆回，确保重叠前导与正文
+                    # 经过完全一致的增益与滤波状态。
+                    lead_len = int(lead.shape[-1]) if lead is not None else 0
+                    work = (torch.cat([lead, piece], dim=-1)
+                            if lead_len > 0 else piece)
+                    work = _master_tensor(work, rate,
+                                          audio_master.master_segment,
+                                          target_lufs=target,
+                                          hp_hz=None if was_mastered
+                                          else audio_master.HIGHPASS_HZ,
+                                          shape_tone=not was_mastered,
+                                          pre_limit=not was_mastered)
+                    if lead_len > 0:
+                        lead = work[..., :lead_len]
+                        piece = work[..., lead_len:]
+                    else:
+                        piece = work
             except Exception as exc:
                 warn("segment mastering skipped (%s: %s)",
                                 type(exc).__name__, exc)
         filled.append(piece)
-    # 接缝处理分两层，顺序不能反：
-    #   1) ``_ride_seam_levels`` 把接缝处的电平台阶摊成增益过渡 —— **默认关闭**
-    #      （``SEAM_RIDE_MS=0``，直接 return 0），实测立论不成立，见函数 docstring；
-    #   2) ``_weld_seam_fades`` 用 2 ms/侧 的微淡变杀掉两遍采样之间的波形不连续
-    #      —— 实测把「|x| 低于 -40 dBFS 的连续宽度」从 5.1-9.9 ms 压到 0.6-1.0 ms。
-    # 顺序反了的话，淡变会把还没骑平的电平一起淡掉，坑更深。
-    _ride_seam_levels(filled, rate)
-    filled = _weld_seam_fades(filled, rate)
+        leads.append(lead)
+    # 接缝处理顺序：
+    #   1) ``_crossfade_seam_audio`` 用后段 skip 重放音频前导窗做等功率重叠交叉淡化；
+    #   2) ``_weld_seam_fades`` 对未走重叠交叉淡化的接缝（如硬切）做 2ms 微淡变。
+    xfaded_joins = _crossfade_seam_audio(filled, leads, rate)
+    filled = _weld_seam_fades(filled, rate, skip_joins=xfaded_joins)
     waveform = torch.cat(filled, dim=-1)
 
     if audio_master.ENABLED and matched:

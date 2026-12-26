@@ -34,12 +34,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "marquee_director"
 
 ENGINE_DEFS = ("_percentile", "dark_grid_blocking", "dark_grid_note",
-               "grid_ratio_jitter", "_grid_boundary_parts", "_grid_lattice_weights",
-               "smooth_dark_grid_lattice")
-ENGINE_CONSTS = ("GRID_STEP", "GRID_DARK_LEVEL", "GRID_DARK_FLOOR", "GRID_MIN_PAIRS",
-                 "GRID_DEBLOCK", "GRID_DEBLOCK_MIN_RATIO", "GRID_DEBLOCK_STRENGTH",
-                 "GRID_DEBLOCK_PLATEAU", "GRID_DEBLOCK_MIN_STEP",
-                 "GRID_DEBLOCK_MAX_SHIFT")
+               "grid_ratio_jitter")
+ENGINE_CONSTS = ("GRID_STEP", "GRID_DARK_LEVEL", "GRID_DARK_FLOOR", "GRID_MIN_PAIRS")
 
 
 def _env_int(name, default, lo=None, hi=None):
@@ -356,143 +352,6 @@ class GridRatioJitterTests(unittest.TestCase):
         self.assertGreater(jit["x"]["median"], 0.1, "闪烁没被量出来: %s" % jit)
         self.assertGreater(jit["share_over"], 0.3)
         self.assertLess(a, 10.0, "比值口径炸了（分母趋 0）: %s" % a)
-
-
-class GridDeblockTests(unittest.TestCase):
-    """压制器（:data:`GRID_DEBLOCK`，默认 0）的判据与"它对真实形状无效"这件事。
-
-    两条都要钉住：① 判据本身是对的（合成边界台阶能识别、内容边缘和不该动的亮部不动）；
-    ② 它对**块电平棋盘**给不出证据，所以实拍无效、默认关掉是对的，不是忘了开。
-    """
-
-    @classmethod
-    def setUpClass(cls):
-        cls.ns = _engine_namespace()
-
-    def test_off_by_default_and_changes_nothing(self):
-        import torch
-        self.assertEqual(0, self.ns["GRID_DEBLOCK"], "默认必须是 0：实拍 A/B 证明它无效")
-        frames = _grid_dark(frames=6, height=256)
-        out, info = self.ns["smooth_dark_grid_lattice"](frames)
-        self.assertFalse(info["applied"])
-        self.assertIn("MARQUEE_GRID_DEBLOCK", info["reason"])
-        self.assertTrue(torch.equal(frames, out))
-
-    def test_boundary_parts_split_the_strip_correctly(self):
-        """边界编号 ``i`` = 条带 ``i-1`` 与 ``i`` 之间的缝；条带数 n → 边界数 n-1。"""
-        import torch
-        grid, plateau = 16, 4
-        cols = torch.arange(480)
-        strip = (cols // grid).float()
-        t = strip.view(1, 1, 480).expand(3, 256, 480).contiguous()
-        l_px, r_px, m_l, m_r, s_l, s_r = self.ns["_grid_boundary_parts"](
-            t, 2, grid, plateau)
-        self.assertEqual((3, 256, 480 // grid - 1), tuple(l_px.shape))
-        want = torch.arange(480 // grid, dtype=torch.float32)
-        self.assertTrue(torch.allclose(l_px, want[:-1].view(1, 1, -1)))
-        self.assertTrue(torch.allclose(r_px, want[1:].view(1, 1, -1)))
-        # 块内全平 → 起伏 0；跨界合法电位差 = 1 个条带电平
-        self.assertTrue(torch.allclose(s_l, torch.zeros_like(s_l)))
-        self.assertTrue(torch.allclose(m_r - m_l, torch.ones_like(m_l)))
-
-    def test_plateau_level_excludes_the_boundary_pixel(self):
-        """把"边界像素算进电平"等于自己给自己抹平 —— 这条钉住 :data:`plateau` 窗口不含边界。"""
-        import torch
-        cols = torch.arange(480)
-        # 每 16 列的最后一列被抬高 100，其余为 0
-        spike = ((cols % 16) == 15).float() * 100.0
-        t = spike.view(1, 1, 480).expand(2, 256, 480).contiguous()
-        l_px, r_px, m_l, m_r, s_l, s_r = self.ns["_grid_boundary_parts"](t, 2, 16, 4)
-        self.assertTrue(torch.allclose(l_px, torch.full_like(l_px, 100.0)))
-        self.assertTrue(torch.allclose(m_l, torch.zeros_like(m_l)))
-        self.assertTrue(torch.allclose(s_l, torch.zeros_like(s_l)))
-
-    def test_weights_separate_grid_from_content_edge(self):
-        import torch
-        grid, plateau, dark = 16, 4, 0.20
-
-        def make(kind, level=0.10):
-            cols = torch.arange(480)
-            if kind == "grid":                      # 只有跨界那一步（块内平）
-                t = level + ((cols % 16) == 0).float() * 0.02
-            elif kind == "content":                 # 真实内容边缘：跨界的整条抬高
-                t = level + (cols >= 160).float() * 0.02
-            else:                                   # 亮部同样的台阶
-                t = 0.60 + ((cols % 16) == 0).float() * 0.02
-            return t.view(1, 1, 480).expand(6, 256, 480).contiguous()
-
-        w_grid = self.ns["_grid_lattice_weights"](make("grid"), 2, grid, plateau, dark)
-        w_edge = self.ns["_grid_lattice_weights"](make("content"), 2, grid, plateau, dark)
-        w_bright = self.ns["_grid_lattice_weights"](make("bright"), 2, grid, plateau, dark)
-        self.assertGreater(float(w_grid.mean()), 0.9, "纯网格台阶应当满权重: %s" % w_grid.mean())
-        # 内容边缘：那一步**就是**两侧平段电位差 → relief=0 → 一个像素都不许动
-        self.assertLess(float(w_edge.max()), 0.02,
-                        "把真实边缘当网格压掉了: %s" % w_edge.max())
-        self.assertEqual(0.0, float(w_bright.max()), "亮部看不到方块，也不该被动")
-
-    def test_weights_are_temporal_smoothed_on_purpose(self):
-        """只有中间一帧有网格：平滑后**三帧都**拿到 1/3。宁可多压两帧，也不能让同一批
-        边界逐帧进出"被压/没压"—— 那本身就变成 16px 闪烁，而闪烁才是要修的东西。"""
-        import torch
-        cols = torch.arange(480)
-        base = torch.full((1, 1, 480), 0.10)
-        bump = (((cols % 16) == 0).float() * 0.02).view(1, 1, 480)
-        t = torch.cat([base.expand(1, 256, 480), (base + bump).expand(1, 256, 480),
-                       base.expand(1, 256, 480)]).contiguous()
-        w = self.ns["_grid_lattice_weights"](t, 2, 16, 4, 0.20)
-        self.assertEqual(3, int(w.shape[0]))
-        got = [float(w[i].mean()) for i in range(3)]
-        for value in got:
-            self.assertAlmostEqual(1.0 / 3.0, value, delta=0.02, msg=str(got))
-
-    def test_real_shape_gets_no_evidence_so_pixels_stay_put(self):
-        """块电平棋盘（实拍那一种）：那一步**就是**平段电位差，relief 被扣成 0。
-
-        这就是 ``MARQUEE_GRID_DEBLOCK=1`` 在实拍上平均权重只有 0.02、比值 1.364 → 1.343
-        的原因。要修它得在解码侧，不是像素域。
-        """
-        import torch
-        frames = _block_checkerboard()
-        m = self.ns["dark_grid_blocking"](frames)
-        self.assertGreater(m["x_median"], 1e5,
-                           "块内完全平时比值本该失控（这正是它不能当幅度读的证据）: %s" % m)
-        self.assertAlmostEqual(255 * 0.02, m["x_ladder_gray"], delta=0.4,
-                               msg="同一个画面，阶梯才是那句「重 5 个灰阶」: %s" % m)
-        w = self.ns["_grid_lattice_weights"](
-            0.299 * frames[..., 0] + 0.587 * frames[..., 1] + 0.114 * frames[..., 2],
-            2, 16, 4, 0.20)
-        self.assertLess(float(w.mean()), 0.02, "块电平棋盘不该拿到压制权重: %s" % w.mean())
-        self.ns["GRID_DEBLOCK"] = 1
-        try:
-            out, info = self.ns["smooth_dark_grid_lattice"](frames)
-            if info["applied"]:
-                self.assertEqual(0.0, float((out - frames).abs().max()),
-                                 "无证据却动了像素，与实拍 A/B 矛盾")
-        finally:
-            self.ns["GRID_DEBLOCK"] = 0
-
-    def test_on_a_synthetic_boundary_grid_it_does_reduce_the_ratio(self):
-        """合成台阶（压制器的判据正好对口）：比值必须降下来，且**只有边界那 2 列**动。"""
-        import torch
-        frames = _grid_dark(frames=8, height=256, step=0.02)
-        self.ns["GRID_DEBLOCK"] = 1
-        try:
-            out, info = self.ns["smooth_dark_grid_lattice"](frames)
-        finally:
-            self.ns["GRID_DEBLOCK"] = 0
-        self.assertTrue(info["applied"], info["reason"])
-        before = self.ns["dark_grid_blocking"](frames)
-        after = self.ns["dark_grid_blocking"](out)
-        self.assertLess(after["x_median"], before["x_median"],
-                        "压制后比值没降: %s → %s" % (before, after))
-        self.assertIn("压制前", info["note"])
-        delta = (out - frames)[..., 0].abs()
-        rows = torch.arange(256).view(-1, 1)
-        cols = torch.arange(480).view(1, -1)
-        edge = (((rows % 16) == 0) | ((rows % 16) == 15)
-                | ((cols % 16) == 0) | ((cols % 16) == 15))
-        self.assertEqual(0.0, float(delta[:, ~edge].max()),
-                         "越动块内像素 = 越糊，本函数的卖点就是只动边界两侧各 1 列/行")
 
 
 if __name__ == "__main__":

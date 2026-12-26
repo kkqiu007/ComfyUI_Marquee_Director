@@ -449,18 +449,36 @@ def _cached_reference_conditioning(settings, segment):
 
     # 分离 DiT VAE 高清参考与 Qwen3-VL 语义参考分辨率：
     # comfy/text_encoders/minimax.py 默认 max_pixels=12845056，大图直喂 32B VLM 会让
-    # 每段 TE 预填充从 ~1 分钟暴涨到 8.5~9 分钟；DiT 已经拿到上方按 ref_size 独立编码
-    # 的高清 minimax_refs VAE latent，TE 默认走 "match" 即可显著提速且不损画质。
-    te_mode = str(os.environ.get("MARQUEE_TE_REF_SIZE", "match")).strip().lower()
+    # 每段 TE 预填充从 ~1 分钟暴涨到 8.5~9 分钟；默认 auto 将 TE 长边限幅 ≤768
+    # （约 590k px，较 800×448 的 match 提升 +65% 人脸细节），DiT VAE 仍保持 ref_size 高清。
+    te_mode = str(os.environ.get("MARQUEE_TE_REF_SIZE", "auto")).strip().lower()
     te_settings = dict(settings, vae=None)
-    if te_mode == "match" and ref_size != "match":
+    te_segment = segment
+    if te_mode == "auto" and ref_size != "match":
+        te_max_edge = env_int("MARQUEE_TE_REF_MAX_EDGE", 768, 384, 2048)
+        te_images = []
+        for img in images:
+            ih, iw = int(img.shape[1]), int(img.shape[2])
+            if max(ih, iw) > te_max_edge:
+                ts = float(te_max_edge) / float(max(ih, iw))
+                te_w = max(CANVAS_MULTIPLE, round(iw * ts / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                te_h = max(CANVAS_MULTIPLE, round(ih * ts / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+                te_images.append(_resize(img[:1], te_w, te_h, "disabled"))
+            else:
+                te_images.append(img[:1])
+        te_segment = dict(segment, images=te_images)
+        te_settings["ref_image_size"] = "max"
+        log("参考图语义编码：TE 长边限幅 ≤%d（兼顾人脸细节与预填充速度），"
+            "DiT VAE 仍保持 %s 高清（MARQUEE_TE_REF_SIZE=match|same 可切换）",
+            te_max_edge, ref_size)
+    elif te_mode == "match" and ref_size != "match":
         te_settings["ref_image_size"] = "match"
         log("参考图语义编码：TE 走 match（避免 32B VLM 大图预填充耗时 8+ 分钟），"
             "DiT VAE 仍保持 %s 高清（MARQUEE_TE_REF_SIZE=same 可切回同尺寸）", ref_size)
     elif te_mode in ("max",):
         te_settings["ref_image_size"] = "max"
 
-    positive, latent = _reference_conditioning(te_settings, segment)
+    positive, latent = _reference_conditioning(te_settings, te_segment)
     existing = (
         list(positive[0][1].get("minimax_refs", []))
         if (positive and len(positive[0]) > 1 and isinstance(positive[0][1], dict))
@@ -1097,7 +1115,7 @@ def tail_signature(samples, handoff, limit=LATENT_SPIKE_LIMIT):
 
 
 def arrest_drift(anchor, reference, current, strength, clamp_sigma=0.35,
-                 max_abs=3.0, ramp=None):
+                 max_abs=3.0, ramp=None, max_scene_gap=0.35):
     """Pull a handoff's channel means back toward the opening shot's.
 
     Chained generation drifts because nothing in it is absolute. Each segment is
@@ -1148,6 +1166,14 @@ def arrest_drift(anchor, reference, current, strength, clamp_sigma=0.35,
     video_latent = anchor.get("video_latent")
     if video_latent is None:
         return anchor
+
+    gap_t = (reference["mean"] - current["mean"]).abs().mean()
+    if max_scene_gap is not None and (
+            not bool(torch.isfinite(gap_t).all())
+            or float(gap_t.item()) > float(max_scene_gap)):
+        corrected = dict(anchor)
+        corrected["drift_correction"] = 0.0
+        return corrected
 
     error = (reference["mean"] - current["mean"]) * float(strength)
     limit = reference["std"] * float(clamp_sigma)
@@ -1327,6 +1353,9 @@ SEAM_RELEASE_FLOOR = 0.0
 SEAM_RELEASE_CEIL = 0.95
 # drift 修正沿窗内 T 从 0 抬到 1：修正只落在贴接缝的一侧，窗头保持原值。
 DRIFT_RAMP = True
+
+# 非末段尾黑否决开关（默认 0 只告警；1 时抛 _LatentNonFiniteError 触发自动换种子重采）。
+TAIL_BLACK_VETO = env_int("MARQUEE_TAIL_BLACK_VETO", 0, lo=0, hi=1)
 
 # 逐 step 重绘掩码（见 ``install_prefix_remask``）在 latent 字典上留的两个标记。
 # 采样器只认 ``samples`` / ``noise_mask``，多出来的键会被原样忽略，所以这里
@@ -1588,6 +1617,86 @@ def apply_latent_continue(latent, anchor, seam_min_mask=None, seam_release=None)
     return out, t_tail, audio_pin_t
 
 
+def apply_latent_tail_pin(latent, end_anchor, seam_min_mask=None, seam_release=None):
+    """Write ``end_anchor``'s video latent into the tail of ``latent`` with a mirrored mask.
+
+    只写入视频流（``picture_only``），绝不修改音频流或 ``audio_mask``；
+    若 ``latent`` 已带前缀掩码（``start_anchor``），则克隆复用实现双向首尾帧共存。
+    Returns ``(latent, tail_tokens)``.
+    """
+    video, audio = _av_streams(latent["samples"])
+    tail_video = end_anchor.get("video_latent") if isinstance(end_anchor, dict) else None
+    if tail_video is None:
+        raise ValueError("latent tail pin needs a latent anchor, got pixels")
+    if tail_video.ndim == 4:
+        tail_video = tail_video.unsqueeze(0)
+    if tail_video.ndim != 5:
+        raise ValueError("latent tail pin expects a 5D video latent, got shape %s"
+                         % (tuple(tail_video.shape),))
+    if tuple(tail_video.shape[3:]) != tuple(video.shape[3:]):
+        raise ValueError(
+            "latent tail pin cannot resize: the anchor is %dx%d but this segment is "
+            "%dx%d. Re-render the session at one resolution, or set handoff_mode to "
+            "'pixel'."
+            % (int(tail_video.shape[4]) * 16, int(tail_video.shape[3]) * 16,
+               int(video.shape[4]) * 16, int(video.shape[3]) * 16))
+
+    t_total = int(video.shape[2])
+    t_end = int(tail_video.shape[2])
+    start_end = t_total - t_end
+    prefix_steps = int(latent.get(PREFIX_STEPS_KEY) or 0)
+    if t_end < 1 or start_end <= prefix_steps:
+        raise ValueError(
+            "latent tail pin overlaps prefix or leaves no free token "
+            "(total=%d, prefix=%d, tail=%d)" % (t_total, prefix_steps, t_end))
+    if start_end % 5 != 0:
+        raise ValueError(
+            "latent tail pin starts at cycle position %d, not 0 -- "
+            "off the 17k+5 (1/4/4/4/4) grid (total=%d, tail=%d)"
+            % (start_end % 5, t_total, t_end))
+
+    patched_video = video.clone()
+    patched_video[:, :, start_end:] = tail_video.to(
+        device=patched_video.device, dtype=patched_video.dtype)
+    samples = latent["samples"]
+    out = dict(latent)
+    out["samples"] = _nested(patched_video, audio.clone(), samples)
+
+    existing_mask = latent.get("noise_mask")
+    if existing_mask is not None:
+        streams = _unbind_mask(existing_mask)
+        if streams and torch.is_tensor(streams[0]) and streams[0].ndim == 5:
+            video_mask = streams[0].clone()
+            audio_mask = (streams[1].clone() if len(streams) > 1 and torch.is_tensor(streams[1])
+                          else torch.ones_like(audio))
+        else:
+            video_mask = torch.ones(
+                (1, 1, t_total, int(patched_video.shape[3]), int(patched_video.shape[4])),
+                device=patched_video.device, dtype=torch.float32)
+            audio_mask = torch.ones_like(audio)
+    else:
+        video_mask = torch.ones(
+            (1, 1, t_total, int(patched_video.shape[3]), int(patched_video.shape[4])),
+            device=patched_video.device, dtype=torch.float32)
+        audio_mask = torch.ones_like(audio)
+
+    seam = clamp_seam_min_mask(SEAM_MIN_MASK if seam_min_mask is None else seam_min_mask)
+    release = clamp_seam_release_mask(
+        REPLAY_EXIT_MASK if seam_release is None else seam_release)
+    # 镜像余弦曲线：靠正文侧放行（release），贴段尾端深钉（seam_min）。
+    tail_weights = tuple(reversed(prefix_token_weights(
+        t_end, seam_min=seam, release=release)))
+    w_t = torch.tensor(tail_weights, device=video_mask.device, dtype=video_mask.dtype)
+    video_mask[:, :, start_end:] = w_t.view(1, 1, t_end, 1, 1)
+    out["noise_mask"] = _nested(video_mask, audio_mask, samples)
+    log("latent tail pin: pinned %d video tokens (%d frames) at tail [t=%d..%d); "
+        "mask %.2f -> %.2f",
+        t_end, pixel_frames_for_tokens(t_end), start_end, t_total,
+        tail_weights[0] if tail_weights else 0.0,
+        tail_weights[-1] if tail_weights else 0.0)
+    return out, t_end
+
+
 # ---------------------------------------------------------------------------
 # 逐 step 重绘掩码（借鉴 ComfyUI_MiniMaxH3_Director 的 _PrefixRemask，Apache-2.0）
 #
@@ -1756,6 +1865,11 @@ def install_prefix_remask(model, prefix_steps, sigmas, video_shape, seam_min=Non
     the first segment, which has no prefix at all).
     """
     if model is None or int(prefix_steps or 0) < 1:
+        return model, None
+    inner = getattr(model, "model", None)
+    if callable(getattr(inner, "denoise_mask_conds", None)):
+        log("seam remask: 当前模型已原生支持逐 token denoise_mask_conds，"
+            "跳过外层逐 step 掩码（避免内外掩码失配导致回放窗频闪）")
         return model, None
     if not callable(getattr(model, "clone", None)):
         return model, None
@@ -2111,235 +2225,35 @@ def _is_oom(exc):
 
 
 def _cuda_illegal_access_message(exc):
-    """CUDA 非法访存的一句**可执行的**诊断；不是这类崩溃 → 空串。
+    """CUDA 致命上下文损坏 / 数学库与搬运层失败的可执行诊断；无关错误返回空串。
 
-    ★ 这条诊断**只报观测到的事实，不下根因结论**（2026-12-21）。
-
-    本机 2026-12-21 同一族崩过**十二次**（11:59 / 12:01 / 12:44 / 14:28 / 15:24 /
-    15:54 / 16:23 / 17:08 / 17:31 / 17:52 / 17:53 / 18:02），除 17:31 那趟报的是 ``an illegal
-    instruction``，其余全是 ``CUDA error: an illegal memory access`` 收场，都落在
-    **模型前向**里，但站点与报错帧五花八门（14:28 与 18:02 都落在视频 VAE 的 conv3d 上）、
-    模型两个、量化布局两种、稀疏两种、注意力后端两种：
-
-    * 11:59：Krea2 扩散模型采样第 5/8 步（``comfy/ldm/krea2/model.py:219`` 的
-      注意力前向），``NUM_STREAMS=2``，报错帧是 ``prefetch_queue_pop → core()``
-      里的 block forward；
-    * 12:01：H3 文本编码器前向（``comfy/text_encoders/llama.py:1169``），
-      ``NUM_STREAMS=2``，报错帧是 ``prefetch_queue_pop → pin_modules →
-      sync_stream → wait_stream → record_event``；
-    * 12:44：H3 文本编码器前向，``NUM_STREAMS=0``（启动参数已带
-      ``--disable-async-offload``），报错帧是 TE 前向**已经返回之后**
-      ``sd1_clip.py:69`` 的那次 D2H 拷贝。
-    * 14:28：第一个异常是 cuDNN 执行失败，落在**参考图条件化**的
-      ``minimax_h3.py:328 vae.encode``；illegal access 在包外的清理路径
-      （``execution.py:577 reset_cast_buffers``）才浮出 —— 见下面 cuDNN 那一档。
-    * 15:24：**稀疏已退回 Sol-Attn** 的一趟（v5 工作流）。前两步跑完
-      （第 1 步 dense 45.6s、第 2 步 sparse producer 65.4s），第 3 步跑了 22 秒崩，
-      报错帧停在 ``nodes_sparse_attention.py:101 float(sigmas[0])`` —— 那是一次
-      CPU 侧读张量，同样只是同步点。**这一趟把"退回 Sol 就不崩"证伪了。**
-    * 15:54：**Spark-Attn** + 拆分 off 的一趟（本包新加的开工检查行当场把它读出来了，
-      所以这一趟不是 v5/v6）。崩在 ``minimax/vae.py:713`` ``blend`` 里那句
-      ``torch.arange``，**整趟只跑了 4.23 秒、一个采样步都没开始** ⇒ 这一站稀疏
-      注意力压根没上场，走的是上面**单独一档**措辞。
-    * 16:23：包看到的**第一个**异常不是 illegal access，而是 aimdo 自己抛的
-      ``RuntimeError: hostbuf_file_reader_read failed``（``comfy_aimdo/host_buffer.py:78``，
-      在 DiT MLP 权重的流式搬运上）；illegal access 要等到包外
-      ``execution.py:577 reset_cast_buffers`` 的同步才浮出 —— 与 14:28 同形。
-      旧元组只认三个签名，于是这一趟本包**全程没开口**。★ 关键对照细节：
-      它 ``min_tokens=20000`` 而序列是 38889 tokens，``sparse producer path``
-      照样打了一次 ⇒ 这一趟**不是** dense 对照，稀疏真的上场了。步时行「一采：3 次去噪
-      调用，最快 32.6 / 中位 45.7 / 最慢 55.6 秒，累计 2.2 分钟」⇒ **前 3 步跑完、第 4 步
-      崩**（不是此前记的"第 3 步"；15:24 才是 2 步崩在第 3 步）。这趟在 Desktop 后端上。
-    * 17:08：与 16:57 那一趟**同一段、同一颗种子、同一条路径** —— 都是
-      ``repairing segment 1 of 'v1' (ending pinned)``、seed 349836402982245、
-      43075 tokens、``ref_multiview=replace``，只差 ``min_tokens``（那边 1048576、
-      这边 20000）。死相是 ``0/6 [00:28]``：第 1 步的 dense 窗里，
-      ``sigma 1 outside the start/end window`` 之后**一条** ``sparse producer path``
-      都没打，报错帧还是 ``nodes_sparse_attention.py:101 float(sigmas[0])``。
-      ⇒ 这一趟既没定罪稀疏、也没定罪参考图；它打破的是另一条旧账 ——
-      "崩的都是本进程第 1 个 job"（这是 16:48 重启后同进程的**第 2 个** job）。
-      正因如此包现在把"本进程第 N 次执行"打进开工检查里。
-    * 17:31：**唯一一颗字面不同的** —— ``CUDA error: an illegal instruction was
-      encountered``（不是 illegal memory access）。这趟与 Run C 只差
-      ``ModelAttentionBackend``（kitchen INT8 → ``pytorch attention``），其余逐字相同。
-      死相在**一采末尾**：进度条 ``1/6 [01:38, 98.10s/it]`` 走到 ``5/6 [04:32]`` 就断、
-      ``6/6`` 那格没出现（Run C 用同样的重定向方式打过），而包自己的步时行却记到
-      **6 次去噪调用**（最快 3.4 / 中位 49.6 / 最慢 98.1 秒，累计 5.1 分钟）——
-      这两样**对不齐，我没解释掉**；能确定的只有崩在 ``audio latent`` 体检**之前**。
-      按步时行看，它与 kitchen 那两趟的累计**同为
-      5.1 分钟**（Run A 49.3/50.3/53.0，Run C 47.0/49.2/65.3），差别只在步型：
-      第一格 98.1 s 对 kitchen 的 51.65 / ~52 s，被后面的快步补平；``sparse producer
-      path: 43075 tokens`` 照旧上场（稀疏没被这颗旋钮压掉）。之后包先看到的
-      是 aimdo 的 ``hostbuf_file_reader_read failed``，清理同步上才浮出上面那句 ——
-      站点与 14:28 / 16:23 同形。
-      ⇒ ★ 这颗旋钮**已经落过一刀，落点是「没有任何可观测收益」**：只读第一格进度条
-      会误判成「慢近一倍」，按包自己的一采累计看它没变慢，也没跑完、也没 OOM
-      （各 n=1）。它既没被定罪也没洗清，别再把它当「还没试的止血开关」。
-    * 17:52 / 17:53 / 18:02：**Desktop 托管后端**上的三趟（三个进程，各自「本进程第 1
-      次执行」；pid 16364 / 25268 / 20532），同一份工作流：5 段、``segment 1: 294
-      frames (12.25s)``、lcm + 6 步、TeaCache 关、``unload_every=0``、``NUM_STREAMS=0``、
-      那批 38885／38889 tokens 的参考图、**同一个 checkpoint**
-      （``minimax_h3_ref2va_pruned_int8_convrot.safetensors`` —— 与本会话 16:57 / 17:08 /
-      17:10 / 17:31 四趟逐字相同，所以模型不是这几趟的混杂因素）。三趟的可见差别只有
-      拆分档与稀疏方法：
-      * 17:52 = 拆分 **replace** + **spark-attn**（keep_percent=20 min_tokens=20000）⇒
-        死在**参考图条件化**，``0/6`` 一个采样步都没开始，包先看到的是 illegal access
-        本身（不是 hostbuf）。最内层帧在视频 VAE 编码的 conv3d 上（``comfy/ldm/minimax/
-        vae.py:676 _adaptive_encode → :745 tiled_encode → :649 _encode_moments → :108 →
-        comfy/ops.py:704 _conv_forward``）—— 与 14:28 同一 op 族。
-        ★ 这一趟是「拆分=replace 的都过了这一站」这条相关的**第一个反例**（见下）。
-      * 17:53 = 拆分 **replace** + **sol-attn**（tau=1.0 extra_tokens=256 min_tokens=20000）
-        ⇒ 过了这一站，``sparse producer path: 38889 tokens`` 在 ``1/6 [00:46, 46.12s/it]``
-        之后打了一次，包自己的步时行「一采：2 次去噪调用，最快 21.9 秒、中位 46.1 秒、
-        累计 1.1 分钟；视频 token 30450」⇒ **前 2 步跑完、第 3 步崩**（与 15:24 同步，
-        比 16:23 早一步；包先看到的是 aimdo ``hostbuf_file_reader_read failed``，站点在
-        稀疏 producer 的 ``qkv_proj`` 搬运上 —— 见上面 hostbuf 那一档）。
-      * 18:02 = 拆分 **off** + **spark-attn** ⇒ 又死在**参考图条件化**（``0/6``），
-        最内层帧仍是 ``minimax/vae.py`` 的 conv3d 那一族。⇒ 它把 off 那一侧补成 4/4。
-      ★ **归属要说清楚**：这三趟（以及 15:24 / 15:30 / 16:23）都在 Desktop 的后端上，
-      本会话 16:57 之后那四趟（16:57 / 17:08 / 17:10 / 17:31）在**自己起的命令行后端**上
-      （日志重定向是 GBK，UTF-8 grep 抓不到中文行 —— 别再据此判"没有步时行"）。
-      ⇒ 于是「哪批参考图」「哪个后端进程」「单段还是 5 段」这几件事在今天的样本里
-      **完全绑在一起**，谁按的 Queue 也无法从日志分辨。
-
-    ★ **同一条对照线的三趟（16:57 / 17:08 / 17:10，全部本机日志实证）**：
-      A ``min_tokens=1048576`` 每步留在 dense（日志两条 dense 通知、零条
-      ``sparse producer path``）6/6 走完 5:01、整趟 510s 成功；C 换新进程重跑
-      ``min_tokens=20000``，``sparse producer path: 43075 tokens, sinks
-      (0, 198)/(181, 198)`` 真的上场，6/6 走完 5:21、整趟 785s 成功；
-      B 夹在中间死在第 1 步。⇒ **稀疏 / dense 这一刀没把成败切开**：两种设置
-      在"各自进程第一个 job"上都跑完过 6/6。★ 这三趟用的是**替位参考图**
-      （原图已不在 ``D:/input``），所以只能回答采样层跑不跑得完，
-      **不能**拿来判画面、拼缝、声音的质量。
-
-    从这十二条能确定的只有一件事：**报错帧不是出错点**，它是 sticky error 的
-    第一个同步点。**越界的确切位置没有定论** —— 旧版本把这条诊断写成
-    "DynamicVRAM 的异步权重搬运（cast_modules_with_vbar）"，那是照着 11:59/12:01
-    那两个报错帧猜的：12:44 那一跑把异步搬运流整个关掉（``NUM_STREAMS=0``）
-    照样崩在同一个位置，把那个猜测证伪了。所以这里不再点名任何根因 ——
-    报了就是把人往一条没验证的路上引。同理也不再推任何开关：``--disable-async-offload``
-    本机带着崩过、去掉也崩过；页面文件那条本机实测从未成为瓶颈。
-
-    ★ 相关性**出现了第一个反例**（不再是 3 对 4+2，17:52）：多视图拆分 **off** 的四趟
-      （12:44 / 14:28 / 15:54 / 18:02）都死在参考图条件化；拆分 **replace** 的十趟里，
-      此前八趟（14:52 / 15:24 / 15:30 / 16:23 / 17:08 / 17:31 死进采样，16:57 dense /
-      17:10 sparse 整段跑完）都**过了**这一站 —— 但 **17:52 那趟 replace 也死在参考图条件化**
-      （spark-attn、``0/6`` 一步没采）。⇒ 这一站的计数从「off 4/4 死、replace 0/6 死」
-      变成「off 4/4 死、replace 1/10 死」。拆开拼贴板在多数趟里把死亡点往后推了一步，
-      但"打开 replace 就过得了这一站"本机已证伪一次 —— 别再写成确定结论。
-
-    ★ **不重试**：CUDA 上下文一旦 illegal access 就已经损坏（sticky），同进程
-      里后续任何 CUDA 调用都会继续报错 —— 本机日志里连 ``reset_cast_buffers``
-      的 ``offload_stream.synchronize()`` 都跟着抛，最后 ``Fatal Python error:
-      Aborted``，整个进程没的。所以这里只给诊断、原样抛给上层，绝不再跑一次。
-
-    命中条件刻意收窄到"illegal memory access"这几个字（torch 抛的是
-    ``torch.AcceleratorError``，``RuntimeError`` 的子类，但 ``_is_oom`` 那套关键
-    字不认它）—— 别把无关的 CUDA 错误都套成这个结论。
-
-    ★ 2026-12-21 14:28 补了一族签名：**第一个**异常有时**不是** illegal access，
-      而是 ``RuntimeError: cuDNN error: CUDNN_STATUS_EXECUTION_FAILED`` ——
-      紧接着在清理路径的第一次 CUDA 同步（``execution.py`` 的
-      ``reset_cast_buffers()``）上才浮出 illegal memory access。那条清理路径在
-      节点包的**外面**，所以包里这一层只看得到 cuDNN 那一句，照旧按"非法访存"
-      的措辞判就会漏判，用户拿到的是 ComfyUI 的通用文案「请更新 GPU 驱动」。
-      所以这里多认一族，并**沿异常链**（``__cause__`` / ``__context__``）一起看。
+    报错帧只是 sticky error 的第一个同步点，并非越界根因位置；不重试、提示重启。
     """
     text = str(exc).lower()
     chain = _exception_chain_text(exc)
-    # ★ 17:31 实测到同族的**第二种字面**：``CUDA error: an illegal instruction was
-    #   encountered``（那趟把 ``ModelAttentionBackend`` 换成 pytorch，步时行记到 6 次去噪调用之后
-    #   包先看到的是 aimdo 的 hostbuf 失败）。上下文一样已经损坏，所以两样都认。
     if any(k in chain for k in (
             "illegal memory access", "cudaerrorillegaladdress",
             "illegal instruction", "cudaerrorillegalinstruction")):
-        # 17:31 实测：同族有两种字面。别把 illegal instruction 说成"非法访存" ——
-        # 那是把一条没出现过的错误名报给用户。
         label = ("CUDA 非法指令" if ("illegal instruction" in chain
                  and "illegal memory access" not in chain
                  and "cudaerrorillegaladdress" not in chain)
                  else "CUDA 非法访存")
         if "_reference_conditioning" in _exc_frame_markers(exc):
             return (
-                label + "：这一趟**一个采样步都没开始** —— 栈里带着 "
-                "``_reference_conditioning``，也就是崩在参考图条件化（文本编码器 /"
-                " 视频 VAE 编码）里，还没进采样器。\n"
-                "★ 稀疏注意力在这一站**根本没上场**：它挂在 DiT 的 attention 块上，"
-                "参考图条件化只跑文本编码器与 VAE。所以这一趟既不能算 dense 对照"
-                "（v6）失败，也**不能**拿来给稀疏洗清 —— 判对照成不成立的前提是它"
-                "先过了这一站、日志里出现 ``step N/6``。\n"
-                "本机死在这一站的趟数：拆分 = **off** 的四趟全死在这儿（12:44 在 TE 前向"
-                "返回后的 D2H 拷贝、14:28 在 ``minimax/vae.py`` 的 conv3d、15:54 在 "
-                "``minimax/vae.py:713`` ``blend`` 里一句 ``torch.arange``、18:02 又在 "
-                "``minimax/vae.py:676 _adaptive_encode → :745 tiled_encode → :649 "
-                "_encode_moments → :108 → comfy/ops.py:704 _conv_forward``）—— 消息一模一样、"
-                "帧四样，这正是**报错帧只是同步点**的现场证据。拆分 = **replace** 的十趟里"
-                "九趟过了这一站（14:52 / 15:24 / 15:30 / 16:23 / 17:08 / 17:31 死进采样，"
-                "16:57 dense / 17:10 sparse 整段跑完），**17:52 那趟是反例**：带 replace 仍死"
-                "在这一站（spark-attn、一步没采）。⇒ 计数是 off 4/4 对 replace 1/10，"
-                "**相关性，不是因果**，而且反例已经出现。\n"
-                "也不是显存不够：15:54 报错时 VRAM 还剩 7.41 / 8.59 GB，"
-                "距 ``MiniMaxH3VideoVAE prepared for dynamic VRAM loading`` 那行 0.9 秒；"
-                "17:52 / 18:02 两趟同样在模型刚 staged 完就崩。\n"
-                "★ 已经落过、**没换到结果**的三刀：**(a)** 拆分换 replace —— 16:57 / 17:10 "
-                "带着它整段跑完，但 17:52 带着同一档仍死在这一站；**(b)** 17:31 把注意力后端"
-                "换成 pytorch —— 那一趟过了这一站、死在一采末尾；**(c)** 17:52↔17:53 换过 "
-                "Sol-Attn↔Spark-Attn —— spark 那趟死在这一站、sol 那趟过了这一站死在第 3 步，"
-                "但这一站**根本不跑稀疏**（上面第一段），所以这个先后顺序没有机理，"
-                "别把它读成「换回 sol 就能过」。三刀都别再当「接下来该试的开关」。\n"
-                "★ 这一站之后对得最齐的相关是**序列长度 / 参考图那批**（38885／38889 零跑通 "
-                "对 43075 四趟两跑通），但它**不能读成因果**：今天的样本把「哪批参考图」「哪个"
-                "后端进程」「单段还是 5 段」「谁按的 Queue」四件事**完全绑在一起**，"
-                "没有一趟拆开过。⇒ 最省的一刀是"
-                "在同一个后端、同一份工作流上**只换参考图**（``D:/input`` 里现成的 "
-                "``Qwen_four_view__00054/00069/00056.png`` + ``Krea2_base_00097_.png``）。"
-                "v6 与 15:24 只差 ``min_tokens`` 一项 —— 别拿 15:54 当基准，"
-                "它俩差了站点和两个控件。\n"
+                label + "：这一趟一个采样步都没开始 —— 崩在参考图条件化"
+                "（_reference_conditioning），尚未进入 step N/6；报错帧只是首个同步点。\n"
+                "稀疏注意力在这一站没上场，因此不能用于判定或洗清稀疏"
+                "（对比稀疏需以已进入采样的 15:24 那趟为基准）；"
+                "拆分=replace 在 17:52 也有反例，序列长度/参考图/后端/段数四个变量仍绑在一起。\n"
+                "如需定位具体 kernel，可带 CUDA_LAUNCH_BLOCKING=1 重跑一次。\n"
                 "CUDA 上下文已经损坏，同进程重试无效 —— 请重启 ComfyUI 后再跑。"
             )
         return (
-            label + "：崩在模型前向里。报错那一帧只是**第一个同步点**、"
-            "不是出错的地方（sticky error 在这里才被抛出）—— "
-            "越界的确切位置**目前没有定论**。\n"
-            "本机 2026-12-21 这一族崩过十二趟，**站点并不相同**（11:59 在 Krea2 采样第 "
-            "5/8 步、12:01 与 12:44 在 H3 文本编码器前向、14:28 / 15:54 / 18:02 在参考图"
-            "条件化的视频 VAE、15:24 在 H3 采样 3/6 步；16:23 在第 4 步（步时行 3 次调用），"
-            "但那趟包先看到的是 aimdo 的 hostbuf 失败、走上面另一档；17:08 死在第 1 步的 "
-            "dense 窗里；17:31 崩在一采末尾（步时行记到 6 次调用）、字面是 illegal "
-            "instruction；17:53 又在第 3 步、同样是 hostbuf 那一档）："
-            "两种量化布局、NUM_STREAMS 取 2 与 0 各有、稀疏注意力 Sol-Attn 与 Spark-Attn "
-            "各有、注意力后端 kitchen-INT8 与 pytorch 各有 —— "
-            "15:24 那一趟**已经退回 Sol-Attn**，cusolver 没再出现，但仍在 "
-            "3/6 步崩掉，报错帧换了个地方。所以别把希望寄托在\"换个开关/调参数\"上，"
-            "那类路本机都排除过了。\n"
-            "还能收窄范围的一步（跑一次就够，崩在段首几分钟内）：\n"
-            "  ① 带 CUDA_LAUNCH_BLOCKING=1 再跑 —— 它会指出出错的确切 kernel；\n"
-            "★ 已经落过的两刀，都没换到能判读的结果：**(a)** 17:31 把 "
-            "``ModelAttentionBackend`` 从 ``comfy kitchen attention``（核心 tooltip 原文："
-            "quantized INT8 attention）换成 ``pytorch attention`` —— 那一趟**一采计到 6 次去噪调用**"
-            "（包自己的步时行：最快 3.4 / 中位 49.6 / 最慢 98.1 秒，累计 5.1 分钟，"
-            "与 kitchen 两趟的累计 5.1 分钟同级，只是第一格 98.1 s 对 kitchen 的 "
-            "51.65 s）之后**崩在同一处 aimdo hostbuf 站点**（先 ``hostbuf_file_reader_read "
-            "failed``，清理同步上浮出 ``an illegal instruction``，站点与 14:28／16:23 同形）"
-            "⇒ 没提速、没跑完、也没 OOM，各 n=1，所以这颗旋钮**既没定罪也没洗清**，"
-            "只是确认它不是待做的对照；**(b)** 关不关稀疏（16:57~17:19）**没把成败切开** —— 见下条。\n"
-            "★ 「关不关稀疏」这一刀本机已经落过，答案是**没区分开**（16:57~17:19 实测）："
-            "同一段、同一颗种子、同走 repairing 路径、各自进程的第一个 job —— "
-            "``min_tokens=1048576``（每步 dense）6/6 走完（5:01，整趟 510s 成功）；"
-            "``min_tokens=20000``（``sparse producer path: 43075 tokens`` "
-            "真的上场）也 6/6 走完（5:21，整趟 785s 成功，音频 absmax 2.140）。"
-            "⇒ **别把 v6 那份当止血档**，"
-            "它排除的是「稀疏 vs dense」这条假设，不是崩溃本身。n=1 每档，"
-            "510s／785s 的差只说明这一趟，不构成速度结论。\n"
-            "★ 对照的坑留着：min_tokens=20000 看着像\"拉满了\"，实际拦不住 38889／43075 "
-            "tokens 的序列，稀疏照样上场；要当 dense 对照就得比整条序列还大。\n"
-            "★ 于是 15:24 崩在第 3 步、16:23 崩在第 4 步这件事**还没有解释**。剩下没对上的"
-            "差异有三样，而且今天的样本把它们**绑在一起没法拆开**：参考图那批（38885／38889 "
-            "对 43075）、后端进程（Desktop 托管 对 本会话命令行起的）、段数（5 段 对 单段 "
-            "repairing）。最省的一刀是只动**其中一样**：在 Desktop 那份 5 段工作流上把四个 "
-            "LoadImage 换成 ``D:/input`` 现成的 ``Qwen_four_view__00054/00069/00056.png`` + "
-            "``Krea2_base_00097_.png``（就是跑通过两趟的那批 43075）。还崩 ⇒ 与图无关；"
-            "跑通 ⇒ 才轮到图。\n"
+            label + "：崩在模型前向里；报错帧只是**第一个同步点**，并非越界根因位置。\n"
+            "已排除的对照：min_tokens（dense 与 sparse producer path）没区分开，"
+            "ModelAttentionBackend 切回 pytorch 跑满 6 步（累计 5.1 分钟）仍崩；"
+            "参考图/后端/段数/投递来源四个变量仍绑在一起。\n"
+            "如需定位具体 kernel，可带 CUDA_LAUNCH_BLOCKING=1 重跑一次。\n"
             "CUDA 上下文已经损坏，同进程重试无效 —— 请重启 ComfyUI 后再跑。"
         )
     alias = ""
@@ -2352,125 +2266,30 @@ def _cuda_illegal_access_message(exc):
     if alias == _CUDA_ALIAS_CUSOLVER:
         return (
             "数学库 kernel 失败（cusolver / CUSOLVER_STATUS_EXECUTION_FAILED）。\n"
-            "这不是显存不够、也不是 OOM —— 它发生在一次**线性代数**调用上。\n"
-            "★ 本机 2026-12-21 复现**两次**（14:52 / 15:30），同一条路："
-            "Sparse-Attn 的 key 相似度分组 comfy_kitchen ``sol_attn_chunked`` → "
-            "``_key_order_from_carriers`` → ``_group_rows`` → ``torch.linalg.eigh``"
-            "（批量对称特征分解）失败，随后 CUDA 上下文损坏、在下一处同步上"
-            "浮出 device-side assert。\n"
-            "★ **走到这一条 = 面板上选的是 Spark-Attn**，这是代码级判据不是猜："
-            "``_group_rows`` 只在 ``reorder`` 为真时被调，而 ComfyUI 的 H3 路径从不传 "
-            "``order``，``key_order_from`` 的三处赋值全在 ``if patch.spark_attn`` 分支里"
-            "（nodes_sparse_attention.py:268 / 345 / 439）。所以本包日志里"
-            "「退回 Sol-Attn」这句方向是对的 —— 但它只消掉 cusolver 这一族。\n"
-            "★ 两条出路：① 把稀疏注意力退回 Sol-Attn（本机 15:24 带 Sol 跑，cusolver "
-            "确实没再出现）；② 或把 min_tokens 拉到上限（本包样例 v6）—— "
-            "``dense_reason`` 的闸门排在选块**之前**，两种方法都被它掐成 dense。\n"
-            "★ 报错原文自己还给了一条本机**未验**的：PyTorch 建议用 "
-            "``torch.backends.cuda.preferred_linalg_library()`` 换 linalg 后端试试；"
-            "这只是厂商提示，不是本机的实测结论。\n"
-            "★ 这一类**库级**失败，CUDA_LAUNCH_BLOCKING=1 帮不上忙 —— 它不是 kernel "
-            "启动参数错，是库自己算不出来。\n"
-            "★ 但上面两条出路只消掉 cusolver 这一族：本机 15:24 带着 Sol-Attn 跑，"
-            "cusolver 确实没再出现，却在 3/6 步崩成了 illegal memory access。"
-            "所以\"退回 Sol\"是绕开一次具体失败，不等于修好稀疏注意力。\n"
+            "该路径仅在 spark_attn 分支可达；属于库级线性代数失败，"
+            "CUDA_LAUNCH_BLOCKING=1 通常无法进一步定位；"
+            "建议切换回 Sol-Attn 或提高稀疏阈值 min_tokens。\n"
             "CUDA 上下文一旦损坏，同进程重试无效 —— 请重启 ComfyUI 后再跑。"
         )
     if alias in (_CUDA_ALIAS_HOSTBUF_READ, _CUDA_ALIAS_HOSTBUF_TRUNCATE):
         shown = ("hostbuf_file_reader_read failed"
                  if alias == _CUDA_ALIAS_HOSTBUF_READ else "HostBuffer.truncate failed")
         return (
-            "CUDA 崩在 **aimdo 的权重搬运层**：aimdo 自己的返回值检查抛了 "
-            "``%s``（磁盘 → pinned 主机环 → 显存 的流式搬运失败）。\n"
-            "★ 本机 2026-12-21 见到这一族**三回**（16:23 / 17:31 / 17:53）：包能拿到的第一个"
-            "异常是搬运层自己点名抛的；更早那几趟，包看到的都是底层库的状态"
-            "（cuDNN / cusolver / "
-            "illegal access），那只是 sticky error 的第一个同步点。这一趟的 CUDA "
-            "状态字（``illegal memory access`` 或 17:31 那种 "
-            "``illegal instruction``）同样在**包外**才浮出（``execution.py:577 reset_cast_"
-            "buffers``），跟 14:28 一个形状。但**仍不能据此定根因**：上下文若已被"
-            "更早的异步越界毒掉，这里的读盘/拷贝同样会失败；12-20 就见过 aimdo 的"
-            "二次错误顶掉主异常（``malloc_graph.py:16`` 的 abort 报成 "
-            "``aimdo memory compile error``）。\n"
-            "★ 报错那一帧在搬**哪一层权重，三回不一样**，别把它读成固定站点："
-            "16:23 / 17:31 走 kjnodes ``minimax_nodes.py:31`` 的 fc2 → "
-            "``comfy/ops.py:1186 linear_input_act`` → ``cast_bias_weight``；"
-            "**17:53 那趟是从稀疏注意力里面出来的** —— "
-            "``nodes_sparse_attention.py:361 h3_sparse_attention`` → ``:85 sol_attn_"
-            "chunked`` → kitchen ``sol_attn_chunked:3729 produce`` → ``:350 chunks`` 里的 "
-            "``attn.qkv_proj`` → ``ops.py:1675 MixedPrecisionOp.forward`` → "
-            "``cast_bias_weight`` → ``handle_pin`` → ``cast_maybe_lowvram_patch`` → "
-            "``comfy/lora.py:572 prefetch_prepared_value``（LoRA 预取那一层）→ "
-            "``cast_to_gathered`` → ``read_tensor_file_slice_into``。"
-            "⇒ 这一趟**不能再说「站点在注意力之外」**：搬运调用发生在稀疏 producer 的"
-            "分块回调里，搬的是 ``qkv_proj`` 权重。能确定的只有一件：失败点在**权重"
-            "流式读取**（aimdo hostbuf），它会被不同层的调用触发。所以这一趟"
-            "既不能给稀疏定罪，也不能给它洗清（上下文一坏，谁先同步谁背锅）；"
-            "但它是本机第一次「失败点的**调用方**在稀疏 producer 里面」——"
-            "这条只记成待查的形状，不算证据。\n"
-            "★ 16:23 实测形状：拆分=replace、稀疏=sol-attn 且**真的上场了**"
-            "（``sparse producer path: 38889 tokens``，min_tokens=20000 拦不住它 —— "
-            "这正是样例 **v5** 的原样配置；v6 那一刀把 min_tokens 拉到 1048576 才是 "
-            "dense 对照）、``NUM_STREAMS=0``（启动参数带 --disable-async-offload）、"
-            "**前 3 步跑完、第 4 步崩**（步时行「一采：3 次去噪调用，最快 32.6 / 中位 "
-            "45.7 / 最慢 55.6 秒，累计 2.2 分钟」）—— 比 15:24 多走一步，**不是**同一形状。"
-            "★ 这一趟跑在 **Desktop 托管的后端**上（日志在 ``Comfy Desktop/logs``），5 段那份"
-            "工作流；本机后来把归因写成「命令行投的」是错的 —— 见下面「四个变量绑在一起」。\n"
-            "★ 17:31 第二回的形状**只差一颗旋钮**：与 17:10 那趟（整趟跑完 785s）逐字"
-            "相同，只把 ``ModelAttentionBackend`` 换成 ``pytorch attention`` ⇒ 一采的步时"
-            "行记到 6 次去噪调用（累计 5.1 分钟，与 kitchen 两趟同级；第一格 98.1 s 对 "
-            "kitchen 51.65 s）之后崩在这里 —— 进度条却停在 ``5/6``，这两样对不齐"
-            "**我没解释掉**。⇒ 换的是注意力后端、崩的是权重搬运，这一条 17:53 又复现一次"
-            "（但调用方换成稀疏 producer，见下条），样本各只有 1 趟。\n"
-            "★ 17:53 第三回也在 **Desktop 托管的后端**上、同样是 5 段那份工作流"
-            "（拆分=replace、sol-attn 真上场、``sparse producer path: 38889 tokens``、"
-            "``NUM_STREAMS=0``），步时行记「一采：2 次去噪调用，最快 21.9 秒、中位 46.1 秒、"
-            "累计 1.1 分钟」⇒ **前 2 步跑完、第 3 步崩** —— 站点与 15:24 同形、与 16:23 差一步。"
-            "★ 按**序列长度**分组，这是目前对得最齐的一条相关：**38885／38889 这批（Desktop "
-            "后端、5 段、那批参考图）到 18:03 为止零跑通**（15:24 / 16:23 / 17:52 / 17:53 / "
-            "18:02 全崩）；**43075 那批（本会话命令行后端、单段 repairing）四趟跑通两趟**"
-            "（16:57 dense / 17:10 sparse 成功，17:08 / 17:31 崩）。\n"
-            "★ 但这条相关**不能读成「是参考图害的」**：今天的样本里四件事完全绑在一起 —— "
-            "**哪批参考图 / 哪个后端进程 / 单段还是 5 段 / 谁按的 Queue**。⇒ 要把它拆开，"
-            "最省的一刀是在**同一个 Desktop 后端、同一份 5 段工作流**上只换参考图：把四个 "
-            "LoadImage 换成 ``D:/input`` 里现成的 ``Qwen_four_view__00054/00069/00056.png`` + "
-            "``Krea2_base_00097_.png``（就是 43075 那批，跑通过两趟）。换了还崩 ⇒ 与图无关，"
-            "嫌疑落在 5 段链或 Desktop 进程；换了就跑通 ⇒ 才是那批图（或它们的 token 数）。\n"
-            "★ 这一层的两个 hostbuf 站点，``--disable-pinned-memory`` 只堵得上一个："
-            "12-20 实测 pin=None 时 ``handle_pin`` 仍走 ``cast_maybe_lowvram_patch → "
-            "read_file_to_device``，照样以这一句崩。只有 ``--disable-dynamic-vram`` "
-            "同时关掉两个，但 8 GB 卡上 H3 有约 20 GB 权重（本机日志："
-            "``Model MiniMaxH3 prepared for dynamic VRAM loading. 19995MB Staged``），"
-            "关动态显存要么极慢要么直接 OOM —— 它是**判层用的对照**，不是日常档。\n"
-            "能降故障面的方向：减少同屏常驻模型数、减小每段流式体积"
-            "（``unload_every``、参考图尺寸、段长）；**别调大** pinned／cache-ram 上限，"
-            "上游 issue 里调大反而更早崩。\n"
-            "CUDA 上下文已经损坏，同进程重试无效 —— 请重启 ComfyUI 后再跑。"
-        ) % shown
+            "CUDA 崩在 aimdo 权重搬运层（``%s``，磁盘/主机缓冲 → 显存流式读取失败）。\n"
+            "若上下文已被更早的异步错误毒掉，这里同样只是首个同步点 —— "
+            "既不能给稀疏定罪，也不能给它洗清；参考图（LoadImage）/后端/段数/投递来源仍绑在一起。\n"
+            "仅 --disable-dynamic-vram 可同时关闭两处 hostbuf 路径（8GB 卡仅供判层对照）；"
+            "日常可减少同屏常驻模型、缩短段长或降低参考图分辨率。\n"
+            "CUDA 上下文已经损坏，同进程重试无效 —— 请重启 ComfyUI 后再跑。" % shown
+        )
     if alias == _CUDA_ALIAS_DEVICE_ASSERT:
         return (
-            "CUDA device-side assert。\n"
-            "这不是显存不够、也不是 OOM —— assert 是 kernel 里检查到了越界的索引。\n"
-            "★ 本机 2026-12-21 两次实测（14:52 / 15:30）：它**不是**第一个异常，前一个"
-            "异常都是 cusolver 的批量特征分解失败（见 cusolver 那一档）；assert 是"
-            "上下文损坏后在下一处同步上浮出来的，不是出错点 —— 所以别照这一条去找"
-            "越界索引，那是清理路径上的假信号。\n"
-            "★ 同一次失败里 CUDA_LAUNCH_BLOCKING=1 也不会指出更有用的位置"
-            "（第一个异常已经是库级失败，不是 kernel 参数错）。\n"
+            "CUDA device-side assert：kernel 检测到越界索引（或前序库级错误引发的同步暴露）。\n"
             "CUDA 上下文已经损坏，同进程重试无效 —— 请重启 ComfyUI 后再跑。"
         )
     return (
         "cuDNN 内核执行失败（CUDNN_STATUS_EXECUTION_FAILED）。\n"
-        "这不是显存不够 —— 崩溃时的显存读数还有富余；也不是 OOM。\n"
-        "★ 这句话**不是**越界的确切位置：这类失败之后，CUDA 上下文通常已经损坏，"
-        "真正露出来的 illegal memory access 通常出现在稍后**第一次 CUDA 同步**上"
-        "（ComfyUI 清理路径的 ``reset_cast_buffers()``），那是 sticky error 的第一个"
-        "同步点，不是出错点。越界的确切位置**目前没有定论**。\n"
-        "本机 2026-12-21 实测：同一天在这个包的**参考图条件化**这一步上崩过两次"
-        "（12:44 崩在 H3 文本编码器、14:28 崩在 H3 视频 VAE 编码器），两次的共同"
-        "变量是**接进来的参考图本身**。\n"
-        "唯一能把范围收窄的一步：用 CUDA_LAUNCH_BLOCKING=1 再跑一次，"
-        "它会指出出错的确切 kernel（崩在段首 30 秒内，一次就够）。\n"
+        "报错帧只是首个同步点，非显存不足；可用 CUDA_LAUNCH_BLOCKING=1 重跑定位。\n"
         "CUDA 上下文一旦损坏，同进程重试无效 —— 请重启 ComfyUI 后再跑。"
     )
 
@@ -2580,80 +2399,6 @@ def _decode_with_attention(vae, latent):
         minimax_vae.COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE = enabled
 
 
-def _decode_video_gpu_unquantized(vae, latent):
-    old_patcher = vae.patcher
-    old_device = vae.device
-    old_model = vae.first_stage_model
-    old_dtype = vae.vae_dtype
-    old_patcher.detach(unpatch_all=False)
-    comfy.model_management.soft_empty_cache()
-    # ★ 2026-12-01 实测：反量化后的 VAE 约 5 GB fp16。8 GB 卡跑完采样后
-    #   可用显存只剩几百 MB，ComfyUI 会把整份 VAE 全部 offload —— 日志是
-    #   "loaded partially; 0.00 MB usable ... 4966 MB offloaded"，同时伴随
-    #   几十条 Pin error（想 pin 的 CPU 权重太多）。解码因此退化成逐层换页，
-    #   GPU 100% 但日志十几分钟不动，看起来像卡死。
-    #   这里**只退显存、不 cleanup_models()**：权重仍在内存里，下一段从 RAM
-    #   重载，不会像清内存那样磁盘重读卡死（见 free_between_segments 护栏）。
-    #   显存宽裕的机器（>6 GB free）不打扰，照原路径走。
-    try:
-        free_mb = float(comfy.model_management.get_free_memory(old_device)) / (1024.0 ** 2)
-    except Exception:
-        free_mb = 0.0
-    if free_mb < 6000.0 and hasattr(comfy.model_management, "unload_all_models"):
-        log("video VAE: 可用显存 %.0f MB —— 先退显存再解码"
-            "（反量化 VAE 约 5 GB；权重仍留内存）", free_mb)
-        comfy.model_management.unload_all_models()
-        comfy.model_management.soft_empty_cache()
-    gpu_patcher = (old_patcher.clone(disable_dynamic=True)
-                   if old_patcher.is_dynamic() else old_patcher.clone())
-    gpu_patcher.load_device = old_device
-    gpu_patcher.offload_device = old_patcher.offload_device
-    # ★ 2026-12-03：``ModelPatcher.clone()`` 共用同一棵 module 树（非 dynamic
-    #   分支直接 ``model_override=self.model``），所以下面 setattr 改的是
-    #   **原 VAE** 的参数。以前 finally 只还原 patcher/dtype 引用，被换掉的
-    #   量化参数永久留在模型上：之后每次默认解码都拿到 fp16 权重，量化路径
-    #   名存实亡，且再 load 时补丁会叠在已反量化的权重上。这里记住每个被
-    #   替换的 (module, name, 原参数)，finally 原位换回。
-    replaced = []
-    dequantized = 0
-    for module in gpu_patcher.model.modules():
-        for name, parameter in module.named_parameters(recurse=False):
-            if isinstance(parameter, comfy.quant_ops.QuantizedTensor):
-                # ★ 2026-12-02：必须反量化到 **CPU**，不是 old_device。
-                #   若先把 5 GB fp16 权重放到 GPU 上，ComfyUI 的 load_models_gpu
-                #   会把它们算进 loaded_memory，低显存预算被减成 0.1 MB，
-                #   反过来把刚放上去的权重全卸回 CPU（日志：
-                #   "loaded partially; 0.00 MB usable ... 4966 MB offloaded"），
-                #   几十条 Pin error 也是同一件事。留在 CPU 上，让 ComfyUI
-                #   按低显存预算逐层流送，才是真正能跑完的路径。
-                plain = parameter.dequantize().to(device="cpu", dtype=torch.float16)
-                replaced.append((module, name, parameter))
-                setattr(module, name, torch.nn.Parameter(plain, requires_grad=False))
-                dequantized += 1
-    gpu_patcher.model.to(torch.float16)
-    weight_types = sorted({type(parameter).__name__
-                           for parameter in gpu_patcher.model.parameters()})
-    log("video VAE: dequantized %d CPU tensors; weight types=%s",
-        dequantized, ",".join(weight_types))
-    vae.patcher = gpu_patcher
-    vae.first_stage_model = gpu_patcher.model
-    vae.device = old_device
-    vae.vae_dtype = torch.float16
-    log("video VAE: high-resolution decode with fp16 weights streamed from CPU to avoid patch corruption")
-    try:
-        return _decode_with_attention(vae, latent)
-    finally:
-        # 原位换回量化参数：clone 与 old_patcher 共用 module 树（见上面
-        # ``replaced`` 的说明），不换回就是把实验路径的副作用永久留在
-        # 默认 VAE 上。
-        for module, name, parameter in replaced:
-            setattr(module, name, parameter)
-        vae.patcher = old_patcher
-        vae.first_stage_model = old_model
-        vae.device = old_device
-        vae.vae_dtype = old_dtype
-
-
 #: 多路解码用的 tile 几何（像素）。
 #:
 #: 为什么换 tile 尺寸能让坏块换位置：H3 的 VAE 解码器是 16x patchify 的 ViT，
@@ -2695,23 +2440,6 @@ def _consensus_applies(vae, latent):
         return False
     if getattr(getattr(vae, "first_stage_model", None), "tile_size", None) is None:
         return False          # 这份 VAE 不按 tile 切，换 tile_size 等于重复解同一几何
-    return _decode_pixels(vae, latent) > DECODE_CONSENSUS_MIN_PIXELS
-
-
-def _dequant_applies(vae, latent):
-    """本段是否会走 ``MARQUEE_VAE_DEQUANT=1`` 的单路反量化解码。
-
-    ★ 2026-12-03：``_decode_video`` 的分派条件必须和 ``render_segment`` 的
-      补丁修复门同源。以前修复门只看 ``_consensus_applies``，而反量化分支
-      在共识条件成立时**抢在它前面**返回 —— 实际只解了一遍，却被判成
-      "已受多路中值保护"，``repair_decoder_patches`` 不跑，正是注释里说的
-      「以为修过了」。这条路径是实验开关，但开关一旦打开就更需要补丁兜底。
-    """
-    device = getattr(vae, "device", None)
-    if getattr(device, "type", None) != "cuda":
-        return False
-    if os.environ.get("MARQUEE_VAE_DEQUANT", "0") != "1":
-        return False
     return _decode_pixels(vae, latent) > DECODE_CONSENSUS_MIN_PIXELS
 
 
@@ -3186,20 +2914,6 @@ GRID_MIN_PAIRS = 200            # 一帧里暗部样本太少就不算这一帧�
 #: 它的判据本身（边界形状）以后还能复用。要真修这个 artifact，得在解码侧（int8 VideoVAE
 #: 的转置卷积上采样）或者换精度，而不是在像素域打补丁 —— 见 :func:`dark_grid_blocking`
 #: 文档末尾"三种形状"那一段。
-GRID_DEBLOCK = env_int("MARQUEE_GRID_DEBLOCK", 0, lo=0, hi=1)
-#: 低于这个比值不动手：无网格地板是 1.00，真实段常年 1.1--1.6，抬到 1.6 就等于关。
-GRID_DEBLOCK_MIN_RATIO = env_float("MARQUEE_GRID_DEBLOCK_MIN_RATIO", 1.10, lo=1.0, hi=3.0)
-#: 每条边界最多把边界像素拉回本侧平段电位的比例。1.0 = 完全拉平（会糊边缘）。
-GRID_DEBLOCK_STRENGTH = env_float("MARQUEE_GRID_DEBLOCK_STRENGTH", 0.70, lo=0.0, hi=1.0)
-#: 平段取样宽度（边界像素往里数这么多像素取均值当"本侧电位"）。
-GRID_DEBLOCK_PLATEAU = env_int("MARQUEE_GRID_DEBLOCK_PLATEAU", 4, lo=2, hi=8)
-#: 跨界台阶至少多大才值得动手（0--1 标度，0.01 ≈ 2.6 灰阶）。没有这道地板时
-#: ``relief/step`` 会在**极小的噪声台阶**上也接近 1：分子分母同时趋零，判据却把它
-#: 读成"整条台阶都是网格"。位移本身确实很小（受 step 约束），但动过的像素数会虚高，
-#: 日志里的"动到 x% 像素"就没有解释力了。
-GRID_DEBLOCK_MIN_STEP = env_float("MARQUEE_GRID_DEBLOCK_MIN_STEP", 0.010, lo=0.0, hi=0.5)
-#: 单像素位移上限（0--1 标度）：判据再怎么误判，一个像素最多被挪这么多。
-GRID_DEBLOCK_MAX_SHIFT = env_float("MARQUEE_GRID_DEBLOCK_MAX_SHIFT", 0.06, lo=0.0, hi=0.5)
 
 
 def _gain_fit(prev_blocks, blocks):
@@ -4561,174 +4275,6 @@ def grid_ratio_jitter(metrics, over=1.45):
     return out
 
 
-def _grid_boundary_parts(t, dim, grid, plateau):
-    """沿 ``dim`` 把 ``t`` 切成 ``grid`` 宽的条带，取出每条边界两侧的六样东西。
-
-    返回 ``(边界像素_左, 边界像素_右, 平段电位_左, 平段电位_右, 平段起伏_左, 平段起伏_右)``，
-    边界编号 ``i`` 指条带 ``i-1`` 与 ``i`` 之间那条缝（首尾条带没有两侧，丢掉，所以边界数
-    = ``n-1``）。``t`` 是 ``[T,H,W]``（亮度）或 ``[T,H,W,C]``（彩色，通道轴在最后，原样保留）。
-
-    "平段"= 边界像素往内数 ``plateau`` 个像素，**不含边界像素本身**：坏边界的证据是"块内
-    平、跨界跳"，把边界像素算进电平就等于自己给自己抹平，测不出台阶。
-    """
-    n = int(t.shape[dim]) // grid
-    cut = [slice(None)] * t.ndim
-    cut[dim] = slice(0, n * grid)
-    v = t[tuple(cut)].reshape(list(t.shape)[:dim] + [n, grid] + list(t.shape)[dim + 1:])
-
-    def ax(sl):
-        ii = [slice(None)] * v.ndim
-        ii[dim + 1] = sl
-        return v[tuple(ii)]
-
-    return (ax(grid - 1).narrow(dim, 0, n - 1),
-            ax(slice(0, 1)).squeeze(dim + 1).narrow(dim, 1, n - 1),
-            ax(slice(grid - 1 - plateau, grid - 1)).mean(dim + 1).narrow(dim, 0, n - 1),
-            ax(slice(1, 1 + plateau)).mean(dim + 1).narrow(dim, 1, n - 1),
-            (lambda z: (z - z.mean(dim + 1, keepdim=True)).abs().mean(dim + 1))(
-                ax(slice(grid - 1 - plateau, grid - 1))).narrow(dim, 0, n - 1),
-            (lambda z: (z - z.mean(dim + 1, keepdim=True)).abs().mean(dim + 1))(
-                ax(slice(1, 1 + plateau))).narrow(dim, 1, n - 1))
-
-
-def _grid_lattice_weights(y, dim, grid, plateau, dark, chunk=16, min_step=0.0):
-    """逐条边界算「这一跳是网格而不是内容」的证据比例，再做 3 帧时域平滑。
-
-    ``step`` 是跨界那一步的大小，但内容边缘（轮廓、明暗交界）也满足"跳一下"，所以把
-    两侧平段**电位差** ``content`` 和**块内起伏** ``spread`` 当作合法内容扣掉，剩下的
-    ``relief`` 才是白给的台阶。证据比例 = ``relief / step``：台阶全是内容 → 0，台阶全是
-    网格 → 1。最后乘暗部门闸（亮部看不到方块，也就不该被动）与 ``min_step`` 地板
-    （见 :data:`GRID_DEBLOCK_MIN_STEP`：分子分母同时趋零时这条比值没有意义）。
-
-    ★ 时域 3 帧平滑是**必需的**而不是装饰：判据逐帧独立时，同一批边界会在相邻帧
-    之间反复进出"被压/没压"，那本身就变成一种 16px 闪烁 —— 而闪烁恰是要修的东西。
-    """
-    frames = int(y.shape[0])
-    out = []
-    for start in range(0, frames, chunk):
-        l_px, r_px, m_l, m_r, s_l, s_r = _grid_boundary_parts(
-            y[start:start + chunk], dim, grid, plateau)
-        step = (r_px - l_px).abs()
-        relief = (step - (m_r - m_l).abs() - torch.maximum(s_l, s_r)).clamp(min=0.0)
-        gate = (((l_px < dark) & (r_px < dark)) & (step >= min_step)).to(relief.dtype)
-        out.append((relief / (step + 1e-6)).clamp(max=1.0) * gate)
-    w = torch.cat(out)
-    wp = torch.cat([w[:1], w, w[-1:]])
-    return (wp[:-2] + wp[1:-1] + wp[2:]) / 3.0
-
-
-def smooth_dark_grid_lattice(images, grid=GRID_STEP, dark=GRID_DARK_LEVEL,
-                            strength=GRID_DEBLOCK_STRENGTH,
-                            min_ratio=GRID_DEBLOCK_MIN_RATIO,
-                            plateau=GRID_DEBLOCK_PLATEAU,
-                            min_step=GRID_DEBLOCK_MIN_STEP,
-                            max_shift=GRID_DEBLOCK_MAX_SHIFT):
-    """把暗部 16px 网格台阶压回去 —— 每条边界只动它自己那**两个像素**。
-
-    ★ **默认关掉**（:data:`GRID_DEBLOCK` = 0）：本轮把它按在实拍上量过，**它是无效的那一个**。
-    96 帧 v2/seg_01：本函数（``relief`` 档）横 1.364 → 1.343、平均权重 0.02，等于没动；
-    去掉加权只做边界拉平（``plain`` 档）反而 1.364 → **2.368**；连"块电平向 3×3 中值靠"
-    也是 1.319 → 1.804。机理与全部数据在 :data:`GRID_DEBLOCK` 与
-    :func:`dark_grid_blocking` 的文档里 —— 真实网格是**块电平差摊成的块内斜坡**加上一个
-    平稳杯形，而边界那 2 个像素上的台阶（1.6 灰阶）已经比块间电平差（4.5 灰阶）小，
-    把边界像素钉回本侧块电平等于拆掉解码器自己做的抵消。**要修它得在解码侧，不是像素域。**
-    所以这里保留实现（判据正确、合成数据上有效：2.408 → 1.794）只作为环境变量
-    ``MARQUEE_GRID_DEBLOCK=1`` 的对照实验入口。
-
-    做法（开关打开时）：对每条 16 的整数倍边界，把左边界像素拉向左块平段电位、右边界
-    像素拉向右块平段电位，位移 = ``w × (边界像素 − 本侧平段电位)``，``w`` 由
-    :func:`_grid_lattice_weights` 给（暗部门闸 + 内容扣除 + 3 帧时域平滑），再夹在
-    ``±max_shift`` 里。只改边界那一列/一行，块内纹理一个像素都不动。
-
-    为什么不是 :func:`repair_decoder_patches`：那个只处理**孤立单帧**的整块异常，
-    而这里的网格是**每帧都在**、跨帧幅度还会抖（``tools/grid_flicker.py``：帧间 |Δr|
-    中位 0.031 → 0.050），并且它在共识解码开着的时候被刻意跳过。也不是
-    :func:`_decode_video_consensus`：那条对付的是 tile 几何相关的**坏块**（换切块尺寸
-    就换位置），而本台阶是 16px 下采样的**基频晶格**，换几何它照旧在原地。
-
-    返回 ``(images, info)``。任何不满足条件的情况都**原样返回**并把原因写进
-    ``info["reason"]``；``info["applied"]`` 为真时 ``images`` 是新张量，``info["note"]``
-    是渲染路径直接打印的那行对账数字（前后中位、前后峰值、前后 |Δr| 抖动、越线帧占比、
-    动到的像素比例）。非有限值一律先被夹掉（本函数在 :func:`_assert_finite_pixels`
-    之后调用，但离线探针会直接喂进来）。
-    """
-    info = {"applied": False, "reason": "", "note": "", "before": None,
-            "after": None, "jitter": None}
-    if not GRID_DEBLOCK:
-        info["reason"] = "MARQUEE_GRID_DEBLOCK=0（只报数）"
-        return images, info
-    if not torch.is_tensor(images):
-        images = torch.as_tensor(images)
-    if images.ndim != 4 or int(images.shape[0]) < 1 or images.shape[-1] not in (3, 4):
-        info["reason"] = "不是 [T,H,W,3|4]"
-        return images, info
-    height, width = int(images.shape[1]), int(images.shape[2])
-    if min(height // grid, width // grid) < 2 or strength <= 0.0:
-        info["reason"] = "画面太小或强度为 0"
-        return images, info
-    was_int = not images.is_floating_point()
-    scale = 255.0 if (was_int or float(images.float().amax()) > 1.5) else 1.0
-    work = images[..., :3].detach().float() / scale
-    work = torch.nan_to_num(work, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
-    base = dark_grid_blocking(work, grid=grid, dark=dark, series=True)
-    info["before"] = base
-    if not base:
-        info["reason"] = "暗部样本不足，没测到比值"
-        return images, info
-    ratio = max(float(base["x_median"]), float(base["y_median"]))
-    if ratio < min_ratio:
-        info["reason"] = "比值 %.2f < 门槛 %.2f，不动像素" % (ratio, min_ratio)
-        return images, info
-
-    luma = 0.299 * work[..., 0] + 0.587 * work[..., 1] + 0.114 * work[..., 2]
-    out = work.clone()
-    touched = []
-    for dim in (2, 1):
-        w = _grid_lattice_weights(luma, dim, grid, plateau, dark,
-                                  min_step=min_step) * strength
-        n = int(out.shape[dim]) // grid
-        pos = torch.arange(1, n, device=out.device) * grid
-        moved = w > 0.02
-        for start in range(0, int(out.shape[0]), 16):
-            seg = out[start:start + 16]
-            wl = w[start:start + 16].clamp(max=1.0)
-            l_px, r_px, m_l, m_r, _, _ = _grid_boundary_parts(seg, dim, grid, plateau)
-            for p, px, lv in ((pos - 1, l_px, m_l), (pos, r_px, m_r)):
-                idx = [slice(None)] * seg.ndim
-                idx[dim] = p
-                delta = (wl.unsqueeze(-1) * (px - lv)).clamp(-max_shift, max_shift)
-                # 减号：目标是把边界像素**拉回**本侧平段，加号等于把台阶放大一倍。
-                seg[tuple(idx)] = (seg[tuple(idx)] - delta).clamp(0.0, 1.0)
-        touched.append((float(w.mean()), float(moved.float().mean())))
-        del w
-    out = out.clamp(0.0, 1.0)
-    after = dark_grid_blocking(out, grid=grid, dark=dark, series=True)
-    info["after"] = after
-    out = out * scale
-    if was_int:
-        out = out.round().clamp(0, 255).to(images.dtype)
-    else:
-        out = out.to(images.dtype)
-    if images.shape[-1] == 4:
-        out = torch.cat([out, images[..., 3:4].to(out.dtype)], dim=-1)
-    jit_a = grid_ratio_jitter(base)
-    jit_b = grid_ratio_jitter(after)
-    info["jitter"] = ((jit_a or {}).get("median"), (jit_b or {}).get("median"))
-    info["applied"] = True
-    info["note"] = ("压制前 %.2f/%.2f → 压制后 %.2f/%.2f（横/纵中位，峰值 %.2f → %.2f），"
-                    "帧间抖动 |Δr| 中位 %.3f → %.3f，越线帧占比 %.0f%% → %.0f%%；"
-                    "动到的边界像素 %.1f%% / %.1f%%，平均权重 %.2f / %.2f"
-                    % (base["x_median"], base["y_median"],
-                       (after or base)["x_median"], (after or base)["y_median"],
-                       base["max"], (after or base)["max"],
-                       (jit_a or {}).get("median", 0.0), (jit_b or {}).get("median", 0.0),
-                       100.0 * (jit_a or {}).get("share_over", 0.0),
-                       100.0 * (jit_b or {}).get("share_over", 0.0),
-                       100.0 * touched[0][1], 100.0 * touched[1][1],
-                       touched[0][0], touched[1][0]))
-    return out, info
-
-
 def _decode_video_consensus(vae, latent):
     """同一份 latent 用几种 tile 几何各解一遍，逐像素取中值。
 
@@ -4746,13 +4292,14 @@ def _decode_video_consensus(vae, latent):
     """
     model = getattr(vae, "first_stage_model", None)
     original = getattr(model, "tile_size", None)
-    if original is None or DECODE_PASSES < 3 or len(DECODE_TILE_SIZES) < 3:
+    sizes = [int(s) for s in DECODE_TILE_SIZES[:min(int(DECODE_PASSES), 3)]]
+    if original is None or len(sizes) < 3:
         return _decode_with_attention(vae, latent)
 
     p0 = lo = hi = None
     seen = 0
     try:
-        for index, size in enumerate(DECODE_TILE_SIZES[:DECODE_PASSES]):
+        for index, size in enumerate(sizes):
             model.tile_size = int(size)
             part = _decode_with_attention(vae, latent)
             if not torch.is_tensor(part):
@@ -4783,7 +4330,7 @@ def _decode_video_consensus(vae, latent):
     if seen < 3:
         return (p0 if p0 is not None else lo).float()
     log("video VAE: %d 路 tile 几何中值解码（tile %s px）",
-        len(DECODE_TILE_SIZES), "/".join(str(s) for s in DECODE_TILE_SIZES))
+        seen, "/".join(str(s) for s in sizes[:seen]))
     return lo.float()
 
 
@@ -4799,8 +4346,6 @@ def _decode_video(vae, latent):
     #       自己解坏出来的方块。
     #   所以默认改回原生量化路径：它更干净，也省掉那份 5 GB fp16 权重，
     #   显存压力小得多。反量化路径保留在 MARQUEE_VAE_DEQUANT=1 下，仅作对照。
-    if _dequant_applies(vae, latent):
-        return _decode_video_gpu_unquantized(vae, latent)
     # 高分辨率解码一律走多几何中值：单路解码器自身会按 16x16 块损坏几个位置。
     # 判据与 render_segment 里那道补丁修复门共用 :func:`_consensus_applies`。
     if _consensus_applies(vae, latent):
@@ -4949,6 +4494,14 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
     if end_anchor is not None:
         positive = _pin(settings, positive, latent, end_anchor,
                         -anchor_frames(end_anchor))
+        if (settings.get("handoff_remask", True)
+                and end_anchor.get("video_latent") is not None):
+            end_seam = settings.get("seam_redraw")
+            if end_seam is None:
+                end_seam = settings.get("seam_min_mask")
+            latent, _ = apply_latent_tail_pin(
+                latent, end_anchor, seam_min_mask=end_seam,
+                seam_release=settings.get("seam_release"))
 
     # 接了逐 step 掩码就用带钩子的那份 clone（它是 model.clone()，权重是同一套，
     # 只是多了一个 model_options 钩子）；没接就是原来的 model，一分不差。
@@ -5084,8 +4637,7 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
     #   修复本身的判据（"当前帧与前后帧都差得远、前后帧彼此接近"）抓不到时间上连续
     #   存在的真病灶，反而在干净画面上误报（FIX5 实测每段 343 次误判）—— 所以共识
     #   解码生效时**不要**跑它，单路时才是唯一还能拦一层的机会。
-    if (_dequant_applies(settings["vae"], video_latent)
-            or not _consensus_applies(settings["vae"], video_latent)):
+    if not _consensus_applies(settings["vae"], video_latent):
         images, repaired_patches = repair_decoder_patches(images)
         if repaired_patches:
             log("video VAE: repaired %d transient 16x16 decoder patch(es)",
@@ -5119,17 +4671,6 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
     #   smooth_dark_grid_lattice 的文档）。留着这条调用是为了能一行环境变量复现那组对照，
     #   关掉时**不打日志**，免得每段多一行噪音。它写在修脸之后、质检之前，所以真开着时
     #   下面 dark_grid_note 那行量的就是压制后的像素。
-    if GRID_DEBLOCK:
-        try:
-            images, _grid_fix = smooth_dark_grid_lattice(images)
-            if _grid_fix.get("applied"):
-                log("暗部 16px 网格压制: %s", _grid_fix["note"])
-            else:
-                log("暗部 16px 网格压制跳过（%s）", _grid_fix.get("reason") or "未知")
-        except Exception as _grid_exc:    # 这条会写像素，绝不能连累出片
-            log("暗部 16px 网格压制失败（%s: %s）—— 原样出片",
-                type(_grid_exc).__name__, _grid_exc)
-
     # ★ 光照稳定性质检（2026-12-04）：**只测量、只报告**，不改一个像素、不拒片。
     #   用户反馈「光线不稳定还有频闪」，而这类问题在日志里此前完全看不见 ——
     #   段内亮度慢漂、色温漂移、清晰度忽高忽低、以及硬切被当成频闪，全靠事后
@@ -5195,6 +4736,33 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
             log("%s", _wind_line)
     except Exception as _lighting_exc:        # 指标本身失败绝不能拖垮出片
         log("光照质检跳过（%s: %s）", type(_lighting_exc).__name__, _lighting_exc)
+
+    # 非末段尾黑质检：独立于上面 except，确保 TAIL_BLACK_VETO=1 时能正常触发换种子重采。
+    _handoff_qc = int(segment.get("handoff") or 0)
+    if _handoff_qc > 0 and torch.is_tensor(images) and images.ndim == 4 and images.shape[0] >= 12:
+        _dip_info = None
+        _dip_note = None
+        try:
+            from .continuity import tail_black_dip as _tail_black_dip, tail_black_dip_note as _tail_black_dip_note
+            _luma_chunks = []
+            _is_fp = images.is_floating_point()
+            for _s in range(0, int(images.shape[0]), 16):
+                _chunk = images[_s:_s + 16, :, :, :3].detach().float()
+                if not _is_fp or float(_chunk.amax()) > 1.5:
+                    _chunk = _chunk / 255.0
+                _y = 0.2126 * _chunk[..., 0] + 0.7152 * _chunk[..., 1] + 0.0722 * _chunk[..., 2]
+                _luma_chunks.append(_y.mean(dim=(1, 2)).cpu())
+            _dip_info = _tail_black_dip(
+                torch.cat(_luma_chunks, dim=0).numpy(),
+                tail_frames=_handoff_qc,
+                replay_frames=replay_frames)
+            _dip_note = _tail_black_dip_note(_dip_info)
+            if _dip_note:
+                log("⚠ %s", _dip_note)
+        except Exception as _dip_exc:
+            log("尾黑质检跳过（%s: %s）", type(_dip_exc).__name__, _dip_exc)
+        if TAIL_BLACK_VETO and _dip_info and _dip_info.get("dip"):
+            raise _LatentNonFiniteError(_dip_note or "非末段结尾异常淡黑")
 
     # ★ 2026-12-03：必须解**二采之后**的 samples。以前这里用的是 ``sampled``
     #   （一采返回值），于是开着「H3 二采精修」时：成片/WAV 的音频是一采的，

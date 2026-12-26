@@ -48,7 +48,8 @@ class VersionContractTests(unittest.TestCase):
             "pyproject.toml 的版本与 marquee_director/version.py 不一致")
 
     def test_frontend_watermark_matches_single_source(self):
-        js = _read(os.path.join("web", "js", "h3_director.js"))
+        from _frontend_source import read_frontend_js
+        js = read_frontend_js(ROOT)
         self.assertIn(
             V.FRONTEND_WATERMARK, js,
             "前端 console 水印与 version.FRONTEND_WATERMARK 不一致 —— "

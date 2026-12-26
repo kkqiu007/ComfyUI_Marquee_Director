@@ -235,7 +235,6 @@ class TestReleaseTeAndVaeRam(unittest.TestCase):
                 patch.object(E, "vae_decode_audio", return_value=fake_audio), \
                 patch.object(E, "_assert_finite_pixels"), \
                 patch.object(E, "_assert_no_decoder_color_noise"), \
-                patch.object(E, "_dequant_applies", return_value=False), \
                 patch.object(E, "_consensus_applies", return_value=True), \
                 patch.object(E, "apply_face_refine",
                              side_effect=lambda st, seg, imgs, **kw: (imgs, "")), \

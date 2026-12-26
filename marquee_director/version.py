@@ -13,16 +13,17 @@
 """
 
 # 包版本号（PEP 440 语义化）。v0.1 = 第一次以独立包形态公开发布；
-# v0.2 = 2026-12 全链路实测打磨（v70–v81）+ 8 节点精简流 + 画质保真。
-PACKAGE_VERSION = "0.2.0"
+# v0.2 = 2026-12 全链路实测打磨（v70–v81）+ 8 节点精简流 + 画质保真；
+# v0.3 = P0–P3 四阶段收口（事件循环 / 解码防崩 / 模块化 / 归档与统一测试）。
+PACKAGE_VERSION = "0.3.0"
 
 # 展示用短版本号：面板、文档标题、commit 标签。
-VERSION_TAG = "v0.2"
+VERSION_TAG = "v0.3"
 
 # 前端 console 水印。用户在 DevTools 第一行看到它，就知道浏览器加载的是
 # 新包而不是缓存。**必须与 ``web/js/h3_director.js`` 里的字符串逐字相同**
 # （由 tests/test_version_contract.py 校验）。
-FRONTEND_WATERMARK = "v0.2.0 h3-director"
+FRONTEND_WATERMARK = "v0.3.0 h3-director"
 
 # 上游出处：本包派生自 loopforge0/ComfyUI-H3-Continuous（MIT）。
 # 保留这一行是为了让"重置版本号"不会让人误以为抹掉了上游署名。

@@ -53,8 +53,12 @@ CW = importlib.util.module_from_spec(_sp)
 sys.modules["md_check_workflow"] = CW
 _ld.exec_module(CW)
 
-SHIPPED = os.path.join(PKG, "workflows",
-                       "h3_director_unlimited_storyboard_w6a8_turbofusion8.json")
+SHIPPED_WORKFLOWS = [
+    os.path.join(PKG, "workflows",
+                 "h3_director_integrated_fast_quality_optimized_v6_dense_only.json"),
+    os.path.join(PKG, "workflows",
+                 "h3_director_integrated_dmad_8step_8gb.json"),
+]
 
 fails = []
 
@@ -150,23 +154,35 @@ shifted["nodes"][1]["widgets_values_named"] = {"enabled": False,
 check(bool(problems(shifted)), "命名副本说用不上 → 报")
 
 print("=== ④ 样例工作流本体 ===")
-data = load(SHIPPED)
-check(not problems(data), "样例图干净（无白占提交内存的模型线）：%s"
-      % (problems(data)[:1],))
-# 反向对照：把当初那根线原样塞回内存副本，必须被这条规则逮住。
-n_clip, n_tr = node_by_id(data, 742), node_by_id(data, 743)
-back = json.loads(json.dumps(data))
-nb, nt = node_by_id(back, 742), node_by_id(back, 743)
-nb["outputs"][0]["links"] = [71]
-nt["inputs"][0]["link"] = 71
-back["links"].append([71, 742, 0, 743, 0, "CLIP"])
+for wf_path in SHIPPED_WORKFLOWS:
+    wf_name = os.path.basename(wf_path)
+    data = load(wf_path)
+    check(not problems(data), "%s 干净（无白占提交内存的模型线）：%s"
+          % (wf_name, problems(data)[:1]))
+    n_tr = node_by_id(data, 743)
+    clip_inp = next((i for i in n_tr.get("inputs", []) if i.get("name") == "clip"), {})
+    check(clip_inp.get("link") is None, "%s 里 #743 H3ScriptTranslate 的 clip 未接线" % wf_name)
+
+# 反向对照：在 v6_dense_only 内存副本中注入 CLIPLoader #742 并连到 #743.clip，必须被逮住。
+back = json.loads(json.dumps(load(SHIPPED_WORKFLOWS[0])))
+back["nodes"].append({
+    "id": 742,
+    "type": "CLIPLoader",
+    "outputs": [{"name": "CLIP", "type": "CLIP", "links": [999]}],
+    "widgets_values": ["qwen3vl_8b_int8_convrot.safetensors", "boogu", "default"],
+})
+nt = node_by_id(back, 743)
+clip_in = next((i for i in nt.get("inputs", []) if i.get("name") == "clip"), None)
+if clip_in is None:
+    clip_in = {"name": "clip", "type": "CLIP", "link": 999}
+    nt["inputs"].insert(0, clip_in)
+else:
+    clip_in["link"] = 999
+back["links"].append([999, 742, 0, 743, 0, "CLIP"])
 again = problems(back)
 check(len(again) == 1 and "742" in again[0]
       and (("%.2f" % on_disk) in again[0] if on_disk else "GB" in again[0]),
       "线塞回去就报，且点名 742 与它占的字节数：%s" % (again[:1],))
-check(n_clip["outputs"][0]["links"] == [] and nt["inputs"][0]["link"] == 71
-      and n_tr["inputs"][0]["link"] is None,
-      "样例文件里 742 已无出向连线、743 的 clip 已解绑")
 
 print("=== ⑤ 规则不许变成僵尸（节点改名后没人发现）===")
 src = ""

@@ -64,7 +64,8 @@ def _read(path):
         return fh.read()
 
 
-JS = _read(JS_PATH)
+from _frontend_source import read_frontend_js
+JS = read_frontend_js(ROOT)
 
 # 注释行（``// x`` / ``/* x`` / JSDoc 的 `` * x``）。本文件的断言针对**代码**：
 # 上面那些教训恰恰是写在注释里的，按原文匹配会把"解释为什么删掉"当成"还在读"。
@@ -288,7 +289,7 @@ def _function_body(header, text=None):
 # ---------------------------------------------------------------------------
 def test_shared_literals_agree():
     from marquee_director import routes as R
-    m = re.search(r'^const SESSION_NOT_FOUND\s*=\s*"([^"]+)"', JS, re.M)
+    m = re.search(r'^(?:export\s+)?const SESSION_NOT_FOUND\s*=\s*"([^"]+)"', JS, re.M)
     check(m is not None, 'JS 里找不到 const SESSION_NOT_FOUND = "…"')
     if m:
         check(m.group(1) == R.SESSION_NOT_FOUND,

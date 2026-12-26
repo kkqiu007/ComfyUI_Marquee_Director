@@ -115,6 +115,10 @@ class TestRelinkedWorkflow(unittest.TestCase):
         # Consolidated built-ins enabled and stale ref_classify cleared
         n9 = nodes[9]
         self.assertEqual(n9["widgets_values_named"]["sigma_extra_steps"], 1)
+        self.assertEqual(n9["widgets_values_named"]["drift_arrest"], 0.0)
+        self.assertIs(n9["widgets_values_named"]["seam_remask"], False)
+        self.assertEqual(n9["widgets_values"][6], 0.0)
+        self.assertIs(n9["widgets_values"][8], False)
         self.assertEqual(len(n9["widgets_values"]), 15)
         n720 = nodes[720]
         self.assertIs(n720["widgets_values_named"]["save_storyboard"], True)
@@ -122,6 +126,8 @@ class TestRelinkedWorkflow(unittest.TestCase):
         n700 = nodes[700]
         self.assertEqual(n700["widgets_values_named"]["ref_classify"], "")
         self.assertEqual(n700["widgets_values_named"]["ref_multiview"], "replace")
+        self.assertEqual(n700["widgets_values_named"]["handoff_seconds"], 1.625)
+        self.assertEqual(n700["widgets_values"][7], 1.625)
         self.assertEqual(n700["widgets_values"][16], "")
         self.assertEqual(n700["widgets_values"][28], "replace")
 
@@ -210,7 +216,8 @@ class TestManifestAndFrontendFixes(unittest.TestCase):
 
     def test_frontend_ui_collision_blur_container_and_api_prefix(self):
         import re
-        js = (ROOT / "web" / "js" / "h3_director.js").read_text(encoding="utf-8")
+        from _frontend_source import read_frontend_js
+        js = read_frontend_js(ROOT)
         # P0: Tab Bar uses dedicated .h3d-tabbar, zero collision with timeline .h3d-seg
         self.assertIn('h("div", "h3d-tabbar")', js)
         self.assertNotIn('h("div", "h3d-seg")', js)
@@ -283,6 +290,30 @@ class TestManifestAndFrontendFixes(unittest.TestCase):
         covered = set(re.findall(r'name:\s*"([^"]+)"', m_param.group(1))) | set(re.findall(r'"([^"]+)"', m_silent.group(1)))
         missing_widgets = sorted(schema_widgets - covered)
         self.assertEqual(missing_widgets, [], msg=f"uncovered native widgets: {missing_widgets}")
+
+        # 5 UI hierarchy & logic fixes: unique shell IDs, pause hidden media,
+        # parserOnly re-hides pack_override, overview queries H3ChainSettings & reflects fatal issues
+        self.assertIn('const uid = "h3d-n" + (node && node.id != null ? node.id : (++_h3dShellSeq)) + "-";', js)
+        self.assertIn('s.id = uid + "panel-" + (++panelSeq);', js)
+        self.assertIn('b.id = uid + "tab-" + v.id;', js)
+        self.assertIn('s.querySelectorAll("video, audio").forEach((m) => {', js)
+        self.assertIn('const hiddenNames = parserOnly', js)
+        self.assertIn('["pack_override", "$$node-text-preview"]', js)
+        self.assertIn('const chain = findNodeByClass("H3ChainSettings");', js)
+        self.assertIn('const nPackFatal = packIssues.filter((it) => it.fatal).length;', js)
+        self.assertIn('count: nPackFatal', js)
+        self.assertIn('return (api && typeof api.apiURL === "function") ? api.apiURL(url) : "/api" + url;', js)
+
+        # 3-lock overlay suppression for ComfyUI v0.50 Vue widgets ($$node-text-preview / progressText / textarea)
+        self.assertIn("w.options = Object.assign({}, w.options || {}, { hidden: true });", js)
+        self.assertIn("if (w.inputEl) w.inputEl.style.display = \"none\";", js)
+        self.assertIn('.dom-widget[data-widget-id="', js)
+        self.assertIn('root.classList.add(parserOnly ? "is-parser" : "is-director");', js)
+        self.assertIn("[data-node-id]:has(.h3d.is-director) .widget-text-preview", code_css)
+        self.assertIn("[data-node-id]:has(.h3d.is-director) .widget-markdown", code_css)
+        self.assertIn('[data-node-id]:has(.h3d.is-director) [data-part="widget-textarea"]', code_css)
+        self.assertIn('w.type === "progressText"', js)
+        self.assertIn("v.disablePictureInPicture = true;", js)
 
 
 if __name__ == "__main__":

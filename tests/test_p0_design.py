@@ -175,7 +175,8 @@ class RefImageSizeAutoPromoteTests(unittest.TestCase):
 
 class FrontendMigrationContractTests(unittest.TestCase):
     def test_migration_hook_registered_and_covers_core_nodes(self):
-        js = (ROOT / "web" / "js" / "h3_director.js").read_text(encoding="utf-8")
+        from _frontend_source import read_frontend_js
+        js = read_frontend_js(ROOT)
         self.assertIn("beforeRegisterNodeDef(nodeType, nodeData)", js)
         self.assertIn("installWidgetNameMigration(nodeType, nodeData)", js)
         self.assertIn("info.widgets_values_named", js)

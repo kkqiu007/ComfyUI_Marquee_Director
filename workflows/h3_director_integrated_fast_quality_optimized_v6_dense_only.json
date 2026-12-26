@@ -127,7 +127,7 @@
     {
       "id": 4,
       "type": "CLIPLoader",
-      "title": "⑦-1 文本编码器 Qwen3-VL 32B nvfp4",
+      "title": "⑦-1 文本编码器 Qwen3-VL 32B w4w6int8",
       "mode": 0,
       "pos": [
         5654,
@@ -381,7 +381,7 @@
         "",
         "max",
         "latent",
-        0.3,
+        0.0,
         0.1,
         false,
         "",
@@ -398,7 +398,7 @@
         "session_name": "",
         "ref_image_size": "max",
         "handoff_mode": "latent",
-        "drift_arrest": 0.3,
+        "drift_arrest": 0.0,
         "seam_redraw": 0.1,
         "seam_remask": false,
         "script_name": "",

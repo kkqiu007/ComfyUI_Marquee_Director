@@ -437,23 +437,28 @@ def plan_shot_references(picks, numbers, views, max_images=MAX_REFERENCE_IMAGES,
     budget = base_cost
     take = {}
     room = max_images - len(entries) - len(tail)
-    for pic, slot, _tensor in entries:
-        cells = list(views.get(slot) or [])[1:]
-        if not cells:
-            continue
-        n = 0
-        for cell in cells:
-            if n >= room:
+    extra_lists = [(pic, list(views.get(slot) or [])[1:]) for pic, slot, _tensor in entries]
+    # 按槽轮询分配追加视图：先让每个角色都拿到第 1 张全身视角，再分配其余视角。
+    round_idx = 0
+    while room > 0:
+        progressed = False
+        for pic, cells in extra_lists:
+            if room <= 0:
                 break
+            if round_idx >= len(cells):
+                continue
+            cell = cells[round_idx]
             if token_budget and token_of:
                 cost = int(token_of(cell) or 0)
                 if budget + cost > token_budget:
-                    break
+                    continue
                 budget += cost
-            n += 1
-        if n:
-            take[pic] = cells[:n]
-            room -= n
+            take.setdefault(pic, []).append(cell)
+            room -= 1
+            progressed = True
+        if not progressed:
+            break
+        round_idx += 1
     if not take:
         return picks, {}, 0
 

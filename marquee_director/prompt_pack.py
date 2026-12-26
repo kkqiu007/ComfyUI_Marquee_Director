@@ -1610,6 +1610,64 @@ def looks_like_pack(text) -> bool:
 # ---------------------------------------------------------------------------
 # 解析
 # ---------------------------------------------------------------------------
+_SHORTHAND_STUB_RE = re.compile(
+    r"^(?:identical(?:\s+(?:to|structure|style))?|same(?:\s+(?:as|style))?|unchanged|see|refer\s+to|as\s+in|repeat|carry\s*over\s+from|ditto)"
+    r"(?:\s+(?:S0*\d+|above|previous|first\s+segment))?\b"
+    r"|^(?:同上|同\s*S0*\d+|同首段|同第一段|见\s*S0*\d+|见上|如上|省略|不变|沿用\s*S0*\d+|与\s*S0*\d+\s*相同|与上段一致)",
+    re.I,
+)
+_RETENTION_TOKEN_RE = re.compile(
+    r"\b(?:fully_preserved|partially_preserved|attribute_transfer|weak_reference)\b",
+    re.I,
+)
+_SHOT_LINE_START_RE = re.compile(
+    r"(?m)^\s*(?:#{1,6}\s*)?(?:[-*>]\s*)?\[\s*Shot\s*\d+\s*\]",
+    re.I,
+)
+_SHOT_NUM_RE = re.compile(r"\[\s*Shot\s*(\d+)\s*\]", re.I)
+
+
+def _is_shorthand_stub(text, forbid_tags=True, max_len=240):
+    """判定字段内容是否为跨段省略占位符（如 'identical' / 'same style' / '同上'）。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    if forbid_tags and (_SUB_RE.search(raw) or _PIC_RE.search(raw)):
+        return False
+    cleaned = raw.strip("()（）[]【】 \t\r\n")
+    if not cleaned or len(cleaned) > max_len:
+        return False
+    return bool(_SHORTHAND_STUB_RE.search(cleaned))
+
+
+def _is_subject_def_stub(sd):
+    """判定 subject_definitions 是否为跨段省略占位符（保留旧名供外部/测试调用）。"""
+    return _is_shorthand_stub(sd, forbid_tags=True, max_len=200)
+
+
+def _extract_detail_preamble(detail):
+    """提取 detailed_description 中第一个 [Shot N] 之前的风格前言。"""
+    text = str(detail or "")
+    m = _SHOT_LINE_START_RE.search(text)
+    if not m:
+        return ""
+    return text[:m.start()].strip()
+
+
+def _sync_retention_shots(retention, detail):
+    """把继承过来的 retention_analysis 中 appears in [Shot ...] 同步为本段实际镜号。"""
+    shots = sorted({int(n) for n in _SHOT_NUM_RE.findall(str(detail or ""))})
+    if not shots:
+        return str(retention or "")
+    shot_list = ", ".join("[Shot %d]" % n for n in shots)
+    return re.sub(
+        r"appears\s+in\s+(?:\[\s*Shot\s*\d+\s*\]\s*,?\s*)+",
+        "appears in " + shot_list,
+        str(retention or ""),
+        flags=re.I,
+    )
+
+
 def parse_pack(text, language="auto", default_duration=MAX_NEW_SECONDS,
                auto_fix=True, gen_limit=None, fit_ceiling=False):
     """解析整个 PACK。
@@ -1746,6 +1804,10 @@ def parse_pack(text, language="auto", default_duration=MAX_NEW_SECONDS,
             code="no_segments", fatal=True)]
 
     segments = []
+    base_subject_defs = ""
+    base_retention = ""
+    base_music = ""
+    base_style_preamble = ""
     for index, item in enumerate(blocks):
         seg_id, dur_spec, seg_lang, seg_body = item[0], item[1], item[2], item[3]
         replay_in = item[4] if len(item) > 4 else None
@@ -1753,6 +1815,75 @@ def parse_pack(text, language="auto", default_duration=MAX_NEW_SECONDS,
         seg = _build_segment(seg_id, dur_spec, seg_lang or lang, seg_body,
                              default_duration, index == 0, replay_in=replay_in,
                              header_hard_cut=header_hard_cut)
+        fields = seg["fields"]
+        sd_raw = fields.get("subject_definitions") or ""
+        ret_raw = fields.get("retention_analysis") or ""
+        mus_raw = fields.get("non_diegetic_music") or ""
+        dd_raw = fields.get("detailed_description") or ""
+        dd_pre = _extract_detail_preamble(dd_raw)
+
+        # 记录首段有效基准（四类可跨段复用的字段）
+        if not base_subject_defs and sd_raw.strip() and not _is_subject_def_stub(sd_raw):
+            if _SUB_RE.search(sd_raw) or _PIC_RE.search(sd_raw):
+                base_subject_defs = sd_raw
+        if (not base_retention and ret_raw.strip()
+                and not _is_shorthand_stub(ret_raw, forbid_tags=True)
+                and _RETENTION_TOKEN_RE.search(ret_raw)
+                and (_SUB_RE.search(ret_raw) or _PIC_RE.search(ret_raw))):
+            base_retention = ret_raw
+        if (not base_music and mus_raw.strip()
+                and mus_raw.strip().upper() != "N/A"
+                and not _is_shorthand_stub(mus_raw, forbid_tags=False)):
+            base_music = mus_raw
+        if (not base_style_preamble and len(dd_pre) >= 80
+                and not _is_shorthand_stub(dd_pre, forbid_tags=True)):
+            base_style_preamble = dd_pre
+
+        expanded_fields = []
+        if index > 0:
+            if base_subject_defs and _is_subject_def_stub(sd_raw):
+                if auto_fix:
+                    fields["subject_definitions"] = base_subject_defs
+                    expanded_fields.append("subject_definitions")
+                else:
+                    seg["issues"].append(
+                        "subject_definitions 为省略占位符，未展开会导致本段丢失角色参考图"
+                    )
+            if base_retention and _is_shorthand_stub(ret_raw, forbid_tags=True):
+                if auto_fix:
+                    fields["retention_analysis"] = _sync_retention_shots(base_retention, dd_raw)
+                    expanded_fields.append("retention_analysis")
+                else:
+                    seg["issues"].append(
+                        "retention_analysis 为省略占位符，缺少官方保留标记"
+                    )
+            if base_music and _is_shorthand_stub(mus_raw, forbid_tags=False):
+                if auto_fix:
+                    fields["non_diegetic_music"] = base_music
+                    expanded_fields.append("non_diegetic_music")
+                else:
+                    seg["issues"].append(
+                        "non_diegetic_music 为省略占位符，与首段配乐口径不一致"
+                    )
+            if base_style_preamble and _is_shorthand_stub(dd_pre, forbid_tags=True):
+                m_shot = _SHOT_LINE_START_RE.search(dd_raw)
+                if m_shot:
+                    if auto_fix:
+                        fields["detailed_description"] = (
+                            base_style_preamble + "\n\n" + dd_raw[m_shot.start():].lstrip()
+                        )
+                        expanded_fields.append("detailed_description(STYLE段)")
+                    else:
+                        seg["issues"].append(
+                            "detailed_description 的 STYLE 前言为省略占位符，未展开会导致跨段风格漂移"
+                        )
+        if expanded_fields:
+            seg["pictures"] = _picture_slots(fields)
+            seg["subjects"] = sorted({
+                int(n) for n in _SUB_RE.findall(
+                    "\n".join(fields.get(name) or "" for name in FIELD_ORDER))
+            })
+            seg["shorthand_expanded"] = list(expanded_fields)
         # ★ 2026-12-13：本机上限内的自动贴合只在 normalize 路径开启，且必须
         #   **早于** auto_fix 与 validate —— 段末时间码延长/窗口判据读压后的 gen。
         #   整段式脚本段界就是镜内时间码，压时长 = 挪切点，这条路不碰（留 issue）。
@@ -1770,6 +1901,11 @@ def parse_pack(text, language="auto", default_duration=MAX_NEW_SECONDS,
         seg["issues"].extend(validate_segment(seg, is_last=index == len(blocks) - 1,
                                               music_hit=music_hit,
                                               gen_limit=gen_limit))
+        if expanded_fields:
+            seg.setdefault("fixes", []).append(
+                "已自动展开跨段省略占位符（%s），继承首段完整定义（SKILL §4 全链自含）"
+                % "、".join(expanded_fields)
+            )
         if fit_note:
             # _auto_fix 会重设 fixes（即便 auto_fix 关着也要有这条），所以在这之后加。
             seg.setdefault("fixes", []).append(fit_note)
@@ -4418,6 +4554,124 @@ _MUSIC_CONFLICT_RES = (
     (re.compile(r"\b1\.6[- ]seconds?\b|\b1\.6s\b|00:01\.600", re.I), "旧 1.6s 口径"),
 )
 
+# ---------------------------------------------------------------------------
+# 非末段「收尾淡黑 / 断流」防线（2026-12-25 V2 实测 5/5 接缝黑闪根因）
+# ---------------------------------------------------------------------------
+# 共享 non_diegetic_music 中的全片片尾指令（如 "and drops out for the last two
+# seconds while the image dims"）若原样复制到 S01..S05，H3 会在每一个非末段末尾
+# 主动淡黑并掐断音频（V2 实测 Y: 79->5.3 / 85->11.0 / 94->8.1，音轨跌至 -67~-82 dB）。
+# 下一段继承该黑尾作为 start_anchor，就在每道接缝造出 0.8s 黑坑 + 静音坑。
+# 仅对非末段（且非硬切）剥离/告警，末段保留完整片尾收尾。
+_NON_FINAL_TAIL_FADE_RES = (
+    (re.compile(r"\bdrops?\s+out\s+(?:for|in|over|during)\s+the\s+(?:last|final|closing)\b[^.;\n]*",
+                re.I), "段尾断流"),
+    (re.compile(r"\bwhile\s+the\s+(?:image|frame|screen|picture|shot)\s+"
+                r"(?:dims?|fades?|darkens?|goes?\s+dark)[^.;\n]*", re.I), "画面渐暗/淡黑"),
+    (re.compile(r"\b(?:image|frame|screen|picture|shot)\s+"
+                r"(?:softly\s+|slowly\s+|gradually\s+)?"
+                r"(?:dims?(?:\s+to\s+black)?|fades?\s+to\s+black|goes?\s+dark|darkens?\s+to\s+black)[^.;\n]*",
+                re.I), "画面渐暗/淡黑"),
+    (re.compile(r"\b(?:fades?|dims?)\s+to\s+black\b[^.;\n]*", re.I), "淡入黑屏"),
+    (re.compile(r"\bfades?\s+out\b[^.;\n]*(?:\b(?:last|final|closing|end)\b|$)",
+                re.I), "段尾淡出"),
+    (re.compile(r"(?:最后|结尾|末尾)[^。；\n]{0,12}(?:淡出|渐停|停止|静音|渐暗|变黑|淡黑)"),
+     "段尾淡出/渐暗"),
+    (re.compile(r"(?:画面|镜头|屏幕)[^。；\n]{0,12}(?:渐暗|变黑|淡黑|淡出黑屏)"),
+     "画面渐暗/淡黑"),
+)
+_NON_FINAL_TAIL_CLAUSE_RE = re.compile(
+    r"(?:,\s*(?:and|while|as|then)\s+|\s+(?:and|while|as|then)\s+|[,;，；]\s*)",
+    re.I,
+)
+
+
+def non_final_tail_fade_hits(text):
+    """返回文本中命中的非末段尾黑/断流标签列表（跳过 ``<d>...</d>`` 台词块）。"""
+    raw = str(text or "")
+    if not raw:
+        return []
+    plain = _DIALOG_RE.sub("", raw)
+    return [label for rx, label in _NON_FINAL_TAIL_FADE_RES if rx.search(plain)]
+
+
+def _strip_tail_fade_from_sentence(sentence):
+    """在单个非台词句内优先按连接词剥离命中子句，保留合法前半句。"""
+    hits = non_final_tail_fade_hits(sentence)
+    if not hits:
+        return sentence, []
+    lead_ws = sentence[:len(sentence) - len(sentence.lstrip())]
+    trail_ws = sentence[len(sentence.rstrip()):]
+    core = sentence.strip()
+    end_punct = core[-1] if core and core[-1] in ".!?。！？" else ""
+    body = core[:-1].rstrip() if end_punct else core
+    dropped = []
+    # 从命中起始位置向左寻找最近的连接词边界，只剥离致命子句。
+    earliest = None
+    hit_labels = []
+    for rx, label in _NON_FINAL_TAIL_FADE_RES:
+        m = rx.search(body)
+        if m:
+            hit_labels.append(label)
+            if earliest is None or m.start() < earliest:
+                earliest = m.start()
+    if earliest is not None:
+        prefix = body[:earliest]
+        cut_at = None
+        for cm in _NON_FINAL_TAIL_CLAUSE_RE.finditer(prefix):
+            if cm.end() <= earliest + 1:
+                cut_at = cm.start()
+        if cut_at is not None and prefix[:cut_at].strip(" ,;，；"):
+            kept = prefix[:cut_at].rstrip(" ,;，；")
+            # 把句内原本的 ", a, b" 修正为自然结尾（不留悬挂逗号）
+            dropped.append((body[cut_at:].strip(" ,;，；"), sorted(set(hit_labels))))
+            return lead_ws + kept + end_punct + trail_ws, dropped
+    dropped.append((core, sorted(set(hit_labels))))
+    return "", dropped
+
+
+def strip_non_final_tail_fades(text):
+    """剥离非末段的「收尾淡黑 / 段尾断流」指令，保留 ``<d>...</d>`` 台词与合法描述。
+
+    返回 ``(cleaned_text, [(被剥离片段, [标签...]), ...])``。无命中时原样返回（幂等）。
+    """
+    raw = str(text or "")
+    if not raw or not non_final_tail_fade_hits(raw):
+        return raw, []
+    out_lines = []
+    dropped = []
+    for line in raw.splitlines():
+        if not line.strip():
+            out_lines.append(line)
+            continue
+        if not non_final_tail_fade_hits(line):
+            out_lines.append(line)
+            continue
+        # 保护 <d>...</d> 台词块，只改非台词片段
+        parts = _DIALOG_SPLIT_RE.split(line)
+        new_parts = []
+        for part in parts:
+            if not part or part.startswith("<d>"):
+                new_parts.append(part)
+                continue
+            pieces = _SENT_SPLIT_RE.split(part)
+            kept = []
+            for idx in range(0, len(pieces), 2):
+                sent = pieces[idx]
+                sep = pieces[idx + 1] if idx + 1 < len(pieces) else ""
+                cleaned, item_dropped = _strip_tail_fade_from_sentence(sent)
+                if item_dropped:
+                    dropped.extend(item_dropped)
+                if cleaned:
+                    kept.append(cleaned + sep)
+            rebuilt = "".join(kept).rstrip()
+            rebuilt = re.sub(r"[ \t]{2,}", " ", rebuilt)
+            rebuilt = re.sub(r"[ \t]+([,.;:!?)\]])", r"\1", rebuilt)
+            new_parts.append(rebuilt)
+        line_out = "".join(new_parts).rstrip()
+        if line_out.strip():
+            out_lines.append(line_out)
+    return "\n".join(out_lines), dropped
+
 
 def music_field_conflicts(text):
     """这段配乐文本里命中了哪几条「与 duck-不停 口径互斥」的禁令（返回标签列表）。"""
@@ -5105,6 +5359,14 @@ def validate_segment(seg, is_last=False, music_hit=(), gen_limit=None):
                           "或者把台词起点提前到 %.3fs 之前"
                           % (tail_window, max(talk_codes), tail_start,
                              tail_start - (max(talk_codes) - tail_start)))
+        for fkey, flabel in (("non_diegetic_music", "配乐字段"),
+                             ("detailed_description", "镜头正文"),
+                             ("overall_soundscape", "声场字段")):
+            _fade_hits = non_final_tail_fade_hits(fields.get(fkey) or "")
+            if _fade_hits:
+                issues.append(
+                    "非末段 %s 含段尾淡黑/断流指令（%s）—— 会导致本段尾部变黑静音并在下一段接缝处出现黑闪与静音坑；"
+                    "请仅保留在末段" % (flabel, "、".join(_fade_hits)))
     return issues
 
 
@@ -5524,6 +5786,25 @@ def _auto_fix(seg, music_hit=(), music_style=None, is_last=False):
                          "消除模型在无指令空白里即兴发声的窗口）"
                          % (moved[0], moved[1]))
 
+    # 非末段剥离「收尾淡黑 / 段尾断流」指令（必须在配乐块处理前执行，
+    # 否则全片共享的片尾淡出句会被原样送进 S01..S_{n-1}，造成接缝黑闪与静音坑）。
+    if not is_last and not seg.get("hard_cut"):
+        for fkey, flabel in (("non_diegetic_music", "配乐字段"),
+                             ("detailed_description", "镜头正文"),
+                             ("overall_soundscape", "声场字段"),
+                             ("summary", "summary")):
+            raw = fields.get(fkey) or ""
+            if not isinstance(raw, str) or not raw:
+                continue
+            cleaned, fade_dropped = strip_non_final_tail_fades(raw)
+            if fade_dropped:
+                fields[fkey] = cleaned
+                labels = sorted({lbl for _s, hits in fade_dropped for lbl in hits})
+                fixed.append(
+                    "非末段 %s 已剥离收尾淡黑/断流指令 %d 处（%s）—— "
+                    "避免拼接处出现黑闪与静音坑，末段仍完整保留片尾收尾"
+                    % (flabel, len(fade_dropped), "、".join(labels)))
+
     # 配乐：命中判据就套 MUSIC block（规范 1.5 明确「不默认 N/A」）
     music_field = (fields.get("non_diegetic_music") or "").strip()
     if music_hit:
@@ -5822,9 +6103,11 @@ def validate_chain(segments):
         if value and "N/A" not in value.upper():
             music_blocks.append((seg["id"], value))
     if len(music_blocks) >= 2:
+        # 仅忽略末段独有的收尾淡黑/断流子句差异，风格/乐器/duck 口径变更仍照常报不一致。
         base_id, base = music_blocks[0]
+        base_norm = strip_non_final_tail_fades(base)[0].strip()
         for seg_id, value in music_blocks[1:]:
-            if value != base:
+            if strip_non_final_tail_fades(value)[0].strip() != base_norm:
                 issues.append("%s 与 %s 的 MUSIC block 不一致（规范要求全片口径一致）"
                               % (base_id, seg_id))
                 break
@@ -5938,9 +6221,12 @@ def to_shots_json(segments, session_name="", script_name="", include_task=True):
             #   水印人声），**当天撤回** —— 触发它的 QC 结论查出是切窗越界 + 解码器先验，
             #   成片里那处命中实测 −36 ~ −65 LUFS（听不见）。理由与数字见本文件
             #   ``_RETIRED_VOICE_WATERMARK_BAN_EN`` 上方；段尾仍只挂 SUBTITLE_BAN_EN 一句。
-            "shot": _inject_dialogue_speech_verb(
-                _inject_dialogue_no_text(segment_prompt(seg["fields"]))
-            ) + "\n" + SUBTITLE_BAN_EN,
+            "shot": (lambda _body: _body if _body.endswith(SUBTITLE_BAN_EN)
+                     else _body + "\n" + SUBTITLE_BAN_EN)(
+                _inject_dialogue_speech_verb(
+                    _inject_dialogue_no_text(segment_prompt(seg["fields"]))
+                ).rstrip()
+            ),
             "duration": round(float(seg["new_seconds"]), 3),
         }
         # ★ 2026-12-13：段标题里作者写的那个新增秒数（网格吸附**之前**）。下游只读

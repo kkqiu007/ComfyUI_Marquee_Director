@@ -429,14 +429,22 @@ def _loras_cached(ttl: float = 10.0) -> dict:
     with _preview_lock:
         hit = store.get("v")
         if hit is not None and (now - hit[0]) < ttl:
-            # 与 _input_images_cached 同一口径：**返回副本**。直接把缓存里那个 dict
-            # 交出去，任何调用方改一下（补个字段、排序）就污染了 TTL 内的所有请求。
-            return json.loads(json.dumps(hit[1]))
+            # 与 _input_images_cached 同一口径：**返回副本**，避免调用方污染 TTL 缓存。
+            cached = hit[1]
+            return {
+                "ok": bool(cached.get("ok", True)),
+                "loras": list(cached.get("loras") or ()),
+                "suggested": list(cached.get("suggested") or ()),
+            }
     names = _lora_list()
     payload = {"ok": True, "loras": names, "suggested": _h3_lora_suggest(names)}
     with _preview_lock:
         store["v"] = (now, payload)
-    return json.loads(json.dumps(payload))
+    return {
+        "ok": True,
+        "loras": list(payload["loras"]),
+        "suggested": list(payload["suggested"]),
+    }
 
 
 _lora_cache = {}
@@ -1270,7 +1278,7 @@ def register() -> bool:
     async def h3_loras(request):
         """LoRA 下拉数据源。面板不调用（外部署名 / curl 用），数据源不变。"""
         try:
-            return web.json_response(_loras_cached())
+            return web.json_response(await asyncio.to_thread(_loras_cached))
         except Exception as exc:                              # pragma: no cover
             return web.json_response({"ok": False, "error": str(exc),
                                       "loras": []}, status=500)
@@ -1279,7 +1287,8 @@ def register() -> bool:
     async def h3_input_images(request):
         """input 目录图片列表。面板不调用（早期「选已有」按钮已移除）。"""
         try:
-            return web.json_response({"ok": True, "images": _input_images_cached()})
+            return web.json_response(
+                {"ok": True, "images": await asyncio.to_thread(_input_images_cached)})
         except Exception as exc:                              # pragma: no cover
             return web.json_response({"ok": False, "error": str(exc),
                                       "images": []}, status=500)
@@ -1293,10 +1302,10 @@ def register() -> bool:
         (731/732/...) 与 ref_image_N 的逻辑编号不一致，又没有直观的展示层。
         以前每次都得手动 curl /queue 然后写 Python 反查；这个端点把这件事固化下来。
 
-        数据源（按新鲜度顺序，能找到几条就返回几条）：
-            1. /queue 的 queue_running（含正在跑的完整 prompt）
-            2. /queue 的 queue_pending（排队的）
-            3. /history 最近 10 条（完成的）
+        数据源（按新鲜度顺序，直接读取进程内 PromptServer.instance.prompt_queue）：
+            1. prompt_queue.get_current_queue_volatile() 的 queue_running
+            2. prompt_queue.get_current_queue_volatile() 的 queue_pending
+            3. prompt_queue.get_history(max_items=max_history)
 
         可选 query：
             node_id=700       只看这一个 H3Director 节点（其它 class_type 也认）
@@ -1328,11 +1337,6 @@ def register() -> bool:
               hint: "..."
             }
         """
-        import aiohttp                                   # noqa: F401  用现成 import
-        # v20 自查 P1：原来这里用相对 URL "/queue" 请求自己，aiohttp 直接抛
-        # "URL is missing scheme"，except 吞掉后 queue 永远为空 —— 面板在
-        # 运行期的参考图溯源永远失效。用当前请求的 origin 拼绝对 URL。
-        origin = str(request.url.with_path("/").with_query("")).rstrip("/")
         node_filter = (request.query.get("node_id") or "").strip()
         session_filter = (request.query.get("session") or "").strip()
         try:
@@ -1351,7 +1355,9 @@ def register() -> bool:
             link_kind = "unknown"
             if isinstance(link, list) and link:
                 upstream_node = str(link[0])
-                upstream = prompt_dict.get(link[0], {}) if isinstance(prompt_dict, dict) else {}
+                upstream = (prompt_dict.get(upstream_node)
+                            or prompt_dict.get(link[0])
+                            or {}) if isinstance(prompt_dict, dict) else {}
                 upstream_class = upstream.get("class_type") if isinstance(upstream, dict) else None
                 up_inp = upstream.get("inputs", {}) if isinstance(upstream, dict) else {}
                 # LoadImage / LoadImageMask 系列的常见输入键
@@ -1370,68 +1376,47 @@ def register() -> bool:
             return {"upstream_node": upstream_node, "upstream_class": upstream_class,
                     "filename": filename, "link_kind": link_kind}
 
-        async def _fetch(session, url):
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as r:
-                return await r.json(content_type=None)
+        def _collect(source_name, prompt_id, prompt_dict):
+            if not isinstance(prompt_dict, dict):
+                return
+            for nid, node in prompt_dict.items():
+                ct = node.get("class_type") if isinstance(node, dict) else None
+                if ct != "H3Director":
+                    continue
+                if node_filter and str(nid) != node_filter:
+                    continue
+                ins = node.get("inputs", {}) if isinstance(node, dict) else {}
+                session_name = str(ins.get("session_name") or "")
+                if session_filter and session_filter not in session_name:
+                    continue
+                refs = {}
+                for k, v in ins.items():
+                    if "ref_images.ref_image_" in k:
+                        refs[k.replace("ref_images.", "")] = _ref_for(prompt_dict, v)
+                entries.append({"source": source_name, "prompt_id": prompt_id,
+                                "node_id": str(nid), "class_type": ct,
+                                "session_name": session_name, "refs": refs})
 
         entries = []
         try:
-            async with aiohttp.ClientSession() as session:
-                # 1) queue
-                try:
-                    qd = await _fetch(session, origin + "/queue")
-                except Exception as e:
-                    qd = {}
-                for src_key in ("queue_running", "queue_pending"):
-                    for item in (qd.get(src_key) or []):
-                        if not isinstance(item, list) or len(item) < 3:
-                            continue
-                        prompt_dict = item[2]
-                        if not isinstance(prompt_dict, dict):
-                            continue
-                        for nid, node in prompt_dict.items():
-                            ct = node.get("class_type") if isinstance(node, dict) else None
-                            if ct != "H3Director":
-                                continue
-                            if node_filter and str(nid) != node_filter:
-                                continue
-                            ins = node.get("inputs", {}) if isinstance(node, dict) else {}
-                            session_name = str(ins.get("session_name") or "")
-                            if session_filter and session_filter not in session_name:
-                                continue
-                            refs = {}
-                            for k, v in ins.items():
-                                if "ref_images.ref_image_" in k:
-                                    refs[k.replace("ref_images.", "")] = _ref_for(prompt_dict, v)
-                            entries.append({"source": src_key, "prompt_id": item[1] if len(item) > 1 else None,
-                                            "node_id": str(nid), "class_type": ct,
-                                            "session_name": session_name, "refs": refs})
-                # 2) history（最多 max_history 条）
-                try:
-                    hd = await _fetch(session, f"{origin}/history?max_items={max_history}")
-                except Exception as e:
-                    hd = {}
-                for hid, h in list((hd or {}).items())[:max_history]:
-                    prompt_dict = h.get("prompt", [None, None, {}])[2]
-                    if not isinstance(prompt_dict, dict):
+            from server import PromptServer
+            srv = PromptServer.instance
+            queue = getattr(srv, "prompt_queue", None)
+            if queue is None:
+                return web.json_response({"ok": False, "error": "队列不可用", "entries": []}, status=503)
+            running, pending = queue.get_current_queue_volatile()
+            for src_key, items in (("queue_running", running), ("queue_pending", pending)):
+                for item in (items or []):
+                    if not isinstance(item, (list, tuple)) or len(item) < 3:
                         continue
-                    for nid, node in prompt_dict.items():
-                        ct = node.get("class_type") if isinstance(node, dict) else None
-                        if ct != "H3Director":
-                            continue
-                        if node_filter and str(nid) != node_filter:
-                            continue
-                        ins = node.get("inputs", {}) if isinstance(node, dict) else {}
-                        session_name = str(ins.get("session_name") or "")
-                        if session_filter and session_filter not in session_name:
-                            continue
-                        refs = {}
-                        for k, v in ins.items():
-                            if "ref_images.ref_image_" in k:
-                                refs[k.replace("ref_images.", "")] = _ref_for(prompt_dict, v)
-                        entries.append({"source": "history", "prompt_id": hid,
-                                        "node_id": str(nid), "class_type": ct,
-                                        "session_name": session_name, "refs": refs})
+                    _collect(src_key, item[1] if len(item) > 1 else None, item[2])
+            history = queue.get_history(max_items=max_history) or {}
+            for hid, h in list(history.items())[:max_history]:
+                prompt_tuple = (h or {}).get("prompt")
+                prompt_dict = (prompt_tuple[2]
+                               if isinstance(prompt_tuple, (list, tuple)) and len(prompt_tuple) > 2
+                               else {})
+                _collect("history", hid, prompt_dict)
         except Exception as exc:                          # pragma: no cover
             return web.json_response({"ok": False, "error": str(exc), "entries": []}, status=500)
 
@@ -1712,14 +1697,14 @@ def register() -> bool:
         try:
             with path.open("rb") as fh:
                 while True:
-                    chunk = fh.read(pack_mod.ZIP_STREAM_CHUNK)
+                    chunk = await asyncio.to_thread(fh.read, pack_mod.ZIP_STREAM_CHUNK)
                     if not chunk:
                         break
                     await resp.write(chunk)
             await resp.write_eof()
             return resp
         finally:
-            pack_mod.purge_exports(keep=name)
+            await asyncio.to_thread(pack_mod.purge_exports, keep=name)
 
     @routes.post("/h3/pack_import")
     async def h3_pack_import(request):
@@ -1746,17 +1731,26 @@ def register() -> bool:
 
         staging = None
         try:
+            max_bytes = int(pack_mod.MAX_UPLOAD_BYTES)
             async for part in reader:
                 if part.name != "file":
                     continue
                 staging = pack_mod._export_root() / ("up_%d%s" % (
                     int(time.time() * 1000), pack_mod.PACK_SUFFIX))
+                total_bytes = 0
                 with staging.open("wb") as out:
                     while True:
                         chunk = await part.read_chunk(1024 * 1024)
                         if not chunk:
                             break
-                        out.write(chunk)
+                        total_bytes += len(chunk)
+                        if total_bytes > max_bytes:
+                            return web.json_response(
+                                {"ok": False,
+                                 "error": "上传包超出上限（最大 %d MB）。"
+                                          % (max_bytes // (1024 * 1024))},
+                                status=413)
+                        await asyncio.to_thread(out.write, chunk)
                 break
             if staging is None or not staging.is_file():
                 return web.json_response(
