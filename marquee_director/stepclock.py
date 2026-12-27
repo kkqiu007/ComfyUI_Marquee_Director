@@ -117,9 +117,9 @@ class StepClockState(object):
     """一次 ``sample()`` 一份：与本包 TeaCache 的 state 同一个契约。"""
 
     __slots__ = ("label", "steps", "secs", "t_open", "warned", "total",
-                 "tokens", "advised", "debugged")
+                 "tokens", "advised", "debugged", "include_tail")
 
-    def __init__(self, label: str, total: int = 0) -> None:
+    def __init__(self, label: str, total: int = 0, include_tail: bool = True) -> None:
         self.label = label
         self.steps = 0            # 已经观测到的调用数
         self.secs = []            # 每次调用的墙钟秒
@@ -129,6 +129,7 @@ class StepClockState(object):
         self.tokens = 0           # 本段真实视频 token（从 latent 形状量出来，不是估的）
         self.advised = False      # 成本建议一行只在第一个闭合步之后说一次
         self.debugged = False     # MARQUEE_COST_DEBUG 的张量形状行，一次渲染只打一遍
+        self.include_tail = bool(include_tail)
 
 
 def _steps(settings) -> int:
@@ -191,7 +192,7 @@ def _residency():
         return "本进程内存读数没量到"
 
 
-def note(state: Optional[StepClockState]) -> str:
+def note(state: Optional[StepClockState], record_session: bool = True) -> str:
     """段末一行小结（永远出声，让用户知道"这一段到底是几步、几步多久"）。
 
     ★ 尾巴上挂 costmodel 的档位读数，是为了让"这一段的秒数"和"这一段的 token 档"
@@ -202,7 +203,8 @@ def note(state: Optional[StepClockState]) -> str:
         return ""
     vals = sorted(state.secs)
     mid = vals[len(vals) // 2]
-    note_measurement(state.tokens, mid, state.label, len(state.secs))
+    if record_session:
+        note_measurement(state.tokens, mid, state.label, len(state.secs))
     line = ("步时 %s：%d 次去噪调用，最快 %.1f 秒、中位 %.1f 秒、最慢 %.1f 秒，累计 %.1f 分钟"
             % (state.label, len(state.secs), vals[0], mid, vals[-1], sum(state.secs) / 60.0))
     if state.tokens:
@@ -220,9 +222,13 @@ def note(state: Optional[StepClockState]) -> str:
                 #   括号里写着"该档实测段平均 39 秒/步"。
                 _anchor = _cm.per_step_seconds(state.tokens)
                 if _anchor > 0 and mid >= _anchor * _cm.REGIME_DRIFT_MULT:
+                    tail_note = ("从现在起按本段实测算账"
+                                 if record_session
+                                 else "（本阶段不写入全局锚点账）")
+                    sep = "，" if record_session else ""
                     line += ("；本段实测比该档锚点贵 %.1f 倍（%.1f vs %.0f 秒/步）——"
-                             "锚点是别的日子在这台机器上量的，从现在起按本段实测算账"
-                             % (mid / _anchor, mid, _anchor))
+                             "锚点是别的日子在这台机器上量的%s%s"
+                             % (mid / _anchor, mid, _anchor, sep, tail_note))
         except Exception:
             pass
     return line
@@ -300,7 +306,7 @@ def observe(state: Optional[StepClockState], args: Any,
         from . import costmodel as _cm
         lines = []
         if state.tokens:
-            line = _cm.advice(state.tokens, state.total)
+            line = _cm.advice(state.tokens, state.total, include_tail=state.include_tail)
             if line:
                 lines.append("成本 %s：%s" % (state.label, line))
         if state.secs and not _cm.scale_doubtful(state.tokens):
@@ -317,7 +323,8 @@ def observe(state: Optional[StepClockState], args: Any,
 
 
 def wrap(model, settings=None, clock: Callable[[], float] = time.perf_counter,
-         label: str = "一采", emit: Optional[Callable[[str], None]] = None):
+         label: str = "一采", emit: Optional[Callable[[str], None]] = None,
+         include_tail: bool = True):
     """挂上步时钟。返回 ``(model, state)``；不启用时原样 ``(model, None)``。
 
     关掉它（``MARQUEE_STEP_CLOCK=0``）等于这个模块不存在：不 clone、不挂
@@ -332,7 +339,7 @@ def wrap(model, settings=None, clock: Callable[[], float] = time.perf_counter,
         pass
     if model is None or not hasattr(model, "clone"):
         return model, None
-    state = StepClockState(label, _steps(settings))
+    state = StepClockState(label, _steps(settings), include_tail=include_tail)
 
     def _clocked(apply_model: Any, args: Any):
         try:

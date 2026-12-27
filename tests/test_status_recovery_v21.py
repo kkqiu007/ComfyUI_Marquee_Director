@@ -184,6 +184,26 @@ def test_status_route():
         crashed = call_handler(handler, {"node_id": "700", "name": "s21"})
         check(crashed.get("state") == "error",
               "execution_error 必须仍然是 error，实际 %r" % crashed.get("state"))
+
+        # PromptQueue.get_history 按时间从旧到新返回尾部记录；最新成功记录必须
+        # 盖过更早被取消的记录（不能把已完成的任务仍显示为 interrupted）。
+        queue.history = {
+            "old-stop": {
+                "prompt": [None, None, prompt()],
+                "status": {"completed": False, "status_str": "error",
+                           "messages": [("execution_interrupted",
+                                         {"prompt_id": "old-stop"})]},
+            },
+            "new-done": {
+                "prompt": [None, None, prompt()],
+                "status": {"completed": True, "status_str": "success"},
+            },
+        }
+        latest = call_handler(handler, {"node_id": "700", "name": "s21"})
+        check(latest.get("active") is False
+              and latest.get("state") == "success"
+              and latest.get("prompt_id") == "new-done",
+              "最新成功记录应覆盖较早的中断记录，实际 %r" % latest)
     finally:
         routes._registered = original_registered
         if original_server is None:

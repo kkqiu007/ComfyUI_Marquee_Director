@@ -387,6 +387,7 @@ def find_replay_window(prev_tail, cur_head, tol=REPLAY_NCC, expect=None):
                     > REPLAY_MEAN_DIFF_VETO)
 
     fallback = 1.0
+    strict_candidates = []
     tolerant = 0
     for k in range(max_k, 1, -1):
         worst = float(ncc_min[k - 2])
@@ -394,15 +395,28 @@ def find_replay_window(prev_tail, cur_head, tol=REPLAY_NCC, expect=None):
             worst = 0.0
         fallback = min(fallback, worst)
         if worst >= float(tol):
-            # 逐帧全中：从大往小找到的第一个就是最长的真实复现窗口
-            return {"length": int(k), "error": float(worst), "aligned": True,
-                    "median_ncc": float(ncc_med[k - 2]), "tolerant": False}
+            strict_candidates.append((int(k), float(worst), float(ncc_med[k - 2])))
+            continue
         if not tolerant:
             if expect is not None and int(expect) != k:
                 continue
             if (float(ncc_med[k - 2]) >= float(tol)
                     and worst >= REPLAY_NCC_FLOOR):
                 tolerant = int(k)
+    if strict_candidates:
+        # 慢镜头下偏移 ±1..2 帧仍可能高于 tol（例如 k=41 有 0.966、真峰值 k=39 为 0.999）；
+        # 若见首个过线 k 即返回，会把真接缝挪错并误报 jump。先取最高 worst，仅在并列顶峰内择优。
+        best_worst = max(c[1] for c in strict_candidates)
+        top = [c for c in strict_candidates if c[1] >= best_worst - 1e-4]
+        chosen = top[0]
+        if expect is not None:
+            exp_k = int(expect)
+            for cand in top:
+                if cand[0] == exp_k:
+                    chosen = cand
+                    break
+        return {"length": chosen[0], "error": chosen[1], "aligned": True,
+                "median_ncc": chosen[2], "tolerant": False}
     if tolerant:
         return {"length": int(tolerant), "error": float(ncc_min[tolerant - 2]),
                 "aligned": True, "median_ncc": float(ncc_med[tolerant - 2]),

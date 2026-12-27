@@ -1,0 +1,2576 @@
+{
+  "id": "1ff96e35-130a-4503-b9c8-29a90d1022cf",
+  "revision": 0,
+  "last_node_id": 909,
+  "last_link_id": 47,
+  "nodes": [
+    {
+      "id": 2,
+      "type": "UNETLoader",
+      "pos": [
+        4454,
+        100
+      ],
+      "size": [
+        480,
+        140
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "UNETLoader",
+        "cnr_id": "comfy-core",
+        "ver": "0.34.0",
+        "models": [
+          {
+            "name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+            "directory": "diffusion_models"
+          }
+        ],
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "unet_name": true,
+            "weight_dtype": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            9
+          ]
+        }
+      ],
+      "title": "⑤-1A 快速档 INT8 底板",
+      "widgets_values": [
+        "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "default"
+      ],
+      "widgets_values_named": {
+        "unet_name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    {
+      "id": 3,
+      "type": "LoraLoaderModelOnly",
+      "pos": [
+        4454,
+        320
+      ],
+      "size": [
+        480,
+        140
+      ],
+      "flags": {},
+      "order": 16,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "LoraLoaderModelOnly",
+        "cnr_id": "comfy-core",
+        "ver": "0.34.0",
+        "models": [
+          {
+            "name": "dmad_minimax_h3_8step_full_critic_comfyui.safetensors",
+            "url": "https://huggingface.co/ZhengmingYu/DMAD/resolve/main/minimax_h3/dmad_minimax_h3_8step_full_critic_comfyui.safetensors",
+            "directory": "loras"
+          }
+        ],
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "lora_name": true,
+            "strength_model": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 9
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            10
+          ]
+        }
+      ],
+      "title": "⑤-2 DMAD 8step full_critic LoRA（1.0）",
+      "widgets_values": [
+        "dmad_minimax_h3_8step_full_critic_comfyui.safetensors",
+        1
+      ],
+      "widgets_values_named": {
+        "lora_name": "dmad_minimax_h3_8step_full_critic_comfyui.safetensors",
+        "strength_model": 1
+      }
+    },
+    {
+      "id": 4,
+      "type": "CLIPLoader",
+      "pos": [
+        5654,
+        100
+      ],
+      "size": [
+        480,
+        140
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "CLIPLoader",
+        "cnr_id": "comfy-core",
+        "ver": "0.34.0",
+        "models": [
+          {
+            "name": "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+            "directory": "text_encoders"
+          }
+        ],
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "clip_name": true,
+            "type": true,
+            "device": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            19
+          ]
+        }
+      ],
+      "title": "⑦-1 文本编码器 Qwen3-VL 32B w4w6int8",
+      "widgets_values": [
+        "qwen3vl_32b_minimax_h3_learned_compact_w4w6int8.safetensors",
+        "minimax",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "qwen3vl_32b_minimax_h3_learned_compact_w4w6int8.safetensors",
+        "type": "minimax",
+        "device": "default"
+      }
+    },
+    {
+      "id": 5,
+      "type": "VAELoader",
+      "pos": [
+        5654,
+        320
+      ],
+      "size": [
+        480,
+        140
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "VAELoader",
+        "cnr_id": "comfy-core",
+        "ver": "0.34.0",
+        "models": [
+          {
+            "name": "minimax_h3_video_vae_fp16.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_fp16.safetensors",
+            "directory": "vae"
+          }
+        ],
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "vae_name": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            20
+          ]
+        }
+      ],
+      "title": "⑦-2 视频 VAE",
+      "widgets_values": [
+        "minimax_h3_mt_video_vae_int8_convrot.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "minimax_h3_mt_video_vae_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 6,
+      "type": "VAELoader",
+      "pos": [
+        5654,
+        540
+      ],
+      "size": [
+        480,
+        140
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "VAELoader",
+        "cnr_id": "comfy-core",
+        "ver": "0.34.0",
+        "models": [
+          {
+            "name": "minimax_h3_audio_vae_fp32.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors",
+            "directory": "vae"
+          }
+        ],
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "vae_name": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            21
+          ]
+        }
+      ],
+      "title": "⑦-3 音频 VAE",
+      "widgets_values": [
+        "minimax_h3_audio_vae_fp32.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+      }
+    },
+    {
+      "id": 7,
+      "type": "KSamplerSelect",
+      "pos": [
+        5654,
+        760
+      ],
+      "size": [
+        480,
+        140
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "KSamplerSelect",
+        "cnr_id": "comfy-core",
+        "ver": "0.34.0",
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "sampler_name": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "SAMPLER",
+          "type": "SAMPLER",
+          "links": [
+            22
+          ]
+        }
+      ],
+      "title": "⑦-4a 采样器 res_multistep（质量档）",
+      "widgets_values": [
+        "res_multistep"
+      ],
+      "widgets_values_named": {
+        "sampler_name": "res_multistep"
+      }
+    },
+    {
+      "id": 8,
+      "type": "BasicScheduler",
+      "pos": [
+        5654,
+        1450
+      ],
+      "size": [
+        480,
+        170
+      ],
+      "flags": {},
+      "order": 26,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "BasicScheduler",
+        "cnr_id": "comfy-core",
+        "ver": "0.34.0",
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "scheduler": true,
+            "steps": true,
+            "denoise": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 45
+        }
+      ],
+      "outputs": [
+        {
+          "name": "SIGMAS",
+          "type": "SIGMAS",
+          "slot_index": 0,
+          "links": [
+            26
+          ]
+        }
+      ],
+      "title": "⑦-5a DMAD 8 步 simple 调度（快速档）",
+      "widgets_values": [
+        "simple",
+        8,
+        1
+      ],
+      "widgets_values_named": {
+        "scheduler": "simple",
+        "steps": 8,
+        "denoise": 1
+      }
+    },
+    {
+      "id": 9,
+      "type": "H3ChainSettings",
+      "pos": [
+        5654,
+        2460
+      ],
+      "size": [
+        480,
+        720
+      ],
+      "flags": {},
+      "order": 32,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "H3ChainSettings",
+        "h3_schema_version": 1
+      },
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 18
+        },
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 19
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 20
+        },
+        {
+          "name": "audio_vae",
+          "type": "VAE",
+          "link": 21
+        },
+        {
+          "name": "sampler",
+          "type": "SAMPLER",
+          "link": 25
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 29
+        },
+        {
+          "name": "width",
+          "type": "INT",
+          "widget": {
+            "name": "width"
+          },
+          "link": 30
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "widget": {
+            "name": "height"
+          },
+          "link": 31
+        }
+      ],
+      "outputs": [
+        {
+          "name": "settings",
+          "type": "H3_SETTINGS",
+          "links": [
+            32
+          ]
+        }
+      ],
+      "title": "⑦-7 H3 链路设置",
+      "widgets_values": [
+        800,
+        448,
+        307047,
+        "顶层套房_雨夜_紧凑张力版_v13",
+        "max",
+        "latent",
+        0,
+        0.1,
+        false,
+        "",
+        0,
+        0.8,
+        0,
+        0.7,
+        "cosine"
+      ],
+      "widgets_values_named": {
+        "width": 800,
+        "height": 448,
+        "chain_seed": 307047,
+        "session_name": "顶层套房_雨夜_紧凑张力版_v13",
+        "ref_image_size": "max",
+        "handoff_mode": "latent",
+        "drift_arrest": 0,
+        "seam_redraw": 0.1,
+        "seam_remask": false,
+        "script_name": "",
+        "teacache_thresh": 0,
+        "seam_release": 0.8,
+        "sigma_extra_steps": 0,
+        "sigma_refine_start": 0.7,
+        "sigma_refine_spacing": "cosine"
+      }
+    },
+    {
+      "id": 10,
+      "type": "ResolutionSelector",
+      "pos": [
+        5654,
+        2200
+      ],
+      "size": [
+        480,
+        180
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "ResolutionSelector",
+        "cnr_id": "comfy-core",
+        "ver": "0.34.0",
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "aspect_ratio": true,
+            "megapixels": true,
+            "multiple": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "width",
+          "type": "INT",
+          "links": [
+            30
+          ]
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "links": [
+            31
+          ]
+        }
+      ],
+      "title": "⑦-6 画布分辨率（0.35MP）",
+      "widgets_values": [
+        "16:9 (Widescreen)",
+        0.35,
+        32
+      ],
+      "widgets_values_named": {
+        "aspect_ratio": "16:9 (Widescreen)",
+        "megapixels": 0.35,
+        "multiple": 32
+      }
+    },
+    {
+      "id": 35,
+      "type": "ModelAttentionBackend",
+      "pos": [
+        5054,
+        540
+      ],
+      "size": [
+        480,
+        140
+      ],
+      "flags": {},
+      "order": 30,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "ModelAttentionBackend",
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "attention": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 16
+        }
+      ],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "links": [
+            17
+          ]
+        }
+      ],
+      "title": "⑥-3 注意力后端",
+      "widgets_values": [
+        "comfy kitchen attention"
+      ],
+      "widgets_values_named": {
+        "attention": "comfy kitchen attention"
+      }
+    },
+    {
+      "id": 38,
+      "type": "LazySwitch",
+      "pos": [
+        4454,
+        760
+      ],
+      "size": [
+        480,
+        170
+      ],
+      "flags": {},
+      "order": 22,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "LazySwitch",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [
+        {
+          "name": "switch",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "switch"
+          },
+          "link": 12
+        },
+        {
+          "name": "on_false",
+          "type": "*",
+          "link": 11
+        },
+        {
+          "name": "on_true",
+          "type": "*",
+          "link": 44
+        }
+      ],
+      "outputs": [
+        {
+          "name": "*",
+          "type": "*",
+          "links": [
+            13,
+            14,
+            45
+          ]
+        }
+      ],
+      "title": "⑤-3 档位模型开关",
+      "widgets_values": [
+        true
+      ],
+      "widgets_values_named": {
+        "switch": true
+      }
+    },
+    {
+      "id": 40,
+      "type": "BOOLConstant",
+      "pos": [
+        4454,
+        1010
+      ],
+      "size": [
+        480,
+        140
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "BOOLConstant",
+        "cnr_id": "ComfyUI-KJNodes",
+        "ver": "unknown",
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "value": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "value",
+          "type": "BOOLEAN",
+          "links": [
+            12,
+            24,
+            28
+          ]
+        }
+      ],
+      "title": "⑤-0 🎛 总档位开关（true=DMAD 8step / false=原质量档）",
+      "widgets_values": [
+        true
+      ],
+      "widgets_values_named": {
+        "value": true
+      }
+    },
+    {
+      "id": 41,
+      "type": "MiniMaxChunkFeedForward",
+      "pos": [
+        5054,
+        100
+      ],
+      "size": [
+        480,
+        140
+      ],
+      "flags": {},
+      "order": 24,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "MiniMaxChunkFeedForward",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        },
+        "cnr_id": "comfyui-kjnodes",
+        "ver": "1.5.0"
+      },
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 13
+        }
+      ],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "links": [
+            15
+          ]
+        }
+      ],
+      "title": "⑥-1 分块前馈",
+      "widgets_values": [
+        4,
+        2048
+      ],
+      "widgets_values_named": {
+        "chunks": 4,
+        "seq_threshold": 2048
+      }
+    },
+    {
+      "id": 42,
+      "type": "MiniMaxLowVRAMAttention",
+      "pos": [
+        5054,
+        320
+      ],
+      "size": [
+        480,
+        140
+      ],
+      "flags": {},
+      "order": 28,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "MiniMaxLowVRAMAttention",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        },
+        "cnr_id": "comfyui-kjnodes",
+        "ver": "1.5.0"
+      },
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 15
+        }
+      ],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "links": [
+            16
+          ]
+        }
+      ],
+      "title": "⑥-2 低显存注意力",
+      "widgets_values": [
+        4
+      ],
+      "widgets_values_named": {
+        "head_chunks": 4
+      }
+    },
+    {
+      "id": 43,
+      "type": "BasicScheduler",
+      "pos": [
+        5654,
+        1700
+      ],
+      "size": [
+        480,
+        170
+      ],
+      "flags": {},
+      "order": 25,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "BasicScheduler",
+        "cnr_id": "comfy-core",
+        "ver": "0.34.0",
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "scheduler": true,
+            "steps": true,
+            "denoise": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 14
+        }
+      ],
+      "outputs": [
+        {
+          "name": "SIGMAS",
+          "type": "SIGMAS",
+          "links": [
+            27
+          ]
+        }
+      ],
+      "title": "⑦-5b 8 步调度（质量档）",
+      "widgets_values": [
+        "simple",
+        8,
+        1
+      ],
+      "widgets_values_named": {
+        "scheduler": "simple",
+        "steps": 8,
+        "denoise": 1
+      }
+    },
+    {
+      "id": 44,
+      "type": "LazySwitch",
+      "pos": [
+        5654,
+        1950
+      ],
+      "size": [
+        480,
+        170
+      ],
+      "flags": {},
+      "order": 29,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "LazySwitch",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [
+        {
+          "name": "switch",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "switch"
+          },
+          "link": 28
+        },
+        {
+          "name": "on_false",
+          "type": "*",
+          "link": 27
+        },
+        {
+          "name": "on_true",
+          "type": "*",
+          "link": 26
+        }
+      ],
+      "outputs": [
+        {
+          "name": "*",
+          "type": "*",
+          "links": [
+            29
+          ]
+        }
+      ],
+      "title": "⑦-5c 调度档位开关（两档均 simple 8 步）",
+      "widgets_values": [
+        true
+      ],
+      "widgets_values_named": {
+        "switch": true
+      }
+    },
+    {
+      "id": 59,
+      "type": "BlockSparseAttention",
+      "pos": [
+        5054,
+        760
+      ],
+      "size": [
+        480,
+        250
+      ],
+      "flags": {},
+      "order": 31,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "BlockSparseAttention",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 17
+        }
+      ],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "links": [
+            18
+          ]
+        }
+      ],
+      "title": "⑥-4 稀疏注意力（SelfLift 高分 Spark-Attn 25% · 低分自动 Dense）",
+      "widgets_values": [
+        "spark-attn",
+        25.0,
+        0.0,
+        1.0,
+        "",
+        36000,
+        0,
+        "exact_kv_and_rows",
+        true
+      ],
+      "widgets_values_named": {
+        "selection": "spark-attn",
+        "selection.keep_percent": 25.0,
+        "start_percent": 0.0,
+        "end_percent": 1.0,
+        "dense_blocks": "",
+        "min_tokens": 36000,
+        "extra_tokens": 0,
+        "sink_conditioning": "exact_kv_and_rows",
+        "verbose": true
+      }
+    },
+    {
+      "id": 361,
+      "type": "PrimitiveStringMultiline",
+      "pos": [
+        0,
+        100
+      ],
+      "size": [
+        820,
+        560
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "PrimitiveStringMultiline",
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "value": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            1,
+            3
+          ]
+        }
+      ],
+      "title": "①-1 剧本 PACK（唯一剧本输入）",
+      "widgets_values": [
+        "==========================================================\nMiniMax H3 SHOT PROMPT PACK / H3 分镜提示词包\nProject / 项目         : 顶层套房·雨夜（紧凑张力版）\nMode / 模式            : Ref2VA (full reference)\nTotal duration / 总时长 : 00:39.9 (sum of new content; 1.625s replay per join is overlap, not counted)\nSegments / 段数        : 4  (continuous 1.625s handoff)\nAspect / 画幅          : 16:9 / 2K / 24fps\nMusic / 配乐           : Per MUSIC block\nVersion / 版本         : v3\nDate / 日期            : 2026-12-25\n==========================================================\n\n==========================================================\nENGLISH VERSION / 英文版（本文件唯一语言版本）\n==========================================================\n\n########## S01 / 10.1s / EN ##########\nsubject_definitions:\n<Subject 1> is the woman in <Picture 1>, an adult woman in her early thirties (S1, the one standing by the rain window); preserve <Subject 1>'s identity, face, and warm, low, unhurried speaking voice exactly as <Picture 1>. <Subject 1>'s appearance and single garment are exactly those of <Picture 1> in every shot of every segment, the same woman in the same white dress throughout the whole film, with only one strap resting lightly off one shoulder as the evening softens.\n<Subject 2> is the woman in <Picture 2>, an adult woman in her early thirties (S2, the one stepping closer from the suite interior); preserve <Subject 2>'s identity, face, and low, warm, slightly husky speaking voice exactly as <Picture 2>. <Subject 2>'s appearance and single garment are exactly those of <Picture 2> in every shot of every segment, the same woman in the same caramel-orange suit throughout the whole film, with the sleeves casually pushed slightly up the forearms.\n<Subject 3> is the top-floor hotel suite shown in <Picture 3>; it is the environment and set reference for the whole film, showing only the room, the bed with its dark silk sheets, the floor lamp and the warm bedside lamp, the tea table with its half glass of wine and nearly burnt-out candle, and the tall rain window with blurred city lights beyond it; never assigned a speaker number, silent environment only; no speaker number is assigned, never speaks, no dialogue.\n<Picture 1> is the character reference for <Subject 1> only and <Picture 2> is the character reference for <Subject 2> only; each portrait binds strictly to its own body in every shot. <Picture 3> is the scene reference for <Subject 3>, locking the room layout and practical light placement only.\n\nsummary:\n[reference generation] Late at night in a rain-swept top-floor suite. <Subject 1> stands at the tall window adjusting a slipped dress strap and lightly teases that the brief visit has lasted until the rain grew heavy; <Subject 2> steps close from the right, answers warmly, and settles a lingering kiss along <Subject 1>'s neck behind the ear. Window stays at frame-left and bed at frame-right.\nThis is the opening segment with no preceding take to replay; generated duration 10.125 seconds.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, face, hair ornament, earrings, and the white dress of <Picture 1> retained exactly across every shot.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, face, short hair, and the caramel-orange suit of <Picture 2> retained exactly across every shot.\n<Subject 3> (scene reference): fully_preserved - the suite layout, bed, lamps, tea table, glass, candle, and rain window stay consistent throughout; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3> (scene reference): fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic adult romance short film set on a rainy night in a top-floor hotel suite, warm low-key practical lighting, 2K, 16:9, 24 fps, two adult women sharing mutual affection with unhurried elegance. Camera grammar weaves three lenses seamlessly: an intimate 85 mm lens with slight handheld breathing and shallow depth of field isolating eyes, hands, and necklines; a warm 35 mm lens framing both figures whole inside the lit suite; and true eye-line POV inserts drawing the viewer into each beat. Cuts land on gentle movement clear of every spoken syllable, each shot carrying one restrained, deliberate move. Lighting: the floor lamp and bedside lamp cast golden amber key light inside the room, one candle trembles on the tea table, and the rain window washes cool blue-violet rim light along the far edges of hair and shoulders, while natural shadows carve one cheek of each face. The room, its furniture, its warm practical lamps and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, and those of <Subject 2> are kept exactly as <Picture 2> shows them. A steady 180-degree axis holds the rain window at frame-left and the bed at frame-right across every shot. Dialogue stays close, quiet, and clearly articulated beneath soft rain, giving a brief listening beat after each line before the next motion unfolds.\n[Shot 1] 00:00.000 The frame opens on rain beads clinging to the tall glass of <Subject 3>, distant city lights softened into cool blue-violet discs beyond the pane. The camera pushes in with small amplitude at slow speed past the drawn curtain edge into the amber suite, where <Subject 1> stands at frame-left with one hand resting at the slipped strap of the white dress while <Subject 2> approaches gently from the right in the caramel-orange suit, softly out of focus in the warm background.\n[Shot 2] At 00:02.050 a gentle cut lands on a slightly handheld 85 mm close shot framed from collarbone up with the wet glass shimmering behind <Subject 1>'s shoulder. <Subject 1> lowers the hand from the strap and glances toward frame-right with a calm, teasing half-smile as <Subject 2> arrives softly into the near right edge of the frame.\n<Subject 1> (S1) says: <d>[Chinese] 只坐一会儿，坐到雨都大了。</d> from 00:02.450 to 00:04.450, soft and lightly amused, eyes glistening beneath the warm key.\n[Shot 3] At 00:04.950 a cut glides into a close 35 mm two-shot drifting in a slow small arc behind <Subject 1>'s shoulder, holding both faces in one warm shallow plane with the bed glowing softly across frame-right. <Subject 2> settles both hands lightly at either side of <Subject 1>'s waist and leans close to <Subject 1>'s temple.\n<Subject 2> (S2) says: <d>[Chinese] 那就别算时间了，今晚我赔罪。</d> from 00:05.350 to 00:07.600, low, warm, and unhurried close to the ear.\nFrom 00:08.500 to 00:10.125 <Subject 1> tilts the chin softly upward, opening the line of the neck as eyes drift shut, and <Subject 2> presses a slow, tender kiss to the side of <Subject 1>'s neck just behind the ear while fingertips trace the soft line of the jaw beneath the steady amber lamp.\n\nKeep every person's skin tone exactly as their own reference picture shows it: the set's colour and the light grade the room, not the people.\n\noverall_soundscape:\nSteady soft rain tapping across tall window glass over a quiet distant city hum. Faint rustle of silk dress fabric and tailored suit wool, two soft footsteps on thick carpet, a tiny breath hitching softly by the window, and warm hushed breathing carrying evenly through the closing handoff beneath the gentle rain.\n\nnon_diegetic_music:\nLow-tempo late-night jazz-soul under the whole scene: brushed drums at 64 bpm, upright bass, a muted electric piano, sparse vibraphone and one wordless female voice humming in the far register. The level sits under the dialogue and thins to bass and brushes whenever a voice is close to the lens, lifting gently in the gaps between lines, keeping a steady warm low-level pulse cleanly through the closing handoff.\nA continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n########## S02 / 10.6s+1.6=12.2 / EN ##########\nsubject_definitions:\n<Subject 1> is the woman in <Picture 1>, an adult woman in her early thirties (S1, the one standing by the rain window); preserve <Subject 1>'s identity, face, and warm, low, unhurried speaking voice exactly as <Picture 1>. <Subject 1>'s appearance and single garment are exactly those of <Picture 1> in every shot of every segment, the same woman in the same white dress throughout the whole film, with only one strap resting lightly off one shoulder as the evening softens.\n<Subject 2> is the woman in <Picture 2>, an adult woman in her early thirties (S2, the one stepping closer from the suite interior); preserve <Subject 2>'s identity, face, and low, warm, slightly husky speaking voice exactly as <Picture 2>. <Subject 2>'s appearance and single garment are exactly those of <Picture 2> in every shot of every segment, the same woman in the same caramel-orange suit throughout the whole film, with the sleeves casually pushed slightly up the forearms.\n<Subject 3> is the top-floor hotel suite shown in <Picture 3>; it is the environment and set reference for the whole film, showing only the room, the bed with its dark silk sheets, the floor lamp and the warm bedside lamp, the tea table with its half glass of wine and nearly burnt-out candle, and the tall rain window with blurred city lights beyond it; never assigned a speaker number, silent environment only; no speaker number is assigned, never speaks, no dialogue.\n<Picture 1> is the character reference for <Subject 1> only and <Picture 2> is the character reference for <Subject 2> only; each portrait binds strictly to its own body in every shot. <Picture 3> is the scene reference for <Subject 3>, locking the room layout and practical light placement only.\n\nsummary:\n[video continuation + reference generation] Continuing smoothly beside the rain window in <Subject 3>, <Subject 1> turns gently into <Subject 2>'s arms and teases about the racing heartbeat. From <Subject 1>'s true eye-line POV, <Subject 2> answers with disarming honesty, then a smooth 35 mm lateral tracking shot follows both women from the wet glass straight to the bedside where they sit close with foreheads resting together.\nThis segment continues from the end of the preceding take. New duration 10.625 seconds, replaying 1.625 seconds at the top, generated duration 12.250 seconds.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, face, hair ornament, earrings, and the white dress of <Picture 1> retained exactly across every shot.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, face, short hair, and the caramel-orange suit of <Picture 2> retained exactly across every shot.\n<Subject 3> (scene reference): fully_preserved - the suite layout, bed, lamps, tea table, glass, candle, and rain window stay consistent throughout; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3> (scene reference): fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic adult romance short film set on a rainy night in a top-floor hotel suite, warm low-key practical lighting, 2K, 16:9, 24 fps, two adult women sharing mutual affection with unhurried elegance. Camera grammar weaves three lenses seamlessly: an intimate 85 mm lens with slight handheld breathing and shallow depth of field isolating eyes, hands, and necklines; a warm 35 mm lens framing both figures whole inside the lit suite; and true eye-line POV inserts drawing the viewer into each beat. Cuts land on gentle movement clear of every spoken syllable, each shot carrying one restrained, deliberate move. Lighting: the floor lamp and bedside lamp cast golden amber key light inside the room, one candle trembles on the tea table, and the rain window washes cool blue-violet rim light along the far edges of hair and shoulders, while natural shadows carve one cheek of each face. The room, its furniture, its warm practical lamps and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, and those of <Subject 2> are kept exactly as <Picture 2> shows them. A steady 180-degree axis holds the rain window at frame-left and the bed at frame-right across every shot. Dialogue stays close, quiet, and clearly articulated beneath soft rain, giving a brief listening beat after each line before the next motion unfolds.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.625 seconds of the preceding take and carries that motion straight through, so the join is invisible. Both figures hold the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continue out of it with fluid motion; no new action, no new spoken word and no new cut begins before the 1.625-second mark. After 00:01.625 <Subject 2> brushes one last soft kiss past the hollow below the ear as <Subject 1> turns smoothly within <Subject 2>'s embrace and rests a palm lightly over <Subject 2>'s heart.\n<Subject 1> (S1) says: <d>[Chinese] 口头赔罪不算数，心跳这么快？</d> from 00:02.850 to 00:05.250, warm and playful, brows lifting softly beneath amber light.\n[Shot 2] At 00:05.750 a soft cut enters a true eye-line POV shot from <Subject 1>'s gaze on an 85 mm handheld lens, pushing in with small amplitude at slow speed. <Subject 2>'s face fills the shallow frame with soft amber key across the room side and cool blue-violet rim light touching the far edge of hair, eyes shining with quiet frank affection, skin tone kept exactly as <Picture 2> shows it.\n<Subject 2> (S2) says: <d>[Chinese] 你靠这么近，谁能慢得下来。</d> from 00:06.250 to 00:08.600, low, steady, and deeply sincere.\n[Shot 3] At 00:09.000 a smooth cut widens into a continuous 35 mm lateral tracking shot gliding left-to-right across <Subject 3>, following <Subject 2> guiding <Subject 1> by the waist across three unhurried footsteps from the tall rain window past the candlelit tea table straight to the edge of the bed with its dark silk sheets.\nFrom 00:10.625 to 00:12.250 the two women ease down together at the bedside as the dark silk sheet dimples softly underneath them, <Subject 1>'s palms cupping <Subject 2>'s face while their foreheads come together in a breathless, luminous amber close hold.\n\nKeep every person's skin tone exactly as their own reference picture shows it: the set's colour and the light grade the room, not the people.\n\noverall_soundscape:\nSteady soft rain against the window blending gently across the room with the quiet hum of the city far below. Soft whisper of silk dress and suit wool as they turn and walk across thick carpet, a subtle wooden sigh from the bed frame, tiny flicker of candle flame on the tea table, and close warm breathing continuing evenly through the closing handoff.\n\nnon_diegetic_music:\nLow-tempo late-night jazz-soul under the whole scene: brushed drums at 64 bpm, upright bass, a muted electric piano, sparse vibraphone and one wordless female voice humming in the far register. The level sits under the dialogue and thins to bass and brushes whenever a voice is close to the lens, lifting gently in the gaps between lines, keeping a steady warm low-level pulse cleanly through the closing handoff.\nA continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n########## S03 / 10.6s+1.6=12.2 / EN ##########\nsubject_definitions:\n<Subject 1> is the woman in <Picture 1>, an adult woman in her early thirties (S1, the one standing by the rain window); preserve <Subject 1>'s identity, face, and warm, low, unhurried speaking voice exactly as <Picture 1>. <Subject 1>'s appearance and single garment are exactly those of <Picture 1> in every shot of every segment, the same woman in the same white dress throughout the whole film, with only one strap resting lightly off one shoulder as the evening softens.\n<Subject 2> is the woman in <Picture 2>, an adult woman in her early thirties (S2, the one stepping closer from the suite interior); preserve <Subject 2>'s identity, face, and low, warm, slightly husky speaking voice exactly as <Picture 2>. <Subject 2>'s appearance and single garment are exactly those of <Picture 2> in every shot of every segment, the same woman in the same caramel-orange suit throughout the whole film, with the sleeves casually pushed slightly up the forearms.\n<Subject 3> is the top-floor hotel suite shown in <Picture 3>; it is the environment and set reference for the whole film, showing only the room, the bed with its dark silk sheets, the floor lamp and the warm bedside lamp, the tea table with its half glass of wine and nearly burnt-out candle, and the tall rain window with blurred city lights beyond it; never assigned a speaker number, silent environment only; no speaker number is assigned, never speaks, no dialogue.\n<Picture 1> is the character reference for <Subject 1> only and <Picture 2> is the character reference for <Subject 2> only; each portrait binds strictly to its own body in every shot. <Picture 3> is the scene reference for <Subject 3>, locking the room layout and practical light placement only.\n\nsummary:\n[video continuation + reference generation] Continuing smoothly at the warm bedside of <Subject 3>, both women ease back onto the soft pillows. An 85 mm close insert captures their fingers interlacing across the dark silk sheet before tilting into <Subject 1>'s true POV as <Subject 2> kisses brow and cheek; <Subject 1> concedes softly, <Subject 2> asks whether she can stay, and the segment closes as <Subject 1> initiates a tender, unhurried kiss.\nThis segment continues from the end of the preceding take. New duration 10.625 seconds, replaying 1.625 seconds at the top, generated duration 12.250 seconds.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, face, hair ornament, earrings, and the white dress of <Picture 1> retained exactly across every shot.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, face, short hair, and the caramel-orange suit of <Picture 2> retained exactly across every shot.\n<Subject 3> (scene reference): fully_preserved - the suite layout, bed, lamps, tea table, glass, candle, and rain window stay consistent throughout; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3> (scene reference): fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic adult romance short film set on a rainy night in a top-floor hotel suite, warm low-key practical lighting, 2K, 16:9, 24 fps, two adult women sharing mutual affection with unhurried elegance. Camera grammar weaves three lenses seamlessly: an intimate 85 mm lens with slight handheld breathing and shallow depth of field isolating eyes, hands, and necklines; a warm 35 mm lens framing both figures whole inside the lit suite; and true eye-line POV inserts drawing the viewer into each beat. Cuts land on gentle movement clear of every spoken syllable, each shot carrying one restrained, deliberate move. Lighting: the floor lamp and bedside lamp cast golden amber key light inside the room, one candle trembles on the tea table, and the rain window washes cool blue-violet rim light along the far edges of hair and shoulders, while natural shadows carve one cheek of each face. The room, its furniture, its warm practical lamps and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, and those of <Subject 2> are kept exactly as <Picture 2> shows them. A steady 180-degree axis holds the rain window at frame-left and the bed at frame-right across every shot. Dialogue stays close, quiet, and clearly articulated beneath soft rain, giving a brief listening beat after each line before the next motion unfolds.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.625 seconds of the preceding take and carries that motion straight through, so the join is invisible. Both figures hold the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continue out of it with fluid motion; no new action, no new spoken word and no new cut begins before the 1.625-second mark. After 00:01.625 <Subject 2> guides <Subject 1> gently backward onto the soft pillows beside the amber bedside lamp, hair fanning gracefully across dark silk sheets as they lie side by side facing each other.\n[Shot 2] At 00:02.600 a gentle cut lands on an 85 mm close insert at the pillow edge where their fingers interlace tightly across the smooth dark silk sheet, then tilts smoothly up into <Subject 1>'s true POV as <Subject 2> presses a slow tender kiss to <Subject 1>'s brow and cheek.\n<Subject 1> (S1) says: <d>[Chinese] 这回，算你过关了。</d> from 00:03.250 to 00:05.100, soft and breathless with a gentle smile touching the eyes.\n[Shot 3] At 00:05.600 a cut settles into a serene 85 mm two-shot right beside the pillows, golden bedside light warming one cheek of each woman while cool blue rainlight rims the edges of hair and shoulders. <Subject 2> props lightly on one elbow, watching <Subject 1>'s expression with quiet hopeful tenderness.\n<Subject 2> (S2) says: <d>[Chinese] 过关了，今晚就不赶我走了？</d> from 00:06.100 to 00:08.500, low, teasing, and gently expectant.\nFrom 00:09.000 to 00:12.250 <Subject 1> lifts an open palm to cradle <Subject 2>'s cheek and draws <Subject 2> closer, initiating a slow, deep, tender kiss beside the warm bedside lamp while breathing settles warm and unhurried against the pillows, each skin tone kept exactly as its own reference picture shows it.\n\nKeep every person's skin tone exactly as their own reference picture shows it: the set's colour and the light grade the room, not the people.\n\noverall_soundscape:\nGentle steady rain brushing the tall window pane of the quiet suite. Soft hush of dark silk sheets shifting beneath shoulders and palms, delicate rustle of fabric settling on pillows, subtle crackle of the small candle wick, and warm quiet breathing staying close and even through the closing handoff.\n\nnon_diegetic_music:\nLow-tempo late-night jazz-soul under the whole scene: brushed drums at 64 bpm, upright bass, a muted electric piano, sparse vibraphone and one wordless female voice humming in the far register. The level sits under the dialogue and thins to bass and brushes whenever a voice is close to the lens, lifting gently in the gaps between lines, keeping a steady warm low-level pulse cleanly through the closing handoff.\nA continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n########## S04 / 8.5s+1.6=10.1 / EN ##########\nsubject_definitions:\n<Subject 1> is the woman in <Picture 1>, an adult woman in her early thirties (S1, the one standing by the rain window); preserve <Subject 1>'s identity, face, and warm, low, unhurried speaking voice exactly as <Picture 1>. <Subject 1>'s appearance and single garment are exactly those of <Picture 1> in every shot of every segment, the same woman in the same white dress throughout the whole film, with only one strap resting lightly off one shoulder as the evening softens.\n<Subject 2> is the woman in <Picture 2>, an adult woman in her early thirties (S2, the one stepping closer from the suite interior); preserve <Subject 2>'s identity, face, and low, warm, slightly husky speaking voice exactly as <Picture 2>. <Subject 2>'s appearance and single garment are exactly those of <Picture 2> in every shot of every segment, the same woman in the same caramel-orange suit throughout the whole film, with the sleeves casually pushed slightly up the forearms.\n<Subject 3> is the top-floor hotel suite shown in <Picture 3>; it is the environment and set reference for the whole film, showing only the room, the bed with its dark silk sheets, the floor lamp and the warm bedside lamp, the tea table with its half glass of wine and nearly burnt-out candle, and the tall rain window with blurred city lights beyond it; never assigned a speaker number, silent environment only; no speaker number is assigned, never speaks, no dialogue.\n<Picture 1> is the character reference for <Subject 1> only and <Picture 2> is the character reference for <Subject 2> only; each portrait binds strictly to its own body in every shot. <Picture 3> is the scene reference for <Subject 3>, locking the room layout and practical light placement only.\n\nsummary:\n[video continuation + reference generation] Continuing smoothly beside the pillows of <Subject 3>, <Subject 1> softly agrees to let <Subject 2> stay. A graceful wide 35 mm pull-back long take glides past the tea table candle and rain-streaked glass as <Subject 2> promises to remain through the night, and the warm suite light softens gently inward at the final close.\nThis segment continues from the end of the preceding take. New duration 8.5 seconds, replaying 1.625 seconds at the top, generated duration 10.125 seconds.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2]): fully_preserved - identity, face, hair ornament, earrings, and the white dress of <Picture 1> retained exactly across every shot.\n<Subject 2> (appears in [Shot 1], [Shot 2]): fully_preserved - identity, face, short hair, and the caramel-orange suit of <Picture 2> retained exactly across every shot.\n<Subject 3> (scene reference): fully_preserved - the suite layout, bed, lamps, tea table, glass, candle, and rain window stay consistent throughout; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3> (scene reference): fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic adult romance short film set on a rainy night in a top-floor hotel suite, warm low-key practical lighting, 2K, 16:9, 24 fps, two adult women sharing mutual affection with unhurried elegance. Camera grammar weaves three lenses seamlessly: an intimate 85 mm lens with slight handheld breathing and shallow depth of field isolating eyes, hands, and necklines; a warm 35 mm lens framing both figures whole inside the lit suite; and true eye-line POV inserts drawing the viewer into each beat. Cuts land on gentle movement clear of every spoken syllable, each shot carrying one restrained, deliberate move. Lighting: the floor lamp and bedside lamp cast golden amber key light inside the room, one candle trembles on the tea table, and the rain window washes cool blue-violet rim light along the far edges of hair and shoulders, while natural shadows carve one cheek of each face. The room, its furniture, its warm practical lamps and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, and those of <Subject 2> are kept exactly as <Picture 2> shows them. A steady 180-degree axis holds the rain window at frame-left and the bed at frame-right across every shot. Dialogue stays close, quiet, and clearly articulated beneath soft rain, giving a brief listening beat after each line before the next motion unfolds.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.625 seconds of the preceding take and carries that motion straight through, so the join is invisible. Both figures hold the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continue out of it with fluid motion; no new action, no new spoken word and no new cut begins before the 1.625-second mark. After 00:01.625 they part gently from the kiss, foreheads resting softly together as <Subject 1> smiles with quiet certainty.\n<Subject 1> (S1) says: <d>[Chinese] 不赶，今晚留下来。</d> from 00:02.050 to 00:03.850, quiet, tender, and completely sure.\n[Shot 2] At 00:04.400 a smooth cut opens out to a 35 mm wide composition, and the camera pulls back with small amplitude at slow speed across the full depth of <Subject 3> in one continuous graceful long take, revealing the half glass of wine, the flickering candle on the tea table, the dark silk bed where both women rest embraced, and the rain-beaded window framing glowing city bokeh at frame-left.\n<Subject 2> (S2) says: <d>[Chinese] 那说好了——今晚不走。</d> from 00:04.950 to 00:07.250, warm, serene, and completely calm inside the embrace.\nFrom 00:08.000 to 00:10.125 the warm practical light softly dims inward from the edges of the room, holding the two embracing silhouettes in glowing amber for one final moment until a single soft city light gleams on the wet glass.\n\nKeep every person's skin tone exactly as their own reference picture shows it: the set's colour and the light grade the room, not the people.\n\noverall_soundscape:\nSoft steady rain filling the quiet suite as the camera withdraws, blending into the gentle low city hum. Faint brush of dark silk sheets, a calm embrace settling against pillows, tiny steady candle flicker, and peaceful slowed breathing fading quietly beneath the rain.\n\nnon_diegetic_music:\nLow-tempo late-night jazz-soul under the whole scene: brushed drums at 64 bpm, upright bass, a muted electric piano, sparse vibraphone and one wordless female voice humming in the far register. The level sits under the dialogue and thins to bass and brushes whenever a voice is close to the lens, lifting gently in the gaps between lines, keeping a steady warm low-level pulse cleanly through the closing handoff, and drops out for the last two seconds while the image dims.\nA continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n==========================================================\nEND OF PACK / 文件结束\n==========================================================\n"
+      ],
+      "widgets_values_named": {
+        "value": "==========================================================\nMiniMax H3 SHOT PROMPT PACK / H3 分镜提示词包\nProject / 项目         : 顶层套房·雨夜（紧凑张力版）\nMode / 模式            : Ref2VA (full reference)\nTotal duration / 总时长 : 00:39.9 (sum of new content; 1.625s replay per join is overlap, not counted)\nSegments / 段数        : 4  (continuous 1.625s handoff)\nAspect / 画幅          : 16:9 / 2K / 24fps\nMusic / 配乐           : Per MUSIC block\nVersion / 版本         : v3\nDate / 日期            : 2026-12-25\n==========================================================\n\n==========================================================\nENGLISH VERSION / 英文版（本文件唯一语言版本）\n==========================================================\n\n########## S01 / 10.1s / EN ##########\nsubject_definitions:\n<Subject 1> is the woman in <Picture 1>, an adult woman in her early thirties (S1, the one standing by the rain window); preserve <Subject 1>'s identity, face, and warm, low, unhurried speaking voice exactly as <Picture 1>. <Subject 1>'s appearance and single garment are exactly those of <Picture 1> in every shot of every segment, the same woman in the same white dress throughout the whole film, with only one strap resting lightly off one shoulder as the evening softens.\n<Subject 2> is the woman in <Picture 2>, an adult woman in her early thirties (S2, the one stepping closer from the suite interior); preserve <Subject 2>'s identity, face, and low, warm, slightly husky speaking voice exactly as <Picture 2>. <Subject 2>'s appearance and single garment are exactly those of <Picture 2> in every shot of every segment, the same woman in the same caramel-orange suit throughout the whole film, with the sleeves casually pushed slightly up the forearms.\n<Subject 3> is the top-floor hotel suite shown in <Picture 3>; it is the environment and set reference for the whole film, showing only the room, the bed with its dark silk sheets, the floor lamp and the warm bedside lamp, the tea table with its half glass of wine and nearly burnt-out candle, and the tall rain window with blurred city lights beyond it; never assigned a speaker number, silent environment only; no speaker number is assigned, never speaks, no dialogue.\n<Picture 1> is the character reference for <Subject 1> only and <Picture 2> is the character reference for <Subject 2> only; each portrait binds strictly to its own body in every shot. <Picture 3> is the scene reference for <Subject 3>, locking the room layout and practical light placement only.\n\nsummary:\n[reference generation] Late at night in a rain-swept top-floor suite. <Subject 1> stands at the tall window adjusting a slipped dress strap and lightly teases that the brief visit has lasted until the rain grew heavy; <Subject 2> steps close from the right, answers warmly, and settles a lingering kiss along <Subject 1>'s neck behind the ear. Window stays at frame-left and bed at frame-right.\nThis is the opening segment with no preceding take to replay; generated duration 10.125 seconds.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, face, hair ornament, earrings, and the white dress of <Picture 1> retained exactly across every shot.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, face, short hair, and the caramel-orange suit of <Picture 2> retained exactly across every shot.\n<Subject 3> (scene reference): fully_preserved - the suite layout, bed, lamps, tea table, glass, candle, and rain window stay consistent throughout; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3> (scene reference): fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic adult romance short film set on a rainy night in a top-floor hotel suite, warm low-key practical lighting, 2K, 16:9, 24 fps, two adult women sharing mutual affection with unhurried elegance. Camera grammar weaves three lenses seamlessly: an intimate 85 mm lens with slight handheld breathing and shallow depth of field isolating eyes, hands, and necklines; a warm 35 mm lens framing both figures whole inside the lit suite; and true eye-line POV inserts drawing the viewer into each beat. Cuts land on gentle movement clear of every spoken syllable, each shot carrying one restrained, deliberate move. Lighting: the floor lamp and bedside lamp cast golden amber key light inside the room, one candle trembles on the tea table, and the rain window washes cool blue-violet rim light along the far edges of hair and shoulders, while natural shadows carve one cheek of each face. The room, its furniture, its warm practical lamps and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, and those of <Subject 2> are kept exactly as <Picture 2> shows them. A steady 180-degree axis holds the rain window at frame-left and the bed at frame-right across every shot. Dialogue stays close, quiet, and clearly articulated beneath soft rain, giving a brief listening beat after each line before the next motion unfolds.\n[Shot 1] 00:00.000 The frame opens on rain beads clinging to the tall glass of <Subject 3>, distant city lights softened into cool blue-violet discs beyond the pane. The camera pushes in with small amplitude at slow speed past the drawn curtain edge into the amber suite, where <Subject 1> stands at frame-left with one hand resting at the slipped strap of the white dress while <Subject 2> approaches gently from the right in the caramel-orange suit, softly out of focus in the warm background.\n[Shot 2] At 00:02.050 a gentle cut lands on a slightly handheld 85 mm close shot framed from collarbone up with the wet glass shimmering behind <Subject 1>'s shoulder. <Subject 1> lowers the hand from the strap and glances toward frame-right with a calm, teasing half-smile as <Subject 2> arrives softly into the near right edge of the frame.\n<Subject 1> (S1) says: <d>[Chinese] 只坐一会儿，坐到雨都大了。</d> from 00:02.450 to 00:04.450, soft and lightly amused, eyes glistening beneath the warm key.\n[Shot 3] At 00:04.950 a cut glides into a close 35 mm two-shot drifting in a slow small arc behind <Subject 1>'s shoulder, holding both faces in one warm shallow plane with the bed glowing softly across frame-right. <Subject 2> settles both hands lightly at either side of <Subject 1>'s waist and leans close to <Subject 1>'s temple.\n<Subject 2> (S2) says: <d>[Chinese] 那就别算时间了，今晚我赔罪。</d> from 00:05.350 to 00:07.600, low, warm, and unhurried close to the ear.\nFrom 00:08.500 to 00:10.125 <Subject 1> tilts the chin softly upward, opening the line of the neck as eyes drift shut, and <Subject 2> presses a slow, tender kiss to the side of <Subject 1>'s neck just behind the ear while fingertips trace the soft line of the jaw beneath the steady amber lamp.\n\nKeep every person's skin tone exactly as their own reference picture shows it: the set's colour and the light grade the room, not the people.\n\noverall_soundscape:\nSteady soft rain tapping across tall window glass over a quiet distant city hum. Faint rustle of silk dress fabric and tailored suit wool, two soft footsteps on thick carpet, a tiny breath hitching softly by the window, and warm hushed breathing carrying evenly through the closing handoff beneath the gentle rain.\n\nnon_diegetic_music:\nLow-tempo late-night jazz-soul under the whole scene: brushed drums at 64 bpm, upright bass, a muted electric piano, sparse vibraphone and one wordless female voice humming in the far register. The level sits under the dialogue and thins to bass and brushes whenever a voice is close to the lens, lifting gently in the gaps between lines, keeping a steady warm low-level pulse cleanly through the closing handoff.\nA continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n########## S02 / 10.6s+1.6=12.2 / EN ##########\nsubject_definitions:\n<Subject 1> is the woman in <Picture 1>, an adult woman in her early thirties (S1, the one standing by the rain window); preserve <Subject 1>'s identity, face, and warm, low, unhurried speaking voice exactly as <Picture 1>. <Subject 1>'s appearance and single garment are exactly those of <Picture 1> in every shot of every segment, the same woman in the same white dress throughout the whole film, with only one strap resting lightly off one shoulder as the evening softens.\n<Subject 2> is the woman in <Picture 2>, an adult woman in her early thirties (S2, the one stepping closer from the suite interior); preserve <Subject 2>'s identity, face, and low, warm, slightly husky speaking voice exactly as <Picture 2>. <Subject 2>'s appearance and single garment are exactly those of <Picture 2> in every shot of every segment, the same woman in the same caramel-orange suit throughout the whole film, with the sleeves casually pushed slightly up the forearms.\n<Subject 3> is the top-floor hotel suite shown in <Picture 3>; it is the environment and set reference for the whole film, showing only the room, the bed with its dark silk sheets, the floor lamp and the warm bedside lamp, the tea table with its half glass of wine and nearly burnt-out candle, and the tall rain window with blurred city lights beyond it; never assigned a speaker number, silent environment only; no speaker number is assigned, never speaks, no dialogue.\n<Picture 1> is the character reference for <Subject 1> only and <Picture 2> is the character reference for <Subject 2> only; each portrait binds strictly to its own body in every shot. <Picture 3> is the scene reference for <Subject 3>, locking the room layout and practical light placement only.\n\nsummary:\n[video continuation + reference generation] Continuing smoothly beside the rain window in <Subject 3>, <Subject 1> turns gently into <Subject 2>'s arms and teases about the racing heartbeat. From <Subject 1>'s true eye-line POV, <Subject 2> answers with disarming honesty, then a smooth 35 mm lateral tracking shot follows both women from the wet glass straight to the bedside where they sit close with foreheads resting together.\nThis segment continues from the end of the preceding take. New duration 10.625 seconds, replaying 1.625 seconds at the top, generated duration 12.250 seconds.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, face, hair ornament, earrings, and the white dress of <Picture 1> retained exactly across every shot.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, face, short hair, and the caramel-orange suit of <Picture 2> retained exactly across every shot.\n<Subject 3> (scene reference): fully_preserved - the suite layout, bed, lamps, tea table, glass, candle, and rain window stay consistent throughout; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3> (scene reference): fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic adult romance short film set on a rainy night in a top-floor hotel suite, warm low-key practical lighting, 2K, 16:9, 24 fps, two adult women sharing mutual affection with unhurried elegance. Camera grammar weaves three lenses seamlessly: an intimate 85 mm lens with slight handheld breathing and shallow depth of field isolating eyes, hands, and necklines; a warm 35 mm lens framing both figures whole inside the lit suite; and true eye-line POV inserts drawing the viewer into each beat. Cuts land on gentle movement clear of every spoken syllable, each shot carrying one restrained, deliberate move. Lighting: the floor lamp and bedside lamp cast golden amber key light inside the room, one candle trembles on the tea table, and the rain window washes cool blue-violet rim light along the far edges of hair and shoulders, while natural shadows carve one cheek of each face. The room, its furniture, its warm practical lamps and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, and those of <Subject 2> are kept exactly as <Picture 2> shows them. A steady 180-degree axis holds the rain window at frame-left and the bed at frame-right across every shot. Dialogue stays close, quiet, and clearly articulated beneath soft rain, giving a brief listening beat after each line before the next motion unfolds.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.625 seconds of the preceding take and carries that motion straight through, so the join is invisible. Both figures hold the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continue out of it with fluid motion; no new action, no new spoken word and no new cut begins before the 1.625-second mark. After 00:01.625 <Subject 2> brushes one last soft kiss past the hollow below the ear as <Subject 1> turns smoothly within <Subject 2>'s embrace and rests a palm lightly over <Subject 2>'s heart.\n<Subject 1> (S1) says: <d>[Chinese] 口头赔罪不算数，心跳这么快？</d> from 00:02.850 to 00:05.250, warm and playful, brows lifting softly beneath amber light.\n[Shot 2] At 00:05.750 a soft cut enters a true eye-line POV shot from <Subject 1>'s gaze on an 85 mm handheld lens, pushing in with small amplitude at slow speed. <Subject 2>'s face fills the shallow frame with soft amber key across the room side and cool blue-violet rim light touching the far edge of hair, eyes shining with quiet frank affection, skin tone kept exactly as <Picture 2> shows it.\n<Subject 2> (S2) says: <d>[Chinese] 你靠这么近，谁能慢得下来。</d> from 00:06.250 to 00:08.600, low, steady, and deeply sincere.\n[Shot 3] At 00:09.000 a smooth cut widens into a continuous 35 mm lateral tracking shot gliding left-to-right across <Subject 3>, following <Subject 2> guiding <Subject 1> by the waist across three unhurried footsteps from the tall rain window past the candlelit tea table straight to the edge of the bed with its dark silk sheets.\nFrom 00:10.625 to 00:12.250 the two women ease down together at the bedside as the dark silk sheet dimples softly underneath them, <Subject 1>'s palms cupping <Subject 2>'s face while their foreheads come together in a breathless, luminous amber close hold.\n\nKeep every person's skin tone exactly as their own reference picture shows it: the set's colour and the light grade the room, not the people.\n\noverall_soundscape:\nSteady soft rain against the window blending gently across the room with the quiet hum of the city far below. Soft whisper of silk dress and suit wool as they turn and walk across thick carpet, a subtle wooden sigh from the bed frame, tiny flicker of candle flame on the tea table, and close warm breathing continuing evenly through the closing handoff.\n\nnon_diegetic_music:\nLow-tempo late-night jazz-soul under the whole scene: brushed drums at 64 bpm, upright bass, a muted electric piano, sparse vibraphone and one wordless female voice humming in the far register. The level sits under the dialogue and thins to bass and brushes whenever a voice is close to the lens, lifting gently in the gaps between lines, keeping a steady warm low-level pulse cleanly through the closing handoff.\nA continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n########## S03 / 10.6s+1.6=12.2 / EN ##########\nsubject_definitions:\n<Subject 1> is the woman in <Picture 1>, an adult woman in her early thirties (S1, the one standing by the rain window); preserve <Subject 1>'s identity, face, and warm, low, unhurried speaking voice exactly as <Picture 1>. <Subject 1>'s appearance and single garment are exactly those of <Picture 1> in every shot of every segment, the same woman in the same white dress throughout the whole film, with only one strap resting lightly off one shoulder as the evening softens.\n<Subject 2> is the woman in <Picture 2>, an adult woman in her early thirties (S2, the one stepping closer from the suite interior); preserve <Subject 2>'s identity, face, and low, warm, slightly husky speaking voice exactly as <Picture 2>. <Subject 2>'s appearance and single garment are exactly those of <Picture 2> in every shot of every segment, the same woman in the same caramel-orange suit throughout the whole film, with the sleeves casually pushed slightly up the forearms.\n<Subject 3> is the top-floor hotel suite shown in <Picture 3>; it is the environment and set reference for the whole film, showing only the room, the bed with its dark silk sheets, the floor lamp and the warm bedside lamp, the tea table with its half glass of wine and nearly burnt-out candle, and the tall rain window with blurred city lights beyond it; never assigned a speaker number, silent environment only; no speaker number is assigned, never speaks, no dialogue.\n<Picture 1> is the character reference for <Subject 1> only and <Picture 2> is the character reference for <Subject 2> only; each portrait binds strictly to its own body in every shot. <Picture 3> is the scene reference for <Subject 3>, locking the room layout and practical light placement only.\n\nsummary:\n[video continuation + reference generation] Continuing smoothly at the warm bedside of <Subject 3>, both women ease back onto the soft pillows. An 85 mm close insert captures their fingers interlacing across the dark silk sheet before tilting into <Subject 1>'s true POV as <Subject 2> kisses brow and cheek; <Subject 1> concedes softly, <Subject 2> asks whether she can stay, and the segment closes as <Subject 1> initiates a tender, unhurried kiss.\nThis segment continues from the end of the preceding take. New duration 10.625 seconds, replaying 1.625 seconds at the top, generated duration 12.250 seconds.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, face, hair ornament, earrings, and the white dress of <Picture 1> retained exactly across every shot.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - identity, face, short hair, and the caramel-orange suit of <Picture 2> retained exactly across every shot.\n<Subject 3> (scene reference): fully_preserved - the suite layout, bed, lamps, tea table, glass, candle, and rain window stay consistent throughout; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3> (scene reference): fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic adult romance short film set on a rainy night in a top-floor hotel suite, warm low-key practical lighting, 2K, 16:9, 24 fps, two adult women sharing mutual affection with unhurried elegance. Camera grammar weaves three lenses seamlessly: an intimate 85 mm lens with slight handheld breathing and shallow depth of field isolating eyes, hands, and necklines; a warm 35 mm lens framing both figures whole inside the lit suite; and true eye-line POV inserts drawing the viewer into each beat. Cuts land on gentle movement clear of every spoken syllable, each shot carrying one restrained, deliberate move. Lighting: the floor lamp and bedside lamp cast golden amber key light inside the room, one candle trembles on the tea table, and the rain window washes cool blue-violet rim light along the far edges of hair and shoulders, while natural shadows carve one cheek of each face. The room, its furniture, its warm practical lamps and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, and those of <Subject 2> are kept exactly as <Picture 2> shows them. A steady 180-degree axis holds the rain window at frame-left and the bed at frame-right across every shot. Dialogue stays close, quiet, and clearly articulated beneath soft rain, giving a brief listening beat after each line before the next motion unfolds.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.625 seconds of the preceding take and carries that motion straight through, so the join is invisible. Both figures hold the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continue out of it with fluid motion; no new action, no new spoken word and no new cut begins before the 1.625-second mark. After 00:01.625 <Subject 2> guides <Subject 1> gently backward onto the soft pillows beside the amber bedside lamp, hair fanning gracefully across dark silk sheets as they lie side by side facing each other.\n[Shot 2] At 00:02.600 a gentle cut lands on an 85 mm close insert at the pillow edge where their fingers interlace tightly across the smooth dark silk sheet, then tilts smoothly up into <Subject 1>'s true POV as <Subject 2> presses a slow tender kiss to <Subject 1>'s brow and cheek.\n<Subject 1> (S1) says: <d>[Chinese] 这回，算你过关了。</d> from 00:03.250 to 00:05.100, soft and breathless with a gentle smile touching the eyes.\n[Shot 3] At 00:05.600 a cut settles into a serene 85 mm two-shot right beside the pillows, golden bedside light warming one cheek of each woman while cool blue rainlight rims the edges of hair and shoulders. <Subject 2> props lightly on one elbow, watching <Subject 1>'s expression with quiet hopeful tenderness.\n<Subject 2> (S2) says: <d>[Chinese] 过关了，今晚就不赶我走了？</d> from 00:06.100 to 00:08.500, low, teasing, and gently expectant.\nFrom 00:09.000 to 00:12.250 <Subject 1> lifts an open palm to cradle <Subject 2>'s cheek and draws <Subject 2> closer, initiating a slow, deep, tender kiss beside the warm bedside lamp while breathing settles warm and unhurried against the pillows, each skin tone kept exactly as its own reference picture shows it.\n\nKeep every person's skin tone exactly as their own reference picture shows it: the set's colour and the light grade the room, not the people.\n\noverall_soundscape:\nGentle steady rain brushing the tall window pane of the quiet suite. Soft hush of dark silk sheets shifting beneath shoulders and palms, delicate rustle of fabric settling on pillows, subtle crackle of the small candle wick, and warm quiet breathing staying close and even through the closing handoff.\n\nnon_diegetic_music:\nLow-tempo late-night jazz-soul under the whole scene: brushed drums at 64 bpm, upright bass, a muted electric piano, sparse vibraphone and one wordless female voice humming in the far register. The level sits under the dialogue and thins to bass and brushes whenever a voice is close to the lens, lifting gently in the gaps between lines, keeping a steady warm low-level pulse cleanly through the closing handoff.\nA continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n########## S04 / 8.5s+1.6=10.1 / EN ##########\nsubject_definitions:\n<Subject 1> is the woman in <Picture 1>, an adult woman in her early thirties (S1, the one standing by the rain window); preserve <Subject 1>'s identity, face, and warm, low, unhurried speaking voice exactly as <Picture 1>. <Subject 1>'s appearance and single garment are exactly those of <Picture 1> in every shot of every segment, the same woman in the same white dress throughout the whole film, with only one strap resting lightly off one shoulder as the evening softens.\n<Subject 2> is the woman in <Picture 2>, an adult woman in her early thirties (S2, the one stepping closer from the suite interior); preserve <Subject 2>'s identity, face, and low, warm, slightly husky speaking voice exactly as <Picture 2>. <Subject 2>'s appearance and single garment are exactly those of <Picture 2> in every shot of every segment, the same woman in the same caramel-orange suit throughout the whole film, with the sleeves casually pushed slightly up the forearms.\n<Subject 3> is the top-floor hotel suite shown in <Picture 3>; it is the environment and set reference for the whole film, showing only the room, the bed with its dark silk sheets, the floor lamp and the warm bedside lamp, the tea table with its half glass of wine and nearly burnt-out candle, and the tall rain window with blurred city lights beyond it; never assigned a speaker number, silent environment only; no speaker number is assigned, never speaks, no dialogue.\n<Picture 1> is the character reference for <Subject 1> only and <Picture 2> is the character reference for <Subject 2> only; each portrait binds strictly to its own body in every shot. <Picture 3> is the scene reference for <Subject 3>, locking the room layout and practical light placement only.\n\nsummary:\n[video continuation + reference generation] Continuing smoothly beside the pillows of <Subject 3>, <Subject 1> softly agrees to let <Subject 2> stay. A graceful wide 35 mm pull-back long take glides past the tea table candle and rain-streaked glass as <Subject 2> promises to remain through the night, and the warm suite light softens gently inward at the final close.\nThis segment continues from the end of the preceding take. New duration 8.5 seconds, replaying 1.625 seconds at the top, generated duration 10.125 seconds.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2]): fully_preserved - identity, face, hair ornament, earrings, and the white dress of <Picture 1> retained exactly across every shot.\n<Subject 2> (appears in [Shot 1], [Shot 2]): fully_preserved - identity, face, short hair, and the caramel-orange suit of <Picture 2> retained exactly across every shot.\n<Subject 3> (scene reference): fully_preserved - the suite layout, bed, lamps, tea table, glass, candle, and rain window stay consistent throughout; never speaks, no dialogue.\n<Picture 1>: fully_preserved. <Picture 2>: fully_preserved. <Picture 3> (scene reference): fully_preserved.\n\ndetailed_description:\nNo on-screen text, subtitles, captions, timecodes, or any graphics overlays anywhere in the frame. Style: cinematic adult romance short film set on a rainy night in a top-floor hotel suite, warm low-key practical lighting, 2K, 16:9, 24 fps, two adult women sharing mutual affection with unhurried elegance. Camera grammar weaves three lenses seamlessly: an intimate 85 mm lens with slight handheld breathing and shallow depth of field isolating eyes, hands, and necklines; a warm 35 mm lens framing both figures whole inside the lit suite; and true eye-line POV inserts drawing the viewer into each beat. Cuts land on gentle movement clear of every spoken syllable, each shot carrying one restrained, deliberate move. Lighting: the floor lamp and bedside lamp cast golden amber key light inside the room, one candle trembles on the tea table, and the rain window washes cool blue-violet rim light along the far edges of hair and shoulders, while natural shadows carve one cheek of each face. The room, its furniture, its warm practical lamps and the colour of the set are kept exactly as <Picture 3> shows them. The skin tone, makeup and wardrobe colours of <Subject 1> are kept exactly as <Picture 1> shows them, and those of <Subject 2> are kept exactly as <Picture 2> shows them. A steady 180-degree axis holds the rain window at frame-left and the bed at frame-right across every shot. Dialogue stays close, quiet, and clearly articulated beneath soft rain, giving a brief listening beat after each line before the next motion unfolds.\n[Shot 1] 00:00.000 The segment opens on an exact replay of the closing 1.625 seconds of the preceding take and carries that motion straight through, so the join is invisible. Both figures hold the exact body pose, head angle, gaze direction, arm position and facial expression carried in by the replayed opening and continue out of it with fluid motion; no new action, no new spoken word and no new cut begins before the 1.625-second mark. After 00:01.625 they part gently from the kiss, foreheads resting softly together as <Subject 1> smiles with quiet certainty.\n<Subject 1> (S1) says: <d>[Chinese] 不赶，今晚留下来。</d> from 00:02.050 to 00:03.850, quiet, tender, and completely sure.\n[Shot 2] At 00:04.400 a smooth cut opens out to a 35 mm wide composition, and the camera pulls back with small amplitude at slow speed across the full depth of <Subject 3> in one continuous graceful long take, revealing the half glass of wine, the flickering candle on the tea table, the dark silk bed where both women rest embraced, and the rain-beaded window framing glowing city bokeh at frame-left.\n<Subject 2> (S2) says: <d>[Chinese] 那说好了——今晚不走。</d> from 00:04.950 to 00:07.250, warm, serene, and completely calm inside the embrace.\nFrom 00:08.000 to 00:10.125 the warm practical light softly dims inward from the edges of the room, holding the two embracing silhouettes in glowing amber for one final moment until a single soft city light gleams on the wet glass.\n\nKeep every person's skin tone exactly as their own reference picture shows it: the set's colour and the light grade the room, not the people.\n\noverall_soundscape:\nSoft steady rain filling the quiet suite as the camera withdraws, blending into the gentle low city hum. Faint brush of dark silk sheets, a calm embrace settling against pillows, tiny steady candle flicker, and peaceful slowed breathing fading quietly beneath the rain.\n\nnon_diegetic_music:\nLow-tempo late-night jazz-soul under the whole scene: brushed drums at 64 bpm, upright bass, a muted electric piano, sparse vibraphone and one wordless female voice humming in the far register. The level sits under the dialogue and thins to bass and brushes whenever a voice is close to the lens, lifting gently in the gaps between lines, keeping a steady warm low-level pulse cleanly through the closing handoff, and drops out for the last two seconds while the image dims.\nA continuous low, sustained percussive bed at low level, over a continuous full-range ambience floor. Keep the music and every sound specified in overall_soundscape audible for its authored duration; carry ongoing beds and ambience through the replayed 1.625-second opening and the closing handoff. During the replayed opening, continue the existing sound exactly and start no new cue or sound effect. It ducks to clearly below the voice one second before every spoken line and stays at that ducked level -- at least 12 dB under the voice -- for the entire duration of every line: it never stops for a line, and it never rises above it. The ambience floor is exempt from the duck, is continuous under every line, and carries real low-frequency energy -- a building hum, distant traffic, a low room rumble -- not only high-frequency detail. Do not cut off a sound bed or omit an authored sound event at a segment boundary.\n\n==========================================================\nEND OF PACK / 文件结束\n==========================================================\n"
+      }
+    },
+    {
+      "id": 700,
+      "type": "H3Director",
+      "pos": [
+        3340,
+        100
+      ],
+      "size": [
+        994,
+        1707
+      ],
+      "flags": {},
+      "order": 33,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "H3Director",
+        "h3_schema_version": 1
+      },
+      "inputs": [
+        {
+          "name": "settings",
+          "shape": 7,
+          "type": "H3_SETTINGS",
+          "link": 32
+        },
+        {
+          "name": "shots_json",
+          "shape": 7,
+          "type": "STRING",
+          "link": 41
+        },
+        {
+          "name": "pack_info",
+          "shape": 7,
+          "type": "STRING",
+          "link": 6
+        },
+        {
+          "name": "video",
+          "shape": 7,
+          "type": "VIDEO",
+          "link": null
+        },
+        {
+          "name": "chain_state",
+          "shape": 7,
+          "type": "H3_CHAIN",
+          "link": null
+        },
+        {
+          "name": "ref_images",
+          "type": "COMFY_AUTOGROW_V3",
+          "link": null
+        },
+        {
+          "name": "ref_images.ref_image_0",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": 33
+        },
+        {
+          "name": "ref_images.ref_image_1",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": 34
+        },
+        {
+          "name": "ref_images.ref_image_2",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": 35
+        },
+        {
+          "name": "ref_images.ref_image_3",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": 36
+        },
+        {
+          "name": "ref_images.ref_image_4",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "refine",
+          "shape": 7,
+          "type": "H3_REFINE",
+          "link": 47
+        },
+        {
+          "name": "face_refine",
+          "shape": 7,
+          "type": "H3_FACE_REFINE",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "分镜资产结果JSON（实际使用）",
+          "type": "STRING",
+          "links": []
+        },
+        {
+          "name": "chain",
+          "type": "H3_CHAIN",
+          "links": []
+        },
+        {
+          "name": "成片",
+          "type": "VIDEO",
+          "links": [
+            38
+          ]
+        },
+        {
+          "name": "时间线",
+          "type": "IMAGE",
+          "links": []
+        },
+        {
+          "name": "进度摘要",
+          "type": "STRING",
+          "links": []
+        },
+        {
+          "name": "运行报告",
+          "type": "STRING",
+          "links": [
+            43
+          ]
+        },
+        {
+          "name": "PACK信息",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "title": "④-1 H3 导演（剧本 → 渲染 → chain）",
+      "widgets_values": [
+        "",
+        "",
+        "medium",
+        1,
+        15,
+        "保持画面内容与镜头运动连贯",
+        0,
+        1.625,
+        true,
+        true,
+        0,
+        10,
+        0.35,
+        true,
+        false,
+        "1024",
+        "",
+        0,
+        "",
+        "分镜JSON",
+        "",
+        "ffv1",
+        0,
+        0,
+        "24",
+        false,
+        "av1",
+        "6",
+        "replace",
+        "6000",
+        "",
+        ""
+      ],
+      "widgets_values_named": {
+        "global_prompt": "",
+        "prompt_lines": "",
+        "sensitivity": "medium",
+        "min_shot_seconds": 1,
+        "max_shot_seconds": 15,
+        "fallback_prompt": "保持画面内容与镜头运动连贯",
+        "max_shots": 0,
+        "handoff_seconds": 1.625,
+        "resume": true,
+        "duration_is_new_content": true,
+        "unload_every": 0,
+        "crf": 10,
+        "stabilize": 0.35,
+        "build_timeline": true,
+        "export_segments": false,
+        "ref_image_size": "1024",
+        "ref_classify": "",
+        "repair_segment": 0,
+        "run_segments": "",
+        "source": "分镜JSON",
+        "video_path": "",
+        "seg_cache_codec": "ffv1",
+        "width": 0,
+        "height": 0,
+        "h264_gop": "24",
+        "h264_bframes": false,
+        "out_codec": "av1",
+        "av1_preset": "6",
+        "ref_multiview": "replace",
+        "ref_view_budget": "6000",
+        "ref_anchor": "",
+        "h3_director_panels": ""
+      }
+    },
+    {
+      "id": 720,
+      "type": "H3PromptPackParser",
+      "pos": [
+        940,
+        1118
+      ],
+      "size": [
+        820,
+        386
+      ],
+      "flags": {},
+      "order": 23,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "H3PromptPackParser",
+        "h3_schema_version": 1
+      },
+      "inputs": [
+        {
+          "name": "pack_text",
+          "shape": 7,
+          "type": "STRING",
+          "link": 5
+        },
+        {
+          "name": "shots_json",
+          "shape": 7,
+          "type": "STRING",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "分镜JSON",
+          "type": "STRING",
+          "links": [
+            41
+          ]
+        },
+        {
+          "name": "解析报告",
+          "type": "STRING",
+          "links": [
+            7
+          ]
+        },
+        {
+          "name": "段数",
+          "type": "INT",
+          "links": []
+        },
+        {
+          "name": "PACK信息",
+          "type": "STRING",
+          "links": [
+            6
+          ]
+        },
+        {
+          "name": "规范PACK",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "title": "①-5 PACK → 分镜 JSON",
+      "widgets_values": [
+        "auto",
+        11,
+        true,
+        "顶层套房_雨夜_紧凑张力版_v13",
+        "warn",
+        "",
+        true,
+        true,
+        ""
+      ],
+      "widgets_values_named": {
+        "language": "auto",
+        "default_duration": 11,
+        "auto_fix": true,
+        "session_name": "顶层套房_雨夜_紧凑张力版_v13",
+        "on_issue": "warn",
+        "pack_override": "",
+        "normalize": true,
+        "save_storyboard": true,
+        "h3_director_panels": ""
+      }
+    },
+    {
+      "id": 721,
+      "type": "PreviewAny",
+      "pos": [
+        1880,
+        100
+      ],
+      "size": [
+        820,
+        436
+      ],
+      "flags": {},
+      "order": 27,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "PreviewAny",
+        "cnr_id": "comfy-core",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [
+        {
+          "name": "source",
+          "type": "*",
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "title": "①-6 解析报告",
+      "widgets_values": [],
+      "widgets_values_named": {}
+    },
+    {
+      "id": 731,
+      "type": "LoadImage",
+      "pos": [
+        2820,
+        100
+      ],
+      "size": [
+        400,
+        314
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            33
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": []
+        }
+      ],
+      "title": "③-1 参考图1 → Picture 1（客户 · 待填图）",
+      "widgets_values": [
+        "Qwen_four_view__00031.png",
+        "image"
+      ],
+      "widgets_values_named": {
+        "image": "Qwen_four_view__00031.png",
+        "upload": "image"
+      }
+    },
+    {
+      "id": 732,
+      "type": "LoadImage",
+      "pos": [
+        2820,
+        440
+      ],
+      "size": [
+        400,
+        314
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            34
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": []
+        }
+      ],
+      "title": "③-2 参考图2 → Picture 2（律师 · 待填图）",
+      "widgets_values": [
+        "Qwen_four_view__00083.png",
+        "image"
+      ],
+      "widgets_values_named": {
+        "image": "Qwen_four_view__00083.png",
+        "upload": "image"
+      }
+    },
+    {
+      "id": 733,
+      "type": "LoadImage",
+      "pos": [
+        2820,
+        780
+      ],
+      "size": [
+        400,
+        314
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            35
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": []
+        }
+      ],
+      "title": "③-3 参考图3 → Picture 3（古卧室 · 待填图）",
+      "widgets_values": [
+        "Krea2_base_00097_.png",
+        "image"
+      ],
+      "widgets_values_named": {
+        "image": "Krea2_base_00097_.png",
+        "upload": "image"
+      }
+    },
+    {
+      "id": 734,
+      "type": "LoadImage",
+      "pos": [
+        2820,
+        1120
+      ],
+      "size": [
+        400,
+        260
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 4,
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            36
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": []
+        }
+      ],
+      "title": "③-4 参考图4 → Picture 4（Subject 3 · 待填图）",
+      "widgets_values": [
+        "",
+        "image"
+      ],
+      "widgets_values_named": {
+        "image": "",
+        "upload": "image"
+      }
+    },
+    {
+      "id": 743,
+      "type": "H3ScriptTranslate",
+      "pos": [
+        940,
+        100
+      ],
+      "size": [
+        820,
+        468
+      ],
+      "flags": {},
+      "order": 17,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "H3ScriptTranslate"
+      },
+      "inputs": [
+        {
+          "name": "clip",
+          "shape": 7,
+          "type": "CLIP",
+          "link": null
+        },
+        {
+          "name": "text",
+          "shape": 7,
+          "type": "STRING",
+          "link": 1
+        }
+      ],
+      "outputs": [
+        {
+          "name": "英文单版文本",
+          "type": "STRING",
+          "links": [
+            4
+          ]
+        },
+        {
+          "name": "英译报告",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "title": "①-2 剧本英译（默认直通）",
+      "widgets_values": [
+        false,
+        "openai_api",
+        false,
+        900,
+        3072,
+        0.3,
+        0,
+        "fixed",
+        "",
+        "gpt-4o",
+        "",
+        "H3_TRANSLATE_API_KEY",
+        60,
+        5,
+        3000,
+        ""
+      ],
+      "widgets_values_named": {
+        "enabled": false,
+        "model_source": "openai_api",
+        "thinking": false,
+        "chunk_chars": 900,
+        "max_length": 3072,
+        "temperature": 0.3,
+        "seed": 0,
+        "control_after_generate": "fixed",
+        "api_base_url": "",
+        "api_model": "gpt-4o",
+        "api_key": "",
+        "api_key_env": "H3_TRANSLATE_API_KEY",
+        "api_timeout": 60,
+        "api_interval": 5,
+        "api_batch_chars": 3000,
+        "extra_rules": ""
+      }
+    },
+    {
+      "id": 752,
+      "type": "UNETLoader",
+      "pos": [
+        4454,
+        540
+      ],
+      "size": [
+        480,
+        140
+      ],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "UNETLoader",
+        "cnr_id": "comfy-core",
+        "ver": "0.34.0",
+        "models": [
+          {
+            "name": "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_pruned_w6a8_g32.safetensors",
+            "url": "https://www.modelscope.cn/models/OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion/resolve/master/Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_pruned_w6a8_g32.safetensors",
+            "directory": "diffusion_models"
+          }
+        ],
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "unet_name": true,
+            "weight_dtype": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            11
+          ]
+        }
+      ],
+      "title": "⑤-1B 质量档 W6A8 TurboFusion",
+      "widgets_values": [
+        "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_pruned_w6a8_g32.safetensors",
+        "default"
+      ],
+      "widgets_values_named": {
+        "unet_name": "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_pruned_w6a8_g32.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    {
+      "id": 753,
+      "type": "KSamplerSelect",
+      "pos": [
+        5654,
+        980
+      ],
+      "size": [
+        480,
+        140
+      ],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "KSamplerSelect",
+        "cnr_id": "comfy-core",
+        "ver": "0.34.0",
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "sampler_name": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "SAMPLER",
+          "type": "SAMPLER",
+          "links": [
+            23
+          ]
+        }
+      ],
+      "title": "⑦-4b 采样器 lcm（DMAD 8step 工作点）",
+      "widgets_values": [
+        "lcm"
+      ],
+      "widgets_values_named": {
+        "sampler_name": "lcm"
+      }
+    },
+    {
+      "id": 754,
+      "type": "LazySwitch",
+      "pos": [
+        5654,
+        1200
+      ],
+      "size": [
+        480,
+        170
+      ],
+      "flags": {},
+      "order": 18,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "LazySwitch",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [
+        {
+          "name": "switch",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "switch"
+          },
+          "link": 24
+        },
+        {
+          "name": "on_false",
+          "type": "*",
+          "link": 22
+        },
+        {
+          "name": "on_true",
+          "type": "*",
+          "link": 23
+        }
+      ],
+      "outputs": [
+        {
+          "name": "*",
+          "type": "*",
+          "links": [
+            25
+          ]
+        }
+      ],
+      "title": "⑦-4c 采样器档位开关",
+      "widgets_values": [
+        true
+      ],
+      "widgets_values_named": {
+        "switch": true
+      }
+    },
+    {
+      "id": 756,
+      "type": "BOOLConstant",
+      "pos": [
+        940,
+        648
+      ],
+      "size": [
+        820,
+        140
+      ],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "BOOLConstant",
+        "cnr_id": "ComfyUI-KJNodes",
+        "ver": "unknown",
+        "ue_properties": {
+          "widget_ue_connectable": {
+            "value": true
+          },
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "value",
+          "type": "BOOLEAN",
+          "links": [
+            2
+          ]
+        }
+      ],
+      "title": "①-3 英译开关（false=PACK直通 / true=经英译）",
+      "widgets_values": [
+        false
+      ],
+      "widgets_values_named": {
+        "value": false
+      }
+    },
+    {
+      "id": 757,
+      "type": "LazySwitch",
+      "pos": [
+        940,
+        868
+      ],
+      "size": [
+        820,
+        170
+      ],
+      "flags": {},
+      "order": 21,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "LazySwitch",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [
+        {
+          "name": "switch",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "switch"
+          },
+          "link": 2
+        },
+        {
+          "name": "on_false",
+          "type": "*",
+          "link": 3
+        },
+        {
+          "name": "on_true",
+          "type": "*",
+          "link": 4
+        }
+      ],
+      "outputs": [
+        {
+          "name": "*",
+          "type": "*",
+          "links": [
+            5
+          ]
+        }
+      ],
+      "title": "①-4 英译直通开关",
+      "widgets_values": [
+        false
+      ],
+      "widgets_values_named": {
+        "switch": false
+      }
+    },
+    {
+      "id": 908,
+      "type": "PreviewAny",
+      "pos": [
+        3340,
+        1060
+      ],
+      "size": [
+        994,
+        340
+      ],
+      "flags": {},
+      "order": 35,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "PreviewAny",
+        "cnr_id": "comfy-core",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "version": "7.8",
+          "input_ue_unconnectable": {}
+        }
+      },
+      "inputs": [
+        {
+          "name": "source",
+          "type": "*",
+          "link": 43
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "title": "⑧-2 导演运行报告（接缝/音轨/缓存）",
+      "widgets_values": [],
+      "widgets_values_named": {}
+    },
+    {
+      "id": 18,
+      "type": "SaveVideo",
+      "pos": [
+        3340,
+        1440
+      ],
+      "size": [
+        994,
+        657.125
+      ],
+      "flags": {},
+      "order": 34,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "SaveVideo"
+      },
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 38
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "links": null
+        }
+      ],
+      "title": "成片保存与预览",
+      "widgets_values": [
+        "video/h3_continuous",
+        "auto",
+        "auto",
+        "auto"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "video/h3_continuous",
+        "format": "auto",
+        "format.codec": "auto",
+        "codec": "auto"
+      }
+    },
+    {
+      "id": 909,
+      "type": "MiniMaxH3SigmaShift",
+      "pos": [
+        4960,
+        320
+      ],
+      "size": [
+        340,
+        110
+      ],
+      "flags": {},
+      "order": 20,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "MiniMaxH3SigmaShift",
+        "cnr_id": "comfy-core",
+        "ver": "0.43.0"
+      },
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 10
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            44
+          ]
+        }
+      ],
+      "title": "⑤-2b DMAD 采样位移（video 12 / audio 2）",
+      "widgets_values": [
+        12,
+        2
+      ],
+      "widgets_values_named": {
+        "shift_video": 12,
+        "shift_audio": 2
+      }
+    },
+    {
+      "id": 760,
+      "type": "LatentUpscaleModelLoader",
+      "pos": [
+        4454,
+        1280
+      ],
+      "size": [
+        480,
+        90
+      ],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "LatentUpscaleModelLoader"
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "LATENT_UPSCALE_MODEL",
+          "type": "LATENT_UPSCALE_MODEL",
+          "slot_index": 0,
+          "links": [
+            46
+          ]
+        }
+      ],
+      "title": "⑦-8 3D 潜空间放大模型（SelfLift）",
+      "widgets_values": [
+        "minimax_h3_latent_upscaler_3d_v1_bf16.safetensors"
+      ],
+      "widgets_values_named": {
+        "model_name": "minimax_h3_latent_upscaler_3d_v1_bf16.safetensors"
+      }
+    },
+    {
+      "id": 761,
+      "type": "H3Refine",
+      "pos": [
+        4454,
+        1430
+      ],
+      "size": [
+        480,
+        380
+      ],
+      "flags": {},
+      "order": 19,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "H3Refine",
+        "h3_schema_version": 1
+      },
+      "inputs": [
+        {
+          "name": "sigmas",
+          "shape": 7,
+          "type": "SIGMAS",
+          "link": null
+        },
+        {
+          "name": "refine_model",
+          "shape": 7,
+          "type": "MODEL",
+          "link": null
+        },
+        {
+          "name": "latent_upscale_model",
+          "shape": 7,
+          "type": "LATENT_UPSCALE_MODEL",
+          "link": 46
+        }
+      ],
+      "outputs": [
+        {
+          "name": "refine",
+          "type": "H3_REFINE",
+          "slot_index": 0,
+          "links": [
+            47
+          ]
+        }
+      ],
+      "title": "⑦-9 H3 SelfLift 渐进升分（640×352×5步 → 1024×576×3步）",
+      "widgets_values": [
+        1,
+        "跟随一采采样器",
+        "跟随一采",
+        0,
+        false,
+        1024,
+        576,
+        "selflift",
+        0.625,
+        5,
+        "auto"
+      ],
+      "widgets_values_named": {
+        "passes": 1,
+        "sampler": "跟随一采采样器",
+        "seed_mode": "跟随一采",
+        "refine_seed": 0,
+        "clear_vram": false,
+        "upscale_width": 1024,
+        "upscale_height": 576,
+        "refine_mode": "selflift",
+        "selflift_lowres_scale": 0.625,
+        "selflift_transition_step": 5,
+        "selflift_highres_tiling": "auto"
+      }
+    }
+  ],
+  "links": [
+    [
+      5,
+      757,
+      0,
+      720,
+      0,
+      "STRING"
+    ],
+    [
+      7,
+      720,
+      1,
+      721,
+      0,
+      "STRING"
+    ],
+    [
+      9,
+      2,
+      0,
+      3,
+      0,
+      "MODEL"
+    ],
+    [
+      10,
+      3,
+      0,
+      909,
+      0,
+      "MODEL"
+    ],
+    [
+      13,
+      38,
+      0,
+      41,
+      0,
+      "MODEL"
+    ],
+    [
+      14,
+      38,
+      0,
+      43,
+      0,
+      "MODEL"
+    ],
+    [
+      15,
+      41,
+      0,
+      42,
+      0,
+      "MODEL"
+    ],
+    [
+      16,
+      42,
+      0,
+      35,
+      0,
+      "MODEL"
+    ],
+    [
+      18,
+      59,
+      0,
+      9,
+      0,
+      "MODEL"
+    ],
+    [
+      19,
+      4,
+      0,
+      9,
+      1,
+      "CLIP"
+    ],
+    [
+      20,
+      5,
+      0,
+      9,
+      2,
+      "VAE"
+    ],
+    [
+      21,
+      6,
+      0,
+      9,
+      3,
+      "VAE"
+    ],
+    [
+      25,
+      754,
+      0,
+      9,
+      4,
+      "SAMPLER"
+    ],
+    [
+      29,
+      44,
+      0,
+      9,
+      5,
+      "SIGMAS"
+    ],
+    [
+      30,
+      10,
+      0,
+      9,
+      6,
+      "INT"
+    ],
+    [
+      31,
+      10,
+      1,
+      9,
+      7,
+      "INT"
+    ],
+    [
+      43,
+      700,
+      5,
+      908,
+      0,
+      "STRING"
+    ],
+    [
+      45,
+      38,
+      0,
+      8,
+      0,
+      "MODEL"
+    ],
+    [
+      11,
+      752,
+      0,
+      38,
+      1,
+      "MODEL"
+    ],
+    [
+      44,
+      909,
+      0,
+      38,
+      2,
+      "MODEL"
+    ],
+    [
+      12,
+      40,
+      0,
+      38,
+      0,
+      "BOOLEAN"
+    ],
+    [
+      27,
+      43,
+      0,
+      44,
+      1,
+      "SIGMAS"
+    ],
+    [
+      26,
+      8,
+      0,
+      44,
+      2,
+      "SIGMAS"
+    ],
+    [
+      28,
+      40,
+      0,
+      44,
+      0,
+      "BOOLEAN"
+    ],
+    [
+      1,
+      361,
+      0,
+      743,
+      1,
+      "STRING"
+    ],
+    [
+      22,
+      7,
+      0,
+      754,
+      1,
+      "SAMPLER"
+    ],
+    [
+      23,
+      753,
+      0,
+      754,
+      2,
+      "SAMPLER"
+    ],
+    [
+      24,
+      40,
+      0,
+      754,
+      0,
+      "BOOLEAN"
+    ],
+    [
+      3,
+      361,
+      0,
+      757,
+      1,
+      "STRING"
+    ],
+    [
+      4,
+      743,
+      0,
+      757,
+      2,
+      "STRING"
+    ],
+    [
+      2,
+      756,
+      0,
+      757,
+      0,
+      "BOOLEAN"
+    ],
+    [
+      46,
+      760,
+      0,
+      761,
+      2,
+      "LATENT_UPSCALE_MODEL"
+    ],
+    [
+      17,
+      35,
+      0,
+      59,
+      0,
+      "MODEL"
+    ],
+    [
+      32,
+      9,
+      0,
+      700,
+      0,
+      "H3_SETTINGS"
+    ],
+    [
+      41,
+      720,
+      0,
+      700,
+      1,
+      "STRING"
+    ],
+    [
+      6,
+      720,
+      3,
+      700,
+      2,
+      "STRING"
+    ],
+    [
+      33,
+      731,
+      0,
+      700,
+      6,
+      "IMAGE"
+    ],
+    [
+      34,
+      732,
+      0,
+      700,
+      7,
+      "IMAGE"
+    ],
+    [
+      35,
+      733,
+      0,
+      700,
+      8,
+      "IMAGE"
+    ],
+    [
+      47,
+      761,
+      0,
+      700,
+      11,
+      "H3_REFINE"
+    ],
+    [
+      36,
+      734,
+      0,
+      700,
+      9,
+      "IMAGE"
+    ],
+    [
+      38,
+      700,
+      2,
+      18,
+      0,
+      "VIDEO"
+    ]
+  ],
+  "groups": [
+    {
+      "id": 1,
+      "title": "① 剧本来源（PACK → 可选英译 → 分镜解析与自动存档）",
+      "bounding": [
+        -20,
+        80,
+        2740,
+        1410
+      ],
+      "flags": {}
+    },
+    {
+      "id": 3,
+      "title": "② 参考图 1-4（接入 H3 导演）",
+      "bounding": [
+        2800,
+        80,
+        440,
+        1320
+      ],
+      "flags": {}
+    },
+    {
+      "id": 4,
+      "title": "③ H3 导演总控（连续渲染 → 成片保存与报告）",
+      "bounding": [
+        3320,
+        80,
+        1034,
+        1820
+      ],
+      "flags": {}
+    },
+    {
+      "id": 5,
+      "title": "④ 渲染档位（快速 INT8+LoRA / 质量 W6A8）",
+      "bounding": [
+        4434,
+        80,
+        520,
+        1090
+      ],
+      "flags": {}
+    },
+    {
+      "id": 6,
+      "title": "⑤ 显存 / 注意力优化（dense-only 对照）",
+      "bounding": [
+        5034,
+        80,
+        520,
+        950
+      ],
+      "flags": {}
+    },
+    {
+      "id": 7,
+      "title": "⑥ 链路装配（编码器·VAE·采样·调度·连续设置与补步）",
+      "bounding": [
+        5634,
+        80,
+        520,
+        3120
+      ],
+      "flags": {}
+    },
+    {
+      "id": 8,
+      "title": "⑦ SelfLift 3D 潜空间渐进升分（640×352×5步 → 1024×576×3步）",
+      "bounding": [
+        4434,
+        1210,
+        520,
+        630
+      ],
+      "color": "#3f789e",
+      "flags": {}
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.6509223034414134,
+      "offset": [
+        -2762.743136666583,
+        -3.4640030927515735
+      ]
+    },
+    "ue_links": [],
+    "links_added_by_ue": [],
+    "frontendVersion": "1.62.3",
+    "VHS_latentpreview": false,
+    "VHS_latentpreviewrate": 0,
+    "VHS_MetadataImage": true,
+    "VHS_KeepIntermediate": true
+  },
+  "extensions": {
+    "seed_widgets": {
+      "743": 6
+    }
+  },
+  "version": 0.4
+}

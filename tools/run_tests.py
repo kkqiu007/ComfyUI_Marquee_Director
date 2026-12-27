@@ -33,6 +33,7 @@ FAST_TESTS = [
     "tests/test_v81_quality_fidelity.py",
     "tests/test_v82_seam_handoff_redesign.py",
     "tests/test_v83_audit_optimizations.py",
+    "tests/test_v84_selflift_upscaler.py",
     "tests/test_segment_key_golden.py",
 ]
 

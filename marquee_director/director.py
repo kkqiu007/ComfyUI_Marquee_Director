@@ -95,7 +95,7 @@ from .core.grid import (
     on_both_clocks,
     seconds_to_frames,
 )
-from .core.log import log
+from .core.log import log, warn
 from .core import join_plan
 from .engine import (free_between_segments, unload_due, unload_every_int,
                     DECODE_PASSES, cut_plan_preflight, cut_preflight_note)
@@ -4145,6 +4145,8 @@ class H3DirectorNode(io.ComfyNode):
         # engine.render_segment）——接缝不会出现画质跳变。
         if isinstance(refine, dict) and (
                 refine.get("sigmas") is not None
+                or (refine.get("refine_mode") == "selflift"
+                    and refine.get("latent_upscale_model") is not None)
                 or (refine.get("latent_upscale_model") is not None
                     and int(refine.get("upscale_width") or 0) > 0
                     and int(refine.get("upscale_height") or 0) > 0)):
@@ -4352,7 +4354,7 @@ class H3DirectorNode(io.ComfyNode):
             manifest = sess.reconcile(manifest)
             recovered = int((manifest or {}).get("recovered") or 0)
             if recovered:
-                log("resume: %s 磁盘上发现 %d 段 manifest 未记录的已完成分镜，本次直接复用",
+                log("resume: %s 磁盘上发现 %d 段 manifest 未记录的已完成分镜，已补齐记录（待缓存键与渲染身份核验）",
                     sess.name, recovered)
                 # ★ 2026-12-24：补齐结果当场落盘。以前只留在局部变量里，而循环里
                 #   每段的 execute_prepared 都重新 ``sess.load()`` —— 读回的仍是旧
@@ -4490,19 +4492,42 @@ class H3DirectorNode(io.ComfyNode):
         if isinstance(settings.get("refine"), dict):
             _ref = settings["refine"]
             _up_note = ""
-            if (_ref.get("latent_upscale_model") is not None
-                    and int(_ref.get("upscale_width") or 0) > 0
-                    and int(_ref.get("upscale_height") or 0) > 0):
-                _up_note = " · 放大 %dx%d" % (
-                    int(_ref["upscale_width"]), int(_ref["upscale_height"]))
-            if _ref.get("sigmas") is not None:
-                header.append("二采   %d 遍 · %s · %s%s"
-                              % (int(_ref.get("passes") or 1),
-                                 "跟随一采模型" if _ref.get("model") is None else "二采模型",
-                                 _ref.get("seed_mode") or "跟随一采",
-                                 _up_note))
-            elif _up_note:
-                header.append("二采   仅 3D 潜空间放大%s" % _up_note)
+            if _ref.get("refine_mode") == "selflift" and _ref.get("latent_upscale_model") is not None:
+                from .core.refine_spec import resolve_selflift_plan
+                _sigs = settings.get("sigmas")
+                _n_steps = max(0, len(_sigs) - 1) if _sigs is not None and hasattr(_sigs, "__len__") else 0
+                _sl_plan = None
+                try:
+                    _sl_plan = resolve_selflift_plan(
+                        _ref, settings.get("width"), settings.get("height"), _n_steps)
+                except ValueError:
+                    _sl_plan = None
+                if _sl_plan is not None:
+                    header.append(
+                        "二采   SelfLift 渐进升分 · %d×%d (%d步) → 3D Lift → %d×%d (%d步) · 分块 %s"
+                        % (_sl_plan["low_w"], _sl_plan["low_h"], _sl_plan["transition_step"],
+                           _sl_plan["target_w"], _sl_plan["target_h"], _sl_plan["high_steps"],
+                           _sl_plan["tiling"]))
+                else:
+                    header.append(
+                        "二采   SelfLift 渐进升分 · 比例 %.3f · 低分步数 %d · 分块 %s"
+                        % (float(_ref.get("selflift_lowres_scale") or 0.625),
+                           int(_ref.get("selflift_transition_step") or 6),
+                           str(_ref.get("selflift_highres_tiling") or "auto")))
+            else:
+                if (_ref.get("latent_upscale_model") is not None
+                        and int(_ref.get("upscale_width") or 0) > 0
+                        and int(_ref.get("upscale_height") or 0) > 0):
+                    _up_note = " · 放大 %dx%d" % (
+                        int(_ref["upscale_width"]), int(_ref["upscale_height"]))
+                if _ref.get("sigmas") is not None:
+                    header.append("二采   %d 遍 · %s · %s%s"
+                                  % (int(_ref.get("passes") or 1),
+                                     "跟随一采模型" if _ref.get("model") is None else "二采模型",
+                                     _ref.get("seed_mode") or "跟随一采",
+                                     _up_note))
+                elif _up_note:
+                    header.append("二采   仅 3D 潜空间放大%s" % _up_note)
         # 修脸同样进报告：它改的是成片像素，而且「检测到脸才修」—— 报告里不说，
         # 用户看到一部分段被修了、一部分没修，只会以为是 bug。
         if isinstance(settings.get("face_refine"), dict):

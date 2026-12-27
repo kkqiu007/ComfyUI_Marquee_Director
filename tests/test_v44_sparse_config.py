@@ -30,10 +30,14 @@ WORKFLOWS = {
     "dmad_8step_8gb": os.path.join(
         PKG, "workflows",
         "h3_director_integrated_dmad_8step_8gb.json"),
+    "dmad_8step_selflift_8gb": os.path.join(
+        PKG, "workflows",
+        "h3_director_integrated_dmad_8step_selflift_8gb.json"),
 }
 
-# 两份现役图统一使用 dense-only 稳态配置（min_tokens=1048576 绕开稀疏退化）
+# dense-only 基线图统一使用 min_tokens=1048576；SelfLift 专用图高分阶段启用 Spark-Attn 25%
 SPARSE_WANTED = ["sol-attn", 1.0, 0.2, 1.0, "", 1048576, 256, "exact_kv_and_rows", True]
+SPARSE_SELFLIFT_WANTED = ["spark-attn", 25.0, 0.0, 1.0, "", 36000, 0, "exact_kv_and_rows", True]
 WIDGET_TYPES = {"STRING", "INT", "FLOAT", "BOOLEAN", "COMBO", "COMFY_DYNAMICCOMBO_V3"}
 
 fails = []
@@ -102,6 +106,9 @@ check(len(order) == len(SPARSE_WANTED),
       "schema 推导出 %d 个控件槽，与 %d 个值等长" % (len(order), len(SPARSE_WANTED)))
 check(order[0] == "selection" and "sol-attn.tau" in order,
       "selection 在第一槽，且 sol-attn 展开出 tau 子槽")
+spark_order = widget_order(NSA.BlockSparseAttention, "spark-attn")
+check(len(spark_order) == len(SPARSE_SELFLIFT_WANTED) and "spark-attn.keep_percent" in spark_order,
+      "spark-attn 展开出 9 个槽位且含 keep_percent 子槽")
 
 SCHEMAS = CW.load_schemas()
 D_NAMES = [name for w in SCHEMAS["H3Director"]["widgets"]
@@ -124,7 +131,10 @@ for label, path in WORKFLOWS.items():
     check(sparse is not None, "图里有 BlockSparseAttention")
     wv = [float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) else x
           for x in (sparse.get("widgets_values") or [])]
-    check(wv == SPARSE_WANTED, "稀疏配置为 dense-only 稳态: %s" % (wv,))
+    if label == "dmad_8step_selflift_8gb":
+        check(wv == SPARSE_SELFLIFT_WANTED, "SelfLift 稀疏配置为 Spark-Attn 25%% (min_tokens=36000): %s" % (wv,))
+    else:
+        check(wv == SPARSE_WANTED, "稀疏配置为 dense-only 稳态: %s" % (wv,))
     check(backend is not None and (backend.get("widgets_values") or [""])[0] == "comfy kitchen attention",
           "注意力后端为 comfy kitchen attention")
     check(lowmem is not None and (lowmem.get("widgets_values") or [0])[0] == 4,

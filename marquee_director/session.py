@@ -683,15 +683,28 @@ def segment_key(settings, segment, handoff, previous_key):
     # import 本模块。逐字节等价由 tests/test_segment_key_golden.py 钉住。
     ctx = payload_ctx(settings)
     refine = from_wire(Refine, settings.get("refine"))
+    is_selflift = (
+        refine is not None
+        and refine.refine_mode == "selflift"
+        and refine.latent_upscale_model is not None
+    )
     has_upscale = (
         refine is not None
         and refine.latent_upscale_model is not None
         and int(refine.upscale_width or 0) > 0
         and int(refine.upscale_height or 0) > 0
     )
-    if refine is not None and (refine.sigmas is not None or has_upscale):
+    if refine is not None and (refine.sigmas is not None or has_upscale or is_selflift):
         ref_payload = cache_view(refine, ctx) if refine.sigmas is not None else {}
-        if has_upscale:
+        if is_selflift:
+            ref_payload["selflift"] = {
+                "model": model_digest(refine.latent_upscale_model),
+                "size": [int(refine.upscale_width or 0), int(refine.upscale_height or 0)],
+                "scale": round(float(refine.selflift_lowres_scale or 0.625), 4),
+                "step": int(refine.selflift_transition_step or 6),
+                "tiling": str(refine.selflift_highres_tiling or "auto"),
+            }
+        elif has_upscale:
             ref_payload["upscale"] = {
                 "model": model_digest(refine.latent_upscale_model),
                 "size": [int(refine.upscale_width), int(refine.upscale_height)],

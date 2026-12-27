@@ -68,7 +68,13 @@ def test_widget_is_appended_and_defaults_off():
     ids = [i.id for i in inputs]
     assert ids[:7] == ["sigmas", "refine_model", "passes", "sampler",
                        "seed_mode", "refine_seed", "clear_vram"], ids
-    assert ids[7:] == ["latent_upscale_model", "upscale_width", "upscale_height"], ids
+    assert ids[7:10] == ["latent_upscale_model", "upscale_width", "upscale_height"], ids
+    assert ids[10:] == [
+        "refine_mode",
+        "selflift_lowres_scale",
+        "selflift_transition_step",
+        "selflift_highres_tiling",
+    ], ids
     field = inputs[6]
     assert field.default is False, field.default
     for extra in inputs[7:]:

@@ -168,6 +168,7 @@ class QualityFidelityTests(unittest.TestCase):
         for wf_name in (
             "h3_director_integrated_fast_quality_optimized_v6_dense_only.json",
             "h3_director_integrated_dmad_8step_8gb.json",
+            "h3_director_integrated_dmad_8step_selflift_8gb.json",
         ):
             wf_path = os.path.join(PKG, "workflows", wf_name)
             with open(wf_path, "r", encoding="utf-8") as fh:

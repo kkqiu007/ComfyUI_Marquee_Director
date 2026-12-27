@@ -94,6 +94,10 @@ class Refine:
     latent_upscale_model: Any = field(default=None, metadata={"cache": False, "wire": True})
     upscale_width: int = field(default=0, metadata={"cache": False, "wire": True})
     upscale_height: int = field(default=0, metadata={"cache": False, "wire": True})
+    refine_mode: str = field(default="post_refine", metadata={"cache": False, "wire": True})
+    selflift_lowres_scale: float = field(default=0.625, metadata={"cache": False, "wire": True})
+    selflift_transition_step: int = field(default=6, metadata={"cache": False, "wire": True})
+    selflift_highres_tiling: str = field(default="auto", metadata={"cache": False, "wire": True})
     # 生产者写来的、本类没声明的键原样留在这里，回写时一起还回去（见 from_wire）。
     extra: Mapping[str, Any] = field(default_factory=dict, repr=False,
                                      metadata={"wire": "spread"})

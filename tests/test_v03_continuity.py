@@ -141,6 +141,34 @@ class ContinuityProbeTests(unittest.TestCase):
         r = C.find_replay_window(self.prev, other)
         self.assertEqual(r["length"], 0)
 
+    def test_slow_motion_replay_picks_true_ncc_peak_over_overshot_strict_k(self):
+        """慢镜头下偏移 +1/+2 帧仍可能高于 tol（0.95），必须选真峰值 k=39。"""
+        rng = np.random.RandomState(123)
+        h, w = 48, 64
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        base_tex = np.sin(xx / 10.0) * np.cos(yy / 10.0) * 0.35 + 0.5
+        frames = []
+        for i in range(120):
+            # 缓慢平缓运动：相邻帧 NCC 极高，但 3 帧累计差显著
+            shift = i * 0.14
+            frame = np.sin((xx - shift) / 10.0) * np.cos((yy - shift * 0.6) / 10.0) * 0.35 + 0.5
+            noise = rng.normal(0.0, 0.002, (h, w)).astype(np.float32)
+            frames.append(np.clip(frame + noise, 0.0, 1.0)[..., None].repeat(3, axis=2))
+        prev = np.stack(frames[:64], axis=0)
+        # 复现 39 帧，然后新内容继续沿相同轨迹缓移（但在切点处稍快 2 帧）
+        cur = np.concatenate([prev[-39:], np.stack(frames[64:89], axis=0)], axis=0)
+        # 验证造出的样例确实触发旧 bug 条件：k=40/41 的 ncc_min 仍 >= REPLAY_NCC
+        ncc_min, _ = C._window_ncc_stats(C._as_luma(prev), C._as_luma(cur))
+        self.assertGreaterEqual(float(ncc_min[40 - 2]), C.REPLAY_NCC)
+        self.assertGreater(float(ncc_min[39 - 2]), float(ncc_min[40 - 2]))
+        r = C.find_replay_window(prev, cur)
+        self.assertEqual(r["length"], 39)
+        self.assertTrue(r["aligned"])
+        self.assertFalse(r["tolerant"])
+        v = C.continuity_verdict(prev, cur, expected_replay=39)
+        self.assertEqual(v["replay_frames"], 39)
+        self.assertEqual(v["verdict"], "ok")
+
     def test_real_encoded_frames_still_match(self):
         """★ 经 H.264 有损编码后，复现仍要认得出来。
 

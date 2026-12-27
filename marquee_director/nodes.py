@@ -914,6 +914,21 @@ def _summarize(chain):
     return "\n".join(lines)
 
 
+def _output_canvas_size(settings, images=None):
+    """Actual output (width, height) written to disk (accounts for SelfLift / 3D latent upscale)."""
+    if images is not None and hasattr(images, "shape") and len(images.shape) >= 3:
+        h, w = int(images.shape[1]), int(images.shape[2])
+        if w > 0 and h > 0:
+            return w, h
+    refine = (settings or {}).get("refine")
+    if isinstance(refine, dict) and refine.get("latent_upscale_model") is not None:
+        uw = int(refine.get("upscale_width") or 0)
+        uh = int(refine.get("upscale_height") or 0)
+        if uw > 0 and uh > 0:
+            return uw, uh
+    return int(settings["width"]), int(settings["height"])
+
+
 class H3RenderSegmentNode(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -1153,6 +1168,7 @@ class H3RenderSegmentNode(io.ComfyNode):
         _cache_hit = bool(resume and not _force_rerender and sess.cached(
             manifest, index, key, needs_tail=bool(handoff), render_id=render_id,
             expected_length=segment.get("length")))
+        _rendered_size = None
         if _cache_hit:
             # 缓存键只证明输入没变，不证明旧文件没有花屏。2026-12-03 实测一段
             # 含 89 帧大面积彩色块的 mp4 也有完整 manifest、有效缓存键和渲染身份；
@@ -1547,6 +1563,7 @@ class H3RenderSegmentNode(io.ComfyNode):
                               else {"images": pixel_tail[0], "audio": pixel_tail[1]})
             else:
                 new_anchor = None
+            _rendered_size = _output_canvas_size(settings, images_out)
             preview_frame = images_out[-1].clone()
             del images_out, audio_out, samples, pixel_tail, lat_tail
             rendered_now = True
@@ -1752,8 +1769,10 @@ class H3RenderSegmentNode(io.ComfyNode):
         # Written every segment, not once at the end: a hard kill (not just a clean
         # interrupt) still leaves the manifest exactly matching what is on disk, so the
         # next queue's resume never re-renders something that actually finished.
-        sess.save(_save_records, extra={"width": settings["width"],
-                                        "height": settings["height"], "fps": FPS})
+        _out_w, _out_h = (_rendered_size if _rendered_size is not None
+                          else _output_canvas_size(settings))
+        sess.save(_save_records, extra={"width": _out_w,
+                                        "height": _out_h, "fps": FPS})
 
         chain = {"session": sess.name, "dir": sess.dir, "segments": records,
                  "sess_obj": sess, "anchor": new_anchor, "index": index, "key": key,
@@ -1859,9 +1878,10 @@ class H3RepairSegmentNode(io.ComfyNode):
                     "name the session the chain is actually rendering."
                     % (chain_state.get("session"), sess.name))
             sess = chain_state["sess_obj"]
+            _rep_w, _rep_h = _output_canvas_size(settings)
             manifest = {"version": session_mod.MANIFEST_VERSION, "session": sess.name,
                         "segments": list(chain_state["segments"]),
-                        "width": settings["width"], "height": settings["height"],
+                        "width": _rep_w, "height": _rep_h,
                         "fps": FPS}
             log("no manifest on disk yet -- repairing against the chain just rendered "
                 "in this run (%d segments)", len(manifest["segments"]))

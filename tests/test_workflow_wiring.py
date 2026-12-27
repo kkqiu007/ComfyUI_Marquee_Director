@@ -58,6 +58,8 @@ SHIPPED_WORKFLOWS = [
                  "h3_director_integrated_fast_quality_optimized_v6_dense_only.json"),
     os.path.join(PKG, "workflows",
                  "h3_director_integrated_dmad_8step_8gb.json"),
+    os.path.join(PKG, "workflows",
+                 "h3_director_integrated_dmad_8step_selflift_8gb.json"),
 ]
 
 fails = []

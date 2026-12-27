@@ -1411,7 +1411,7 @@ def register() -> bool:
                         continue
                     _collect(src_key, item[1] if len(item) > 1 else None, item[2])
             history = queue.get_history(max_items=max_history) or {}
-            for hid, h in list(history.items())[:max_history]:
+            for hid, h in reversed(list(history.items())[-max_history:]):
                 prompt_tuple = (h or {}).get("prompt")
                 prompt_dict = (prompt_tuple[2]
                                if isinstance(prompt_tuple, (list, tuple)) and len(prompt_tuple) > 2
@@ -1552,7 +1552,9 @@ def register() -> bool:
                             **found,
                         })
             history = queue.get_history(max_items=max_history) or {}
-            for prompt_id, record in history.items():
+            # PromptQueue.get_history returns the tail in chronological (oldest-first)
+            # order; iterate in reverse so the latest run wins over older cancelled/failed ones.
+            for prompt_id, record in reversed(list(history.items())):
                 prompt_tuple = (record or {}).get("prompt")
                 prompt_dict = (prompt_tuple[2]
                                if isinstance(prompt_tuple, (list, tuple)) and len(prompt_tuple) > 2

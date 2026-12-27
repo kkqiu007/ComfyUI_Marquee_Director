@@ -35,8 +35,15 @@ from comfy_api.latest import io
 
 from .core.refine_spec import (
     REFINE_FOLLOW_SAMPLER,
+    REFINE_MODE_POST,
+    REFINE_MODE_SELFLIFT,
+    REFINE_MODES,
     REFINE_SEED_FOLLOW,
     REFINE_SEED_MODES,
+    SELFLIFT_DEFAULT_SCALE,
+    SELFLIFT_DEFAULT_STEP,
+    SELFLIFT_TILING_AUTO,
+    SELFLIFT_TILING_MODES,
 )
 from .nodes import CATEGORY
 
@@ -161,6 +168,29 @@ class H3RefineNode(io.ComfyNode):
                     "upscale_height", display_name="放大高度（0=不放大）", default=0,
                     min=0, max=16384, step=32, optional=True, advanced=True,
                     tooltip="3D 潜空间放大目标高度（须为 32 的倍数）；0 = 不放大。"),
+                # SelfLift 渐进分辨率采样参数严格追加在末尾，保持既有 widgets_values 位置零错位。
+                io.Combo.Input(
+                    "refine_mode", display_name="放大/精修模式",
+                    options=list(REFINE_MODES), default=REFINE_MODE_POST,
+                    optional=True, advanced=True,
+                    tooltip="post_refine = 一采完再放大/二采（默认，100% 兼容旧图）；"
+                            "selflift = 在单次 N 步内完成「低分前 K 步 → 3D 潜空间 Lift → 高分后 N-K 步」，总 NFE 不变。"),
+                io.Float.Input(
+                    "selflift_lowres_scale", display_name="SelfLift 低分比例",
+                    default=SELFLIFT_DEFAULT_SCALE, min=0.35, max=0.95, step=0.025,
+                    optional=True, advanced=True,
+                    tooltip="低分前缀相对目标分辨率的缩放比例（自动吸附 32px 网格，如 1024×576 × 0.625 → 640×352）。"),
+                io.Int.Input(
+                    "selflift_transition_step", display_name="SelfLift 低分步数",
+                    default=SELFLIFT_DEFAULT_STEP, min=1, max=100, step=1,
+                    optional=True, advanced=True,
+                    tooltip="在低分辨率执行的步数（DMAD 8 步推荐 6 步低分 + 2 步高分；运行期自动钳位到 [1, N-1]）。"),
+                io.Combo.Input(
+                    "selflift_highres_tiling", display_name="SelfLift 高分分块",
+                    options=list(SELFLIFT_TILING_MODES), default=SELFLIFT_TILING_AUTO,
+                    optional=True, advanced=True,
+                    tooltip="auto = 高分 token ≤54k 全图直跑，>54k（如 1280×704 12s）自动分块避开 8GB 换页墙；"
+                            "off = 强制全图；on = 强制至少 2 分块。"),
             ],
             outputs=[H3Refine.Output(display_name="refine")],
         )
@@ -170,7 +200,10 @@ class H3RefineNode(io.ComfyNode):
                 seed_mode=REFINE_SEED_FOLLOW, refine_seed=0, sigmas=None,
                 refine_model=None, clear_vram=False,
                 latent_upscale_model=None, upscale_width=0,
-                upscale_height=0) -> io.NodeOutput:
+                upscale_height=0, refine_mode=REFINE_MODE_POST,
+                selflift_lowres_scale=SELFLIFT_DEFAULT_SCALE,
+                selflift_transition_step=SELFLIFT_DEFAULT_STEP,
+                selflift_highres_tiling=SELFLIFT_TILING_AUTO) -> io.NodeOutput:
         out = {
             "sigmas": sigmas,
             "model": refine_model,
@@ -186,7 +219,24 @@ class H3RefineNode(io.ComfyNode):
         }
         uw = int(upscale_width or 0)
         uh = int(upscale_height or 0)
-        if latent_upscale_model is not None and uw > 0 and uh > 0:
+        if refine_mode == REFINE_MODE_SELFLIFT:
+            if latent_upscale_model is None:
+                raise ValueError(
+                    "SelfLift 模式需要接入 latent_upscale_model —— 请用原生 "
+                    "LatentUpscaleModelLoader 载入 minimax_h3_latent_upscaler_3d_v1_bf16.safetensors。")
+            if uw > 0 or uh > 0:
+                if uw <= 0 or uh <= 0 or uw % 32 or uh % 32:
+                    raise ValueError(
+                        "H3Refine 放大尺寸必须是正数且为 32 的倍数（当前 %dx%d）—— "
+                        "H3 的 VAE 先 ÷16 再 2×2 patchify。" % (uw, uh))
+            out["latent_upscale_model"] = latent_upscale_model
+            out["upscale_width"] = uw
+            out["upscale_height"] = uh
+            out["refine_mode"] = REFINE_MODE_SELFLIFT
+            out["selflift_lowres_scale"] = float(selflift_lowres_scale)
+            out["selflift_transition_step"] = int(selflift_transition_step)
+            out["selflift_highres_tiling"] = str(selflift_highres_tiling)
+        elif latent_upscale_model is not None and uw > 0 and uh > 0:
             if uw % 32 or uh % 32:
                 raise ValueError(
                     "H3Refine 放大尺寸必须是 32 的倍数（当前 %dx%d）—— "

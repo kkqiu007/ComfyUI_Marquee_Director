@@ -228,7 +228,7 @@ def max_video_frames(latent_shape, tokens_budget=LINEAR_VIDEO_TOKENS):
     return max(0, int(tokens_budget) // per_frame)
 
 
-def advice(tokens, steps):
+def advice(tokens, steps, include_tail=True):
     """一句话：这一段该不该跑、怎么跑便宜。
 
     只说**实测过**的东西：档位、按锚点估的分钟数、以及"拆成几段"的算术。拆段的单价用
@@ -258,11 +258,21 @@ def advice(tokens, steps):
         mins = price * steps / 60.0
         anchor = per_step_seconds(tokens)
         note = "" if src == "锚点表" else "（单价来源：%s；锚点是 %.0f 秒/步）" % (src, anchor)
+        if not include_tail:
+            return ("本段视频 token %d，在实测线性档（≤%d）—— 段平均 ≈ %.0f 秒/步 × %d 步，"
+                    "本阶段去噪 ≈ %.1f 分钟（不含段固定项）%s"
+                    % (int(tokens), LINEAR_VIDEO_TOKENS, price, steps, mins, note))
         return ("本段视频 token %d，在实测线性档（≤%d）—— 段平均 ≈ %.0f 秒/步 × %d 步，"
                 "本段总账 ≈ %.1f 分钟（去噪 %.1f + 固定项 %.1f）%s"
                 % (int(tokens), LINEAR_VIDEO_TOKENS, price, steps,
                    mins + tail, mins, tail, note))
     if kind == "knee":
+        if not include_tail:
+            return ("本段视频 token %d，已进弯折区（线性上限 %d，陡增门槛 %d）—— 按 12-09 该档"
+                    "实测 ≈ %.0f 秒/步，本阶段去噪 ≈ %.1f 分钟（不含段固定项）；再长单步还会陡增，"
+                    "段长上限见 MARQUEE_MAX_GEN_SECONDS"
+                    % (int(tokens), LINEAR_VIDEO_TOKENS, PAGED_VIDEO_TOKENS,
+                       KNEE_STEP_SECONDS, mins))
         return ("本段视频 token %d，已进弯折区（线性上限 %d，陡增门槛 %d）—— 按 12-09 该档"
                 "实测 ≈ %.0f 秒/步，本段 ≈ %.1f 分钟；再长单步还会陡增，段长上限见 "
                 "MARQUEE_MAX_GEN_SECONDS" % (int(tokens), LINEAR_VIDEO_TOKENS,

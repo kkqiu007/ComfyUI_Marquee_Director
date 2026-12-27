@@ -17,7 +17,7 @@ import {
   H3D_PF_LABEL,
 } from "./h3/constants.js";
 import { fetchPreflight, createPreflightPanel } from "./h3/preflight_panel.js";
-import { createPackIo } from "./h3/pack_io.js";
+import { h3LoadImageWidget, createPackIo } from "./h3/pack_io.js";
 
 /* ------------------------------------------------------------------ */
 /* app / api 解析                                                      */
@@ -37,6 +37,23 @@ function _fromWindow(kind) {
 
 let app = _fromWindow("app");
 let api = _fromWindow("api");
+
+const {
+  h3PackToast,
+  h3DirectorNode,
+  h3PackRefSlots,
+  h3WritePackRefs,
+  h3ExportPack,
+  h3ImportPack,
+} = createPackIo({
+  getApp: () => app,
+  getApi: () => api,
+  findNodeByClass,
+  findParser: h3FindParser,
+  readStr,
+  getPackText: h3PackText,
+  upstream,
+});
 
 const EXT = "ComfyUI.H3Continuous.Director";
 
@@ -2115,12 +2132,51 @@ function buildOutputPanel(node, state) {
   bd.appendChild(box);
 
   const resRow = h("div", "h3d-field");
+  const slRow = h("div", "h3d-field");
   const durRow = h("div", "h3d-field");
   const noteRes = h("div", "h3d-note", "");
+  const noteSl = h("div", "h3d-note", "");
   const noteDur = h("div", "h3d-note", "");
+  slRow.style.display = "none";
+  noteSl.style.display = "none";
 
   const csNode = () => findNodeByClass("H3ChainSettings");
   const pkNode = () => findNodeByClass("H3PromptPackParser");
+  const refineNode = () => {
+    let rn = null;
+    try { rn = upstream(node, "refine"); } catch (e) { rn = null; }
+    if (!rn || nodeClass(rn) !== "H3Refine") return null;
+    if (rn.mode === 2 || rn.mode === 4) return null;
+    return rn;
+  };
+  const SELFLIFT_PRESETS = [
+    ["1024x576", "1024×576 (16:9 推荐)"],
+    ["1280x704", "1280×704 (16:9 720p)"],
+    ["800x448", "800×448 (16:9 极速)"],
+    ["576x1024", "576×1024 (9:16 竖屏)"],
+    ["704x1280", "704×1280 (9:16 720p)"],
+    ["0x0", "跟随画布"],
+    ["custom", "自定义"],
+  ];
+  function calcSelfLift(rn, baseW, baseH) {
+    if (!rn) return null;
+    const mode = readStr(rn, "refine_mode", "post_refine");
+    let hasUpscaler = false;
+    try { hasUpscaler = !!upstream(rn, "latent_upscale_model"); } catch (e) { hasUpscaler = false; }
+    if (!hasUpscaler && mode !== "selflift") return null;
+    const upW = Math.max(0, Math.round(readNum(rn, "upscale_width", 0)));
+    const upH = Math.max(0, Math.round(readNum(rn, "upscale_height", 0)));
+    const rawTW = (upW > 0 && upH > 0) ? upW : (baseW || 0);
+    const rawTH = (upW > 0 && upH > 0) ? upH : (baseH || 0);
+    const targetW = rawTW ? Math.max(64, Math.round(rawTW / 32) * 32) : 0;
+    const targetH = rawTH ? Math.max(64, Math.round(rawTH / 32) * 32) : 0;
+    const scale = Math.max(0.35, Math.min(0.95, readNum(rn, "selflift_lowres_scale", 0.625) || 0.625));
+    const lowW = targetW ? Math.min(targetW, Math.max(64, Math.round(targetW * scale / 32) * 32)) : 0;
+    const lowH = targetH ? Math.min(targetH, Math.max(64, Math.round(targetH * scale / 32) * 32)) : 0;
+    const step = Math.max(1, Math.round(readNum(rn, "selflift_transition_step", 6) || 6));
+    const tiling = readStr(rn, "selflift_highres_tiling", "auto") || "auto";
+    return { rn, mode, hasUpscaler, upW, upH, targetW, targetH, lowW, lowH, scale, step, tiling };
+  }
   /** 图上可能有多个 ResolutionSelector；优先取真正接到画布上的那一个。 */
   const rsNode = () => {
     const all = graphNodes().filter((n) => nodeClass(n) === "ResolutionSelector");
@@ -2295,8 +2351,120 @@ function buildOutputPanel(node, state) {
     };
   })();
 
+  /* ---- SelfLift / 3D 潜空间放大内联控制（接入 H3Refine 时自动出现） ---- */
+  let selSlMode = null, selSlPreset = null, inSlW = null, inSlH = null, inSlStep = null, unitSlStep = null, selSlTile = null;
+  (function buildSelfLift() {
+    slRow.appendChild(h("span", "lb", "SelfLift"));
+    selSlMode = document.createElement("select");
+    selSlMode.className = "h3d-in is-sel";
+    selSlMode.title = "放大/精修模式（写回 H3Refine.refine_mode）";
+    [["selflift", "渐进 SelfLift"], ["post_refine", "一采后放大"]].forEach(([val, label]) => {
+      const o = document.createElement("option");
+      o.value = val;
+      o.textContent = label;
+      selSlMode.appendChild(o);
+    });
+    slRow.appendChild(selSlMode);
+
+    selSlPreset = document.createElement("select");
+    selSlPreset.className = "h3d-in is-sel";
+    selSlPreset.title = "最终目标高分预设（写回 H3Refine.upscale_width / upscale_height）";
+    SELFLIFT_PRESETS.forEach(([val, label]) => {
+      const o = document.createElement("option");
+      o.value = val;
+      o.textContent = label;
+      selSlPreset.appendChild(o);
+    });
+    slRow.appendChild(selSlPreset);
+
+    inSlW = document.createElement("input");
+    inSlW.type = "number";
+    inSlW.className = "h3d-in is-num";
+    inSlW.min = "0"; inSlW.max = "4096"; inSlW.step = "32";
+    inSlW.title = "目标宽度（32 对齐；0 = 跟随画布）";
+    slRow.appendChild(inSlW);
+    slRow.appendChild(h("span", "unit", "×"));
+    inSlH = document.createElement("input");
+    inSlH.type = "number";
+    inSlH.className = "h3d-in is-num";
+    inSlH.min = "0"; inSlH.max = "4096"; inSlH.step = "32";
+    inSlH.title = "目标高度（32 对齐；0 = 跟随画布）";
+    slRow.appendChild(inSlH);
+
+    inSlStep = document.createElement("input");
+    inSlStep.type = "number";
+    inSlStep.className = "h3d-in is-num";
+    inSlStep.min = "1"; inSlStep.max = "30"; inSlStep.step = "1";
+    inSlStep.title = "低分阶段执行的步数（写回 H3Refine.selflift_transition_step）";
+    slRow.appendChild(inSlStep);
+    unitSlStep = h("span", "unit", "步低分");
+    slRow.appendChild(unitSlStep);
+
+    selSlTile = document.createElement("select");
+    selSlTile.className = "h3d-in is-sel";
+    selSlTile.title = "高分阶段空间分块策略（写回 H3Refine.selflift_highres_tiling）";
+    [["auto", "分块:自动"], ["off", "分块:关"], ["on", "分块:开"]].forEach(([val, label]) => {
+      const o = document.createElement("option");
+      o.value = val;
+      o.textContent = label;
+      selSlTile.appendChild(o);
+    });
+    slRow.appendChild(selSlTile);
+
+    const snapOrZero = (raw) => {
+      const v = Number(raw);
+      if (!v || v <= 0) return 0;
+      return Math.max(64, Math.min(4096, Math.round(v / 32) * 32));
+    };
+    selSlMode.onchange = () => {
+      const rn = refineNode();
+      if (rn) setWidget(rn, "refine_mode", selSlMode.value);
+      render();
+    };
+    selSlPreset.onchange = () => {
+      const rn = refineNode();
+      if (!rn) return;
+      const val = selSlPreset.value;
+      if (val === "custom") { render(); return; }
+      const parts = val.split("x");
+      setWidget(rn, "upscale_width", parseInt(parts[0], 10) || 0);
+      setWidget(rn, "upscale_height", parseInt(parts[1], 10) || 0);
+      render();
+    };
+    const pushSlWH = () => {
+      const rn = refineNode();
+      if (!rn) return;
+      let sw = snapOrZero(inSlW.value);
+      let sh = snapOrZero(inSlH.value);
+      if (sw === 0 && sh === 0) {
+        setWidget(rn, "upscale_width", 0);
+        setWidget(rn, "upscale_height", 0);
+      } else {
+        if (sw === 0) sw = 1024;
+        if (sh === 0) sh = 576;
+        setWidget(rn, "upscale_width", sw);
+        setWidget(rn, "upscale_height", sh);
+      }
+      render();
+    };
+    inSlW.onchange = pushSlWH;
+    inSlH.onchange = pushSlWH;
+    inSlStep.onchange = () => {
+      const rn = refineNode();
+      if (rn) setWidget(rn, "selflift_transition_step", Math.max(1, Math.min(30, Math.round(Number(inSlStep.value) || 6))));
+      render();
+    };
+    selSlTile.onchange = () => {
+      const rn = refineNode();
+      if (rn) setWidget(rn, "selflift_highres_tiling", selSlTile.value);
+      render();
+    };
+  })();
+
   box.appendChild(resRow);
   box.appendChild(noteRes);
+  box.appendChild(slRow);
+  box.appendChild(noteSl);
   box.appendChild(durRow);
   box.appendChild(noteDur);
 
@@ -2338,6 +2506,7 @@ function buildOutputPanel(node, state) {
   function render() {
     buildRes();
     const r = rsNode(), c = csNode(), p = pkNode();
+    let baseW = 0, baseH = 0;
 
     // ---- 分辨率 ----
     if (mode === "director") {
@@ -2368,6 +2537,7 @@ function buildOutputPanel(node, state) {
         hh = Math.max(32, Math.round(hh / 32) * 32);
       }
       const snapped = !!(w && hh && (w !== rawW || hh !== rawH));
+      baseW = w; baseH = hh;
 
       const key = aspectOf(w, hh);
       const custom = (w && hh && !key) ? ("自定义 " + w + "×" + hh) : "";
@@ -2443,6 +2613,7 @@ function buildOutputPanel(node, state) {
       if (!isFocused(selAspect)) selAspect.value = aspect;
       if (!isFocused(inMp)) inMp.value = String(mp);
       const [w, hh] = calcResolution(aspect, mp, mul);
+      baseW = w; baseH = hh;
       // 画布节点上残留的旧值（比如从别的工作流抄过来的尺寸）跟算式不一致时
       // 对齐一次，免得"节点上写着一个数、实际渲出来另一个数"。
       if (c) {
@@ -2472,6 +2643,7 @@ function buildOutputPanel(node, state) {
       tag.className = "h3d-tag is-ok";
     } else if (mode === "direct" && c) {
       const w = readNum(c, "width", 0), hh = readNum(c, "height", 0);
+      baseW = w; baseH = hh;
       if (!isFocused(inW)) inW.value = w ? String(w) : "";
       if (!isFocused(inH)) inH.value = hh ? String(hh) : "";
       noteRes.textContent = r
@@ -2485,6 +2657,53 @@ function buildOutputPanel(node, state) {
       noteRes.className = "h3d-note is-warn";
       tag.textContent = "";
       tag.className = "h3d-tag";
+    }
+
+    // ---- SelfLift / 3D 潜空间放大（接了 H3Refine 才显示，并覆盖右上角最终输出尺寸） ----
+    const sl = calcSelfLift(refineNode(), baseW, baseH);
+    if (!sl) {
+      slRow.style.display = "none";
+      noteSl.style.display = "none";
+    } else {
+      slRow.style.display = "";
+      noteSl.style.display = "";
+      const isSL = sl.mode === "selflift";
+      if (!isFocused(selSlMode)) selSlMode.value = isSL ? "selflift" : "post_refine";
+      const presetKey = (sl.upW === 0 && sl.upH === 0) ? "0x0" : (sl.upW + "x" + sl.upH);
+      const knownPreset = SELFLIFT_PRESETS.some(([k]) => k === presetKey && k !== "custom");
+      if (!isFocused(selSlPreset)) selSlPreset.value = knownPreset ? presetKey : "custom";
+      if (!isFocused(inSlW)) inSlW.value = String(sl.upW);
+      if (!isFocused(inSlH)) inSlH.value = String(sl.upH);
+      if (!isFocused(inSlStep)) inSlStep.value = String(sl.step);
+      if (!isFocused(selSlTile)) selSlTile.value = sl.tiling;
+      inSlStep.style.display = isSL ? "" : "none";
+      unitSlStep.style.display = isSL ? "" : "none";
+      selSlTile.style.display = isSL ? "" : "none";
+
+      if (isSL && sl.lowW && sl.targetW) {
+        tag.textContent = "SelfLift " + sl.lowW + "×" + sl.lowH + " → " + sl.targetW + "×" + sl.targetH;
+        tag.className = "h3d-tag " + (sl.hasUpscaler ? "is-ok" : "");
+      } else if (!isSL && sl.upW > 0 && sl.upH > 0) {
+        tag.textContent = (baseW && baseH ? (baseW + "×" + baseH + " → ") : "") + sl.targetW + "×" + sl.targetH;
+        tag.className = "h3d-tag " + (sl.hasUpscaler ? "is-ok" : "");
+      }
+
+      if (isSL) {
+        if (!sl.hasUpscaler) {
+          noteSl.textContent = "⚠ SelfLift 未连接 3D 放大模型（请在 H3Refine 接入 latent_upscale_model）";
+          noteSl.className = "h3d-note is-warn";
+        } else {
+          noteSl.textContent = "渐进升分：" + sl.lowW + "×" + sl.lowH + "（前 " + sl.step
+            + " 步）→ 3D Lift → 最终输出 " + sl.targetW + "×" + sl.targetH
+            + " · 比例 " + sl.scale + " · 分块 " + sl.tiling
+            + ((sl.upW > 0 && sl.upH > 0) ? "（覆盖上游画布，改 0×0 则跟随画布）" : "（当前跟随上游画布）");
+          noteSl.className = "h3d-note";
+        }
+      } else {
+        noteSl.textContent = "一采后 3D 放大：最终输出 " + sl.targetW + "×" + sl.targetH
+          + "（切到「渐进 SelfLift」可在单次采样内升分并精修细节）";
+        noteSl.className = "h3d-note";
+      }
     }
 
     // ---- 时长 ----
@@ -8312,39 +8531,12 @@ if (typeof document !== "undefined") {
 }
 
 /* ★ 版本水印 —— 在 DevTools Console 第一行就能看到。
- *   看到 "v0.3.0 h3-director" = 新版已生效。
+ *   看到 "v0.3.01 h3-director" = 新版已生效。
  *   看不到 = 浏览器用了缓存，Ctrl+Shift+R 强刷一下。
  *   ★ 字符串必须与 marquee_director/version.py 的 FRONTEND_WATERMARK 逐字相同
  *     （tests/test_version_contract.py 会校验，改一处必须改另一处）。
  *   （这行加在 IIFE 外，模块顶层，重复 import 也只会跑一次。） */
 if (typeof console !== "undefined") {
-  console.log("%c[h3-director] v0.3.0 h3-director",
+  console.log("%c[h3-director] v0.3.01 h3-director",
     "color:#30d158;font-weight:bold;");
 }
-
-/* ------------------------------------------------------------------ */
-/* 导演包导入 / 导出（借鉴 ComfyUI_MiniMaxH3_Director/director/pack.py） */
-/* ------------------------------------------------------------------ */
-/* 为什么由面板发起（而不是后端一把梭）：本包的参考图是工作流里的 LoadImage
- * 节点，后端（路由）只认 tensor，拿不到文件名；LoadImage 的 widgets_values[0]
- * 就是 input 相对路径，只有前端读得到。所以导出由面板收集文本与文件名、
- * POST 给 /h3/pack_export 由服务端打包（storyboard 也用服务端
- * pp.to_shots_json 生成，与存档节点同规格）；导入后由面板把
- * input/h3_director_packs/ 下的图写回对应槽位的 LoadImage 节点。        */
-
-const {
-  h3PackToast,
-  h3DirectorNode,
-  h3PackRefSlots,
-  h3WritePackRefs,
-  h3ExportPack,
-  h3ImportPack,
-} = createPackIo({
-  getApp: () => app,
-  getApi: () => api,
-  findNodeByClass,
-  findParser: h3FindParser,
-  readStr,
-  getPackText: h3PackText,
-  upstream,
-});

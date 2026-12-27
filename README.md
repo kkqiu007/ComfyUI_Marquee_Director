@@ -24,6 +24,19 @@ Chain any number of MiniMax H3 renders into **one unbroken take**.
 > via GitHub Issues). Upstream MIT / Apache-2.0 rights are unaffected. See
 > [License](#license). Not an OSI-approved open-source license.
 
+## v0.3.01 · 小更新：SelfLift 渐进升分接入与边界 Bug 修复 · 2026-12-26
+
+v0.3 之后的补丁更新，不改动磁盘契约、不动主流程结构，只做一处能力补齐和几处边界修复：
+
+* **★ SelfLift 渐进分辨率采样落地**：新增 `marquee_director/selflift.py` 与 `core/refine_spec.py` 计划解析，
+  低分前几步 → 原生 3D `MiniMaxH3LatentUpscaler` 升分 → 高分后几步；8 GB 下按 token 上限自动分块。
+  配套 `engine` / `director` / `session` / `nodes` / `refine_nodes` 全链路接通。
+* **★ 兼容与正确性小修**：SelfLift 参数严格追加在控件末尾，既有 `widgets_values` 位置零错位；
+  缓存键纳入 `selflift` 参数避免复用旧段；实际落盘尺寸正确计入 3D 升分；保留 `seam_min_mask` 旧名兼容。
+* **★ 工作流与回归**：新增 `workflows/h3_director_integrated_dmad_8step_selflift_8gb.json` 与
+  `tests/test_v84_selflift_upscaler.py`；`tools/run_tests.py --fast --js-check` 全绿（20/20 回归 + 5/5 JS 语法）。
+* 清理测试缓存与临时产物，版本号统一为 `0.3.01`（`version.py` / `pyproject.toml` / 前端水印三处同步）。
+
 ## v0.3 · 四阶归位：事件循环不阻塞、解码防崩、前端 ES 模块化与统一测试入口 · 2026-12-26
 
 本轮按 **P0 → P3** 四个阶段系统收口，把「卡、崩、乱、散」四类问题一次归位：
@@ -179,6 +192,7 @@ comfy-kitchen 只在 `key_order_from` 被设时才走它，而 ComfyUI **只对 
 工作流侧的交付（都在 `workflows/` 下，用户自己的副本在 `C:\Users\kk\Downloads\`）：
 
 * [`workflows/h3_director_integrated_dmad_8step_8gb.json`](workflows/h3_director_integrated_dmad_8step_8gb.json)（**DMAD 8 步 8GB 专用工作流**：`dmad_minimax_h3_8step_full_critic_comfyui.safetensors` LoRA + `MiniMaxH3SigmaShift(12/2)` + `BasicScheduler(simple, 8)` + `ref_image_size=1024` / `handoff_seconds=1.625` / `stabilize=0.35` / `AV1+FFV1`）。
+* [`workflows/h3_director_integrated_dmad_8step_selflift_8gb.json`](workflows/h3_director_integrated_dmad_8step_selflift_8gb.json)（**DMAD 8 步 + SelfLift 3D 潜空间渐进升分工作流**：挂载原生 `LatentUpscaleModelLoader`（`minimax_h3_latent_upscaler_3d_v1_bf16.safetensors`）与 `H3Refine(refine_mode="selflift")`，默认 `640×352` 前 5 步 → 3D Lift → `1024×576` 后 3 步，支持 `auto` 高分分块保护 8GB 显存）。
 * [`workflows/h3_director_integrated_fast_quality_optimized_v6_dense_only.json`](workflows/h3_director_integrated_fast_quality_optimized_v6_dense_only.json)（**双档一体化主工作流**：Flex Ref2VA 6+1 步快速档 / W6A8 TurboFusion 8 步质量档，dense-only 稳态，`ref_image_size=1024` / `handoff_seconds=1.625` / `stabilize=0.35` / `AV1+FFV1`）。
 * 历史说明：`h3_director_integrated_fast_quality_optimized_v6_dense_only.json`
   —— 只作**对照实验档**，17:16 之后**不再建议当"下一趟该跑的那一份"**：它与 v5 只差一个控件

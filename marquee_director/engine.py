@@ -79,6 +79,7 @@ from .face_refine import apply_face_refine  # noqa: E402  (见上)
 from . import teacache as teacache_mod  # noqa: E402  (TeaCache 时间步缓存)
 from . import stepclock as stepclock_mod  # noqa: E402  (段内去噪墙钟：每步真实秒数)
 from . import sparse_guard as sparse_guard_mod  # noqa: E402  (稠密判据去 GPU 同步)
+from . import selflift as selflift_mod  # noqa: E402  (SelfLift 渐进分辨率采样)
 from . import session as session_mod  # noqa: E402  (digest for per-run ref VAE cache)
 # 只借它的**测量**函数（noise_bursts / noise_burst_note）做音频质检，不碰母带链。
 # video_io 本来就在模块层硬依赖 audio_master，这里不多引一个新依赖。
@@ -660,6 +661,19 @@ OFFICIAL_SAMPLER_RECIPES = {
         "label": "pika_h3_flex 蒸馏 LoRA",
         "sampler": "lcm",
         "sigmas": (1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0),
+        "source_hint": "官方工作流模板 video_pika_h3_flex_ref2va.json 就是这么给的",
+    },
+    "dmad_8step": {
+        "label": "DMAD 8 步蒸馏 LoRA",
+        "sampler": "lcm",
+        "sigmas": (1.0, 0.988235, 0.972973, 0.952381, 0.923077, 0.878049, 0.8, 0.631579, 0.0),
+        "source_hint": "DMAD 8-step 模型卡：lcm + 8 步 shift=12 simple 调度",
+    },
+    "dmad_4step": {
+        "label": "DMAD 4 步蒸馏 LoRA",
+        "sampler": "lcm",
+        "sigmas": (1.0, 0.972973, 0.923077, 0.8, 0.0),
+        "source_hint": "DMAD 4-step 模型卡：lcm + 4 步 shift=12 simple 调度",
     },
 }
 
@@ -680,12 +694,17 @@ OFFICIAL_SAMPLER_RECIPES = {
 #:   在本机**永远不会开口**。所以判据必须落在真正存在的键上。
 LORA_FAMILY_BY_METADATA = (
     # (family, key, value fragment; the key must be present)
-    ("flex_lcm", "converted_layout", "comfyui_minimax_h3"),
+    # DMAD 8-step 也带 converted_layout=comfyui_minimax_h3，必须先于 flex 匹配。
+    ("dmad_8step", "model", "DMAD 8-step"),
+    ("dmad_4step", "model", "DMAD 4-step"),
     ("flex_lcm", "baked_scale", ""),
+    ("flex_lcm", "converted_layout", "comfyui_minimax_h3"),
 )
 
 #: 名字里带这些片段的 LoRA（万一将来有一个把名字写进了 metadata）也按对应配方核对。
 RECIPE_BY_LORA_MARKER = (
+    ("dmad 8-step", "dmad_8step"),
+    ("dmad 4-step", "dmad_4step"),
     ("flex", "flex_lcm"),
 )
 
@@ -850,7 +869,11 @@ def sampler_recipe_note(settings):
            "不必换底板或换种子。要改就把采样器接成 %s" % recipe["sampler"])
     if not table_ok and not refined_tail:
         fix += "、sigma 表接成 %s" % _fmt_sigmas(expected)
-    fix += "（官方工作流模板 video_pika_h3_flex_ref2va.json 就是这么给的）。"
+    hint = recipe.get("source_hint")
+    if hint:
+        fix += "（%s）。" % hint
+    else:
+        fix += "。"
     return "⚠ 采样配方与官方规格不一致（%s）：%s。%s" % (
         recipe["label"], "，".join(problems), fix)
 
@@ -3337,7 +3360,7 @@ def lighting_replay_note(metrics):
                metrics["flicker_abs_d2_mean"], metrics["replay_vs_body_d2"]))
 
 
-def lighting_stability_note(metrics):
+def lighting_stability_note(metrics, ref_image_size=None):
     """把 :func:`lighting_stability` 的数值翻成一句可执行的中文告警；没问题就 None。
 
     刻意**不**在这里给"帮你修好"的选项：糊、色温漂、清晰度摆动都是采样与条件侧的
@@ -3399,6 +3422,10 @@ def lighting_stability_note(metrics):
 
     if not parts:
         advice = None
+    elif str(ref_image_size or "").strip().lower() == "max":
+        advice = ("%s。这是采样/条件侧的问题，后期锐化或白平衡只会把细节一起抹掉："
+                  "优先按上面的采样器建议加步数、并确认场景参考图已接到剧本点名的槽位"
+                  "（当前参考图尺寸已是 max 高清档，无需再升）。" % "；".join(parts))
     else:
         advice = ("%s。这是采样/条件侧的问题，后期锐化或白平衡只会把细节一起抹掉："
                   "优先按上面的采样器建议加步数、把场景参考图接到剧本点名的槽位、"
@@ -4457,112 +4484,142 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
         "进 DiT 前")
 
     remask_model = None
-    if start_anchor is not None:
-        positive = _pin(settings, positive, latent, start_anchor, 0)
-        # The cond above tells the model what the previous segment ended on; this
-        # writes those frames into the samples and masks them, so the model cannot
-        # quietly re-imagine them. Only the latent form can be written directly --
-        # a pixel anchor would have to round-trip through the VAE first, which is
-        # exactly the re-encode ``handoff_mode='latent'`` exists to avoid.
-        # ★ ``handoff_remask`` 是**故意不做成控件**的逃生口（F10，2026-12-05 记录）：
-        #   没有任何节点会写这个键，只有手改的工作流 JSON 或别的 pack 塞进来的
-        #   settings 才带得动它。别"顺手"加个开关 —— 控件一存在，键就恒在
-        #   settings 里，``session.segment_key`` 会把它算进 payload（那里按
-        #   「只在显式出现时进键」处理），于是升级后**每个既有会话全量重渲**。
-        #   真要给用户可配，得先按 seam_remask 那条"等于默认不进键"的规矩改键逻辑。
-        if (settings.get("handoff_remask", True)
-                and start_anchor.get("video_latent") is not None):
-            seam = settings.get("seam_redraw")
-            if seam is None:
-                seam = settings.get("seam_min_mask")      # 旧名兼容
-            latent, _pinned_tokens, _pinned_ticks = apply_latent_continue(
-                latent, start_anchor, seam_min_mask=seam,
-                seam_release=settings.get("seam_release"))
-            # 逐 step 掩码是**可选**的（H3 链路设置 的 seam_remask）。
-            # 默认关：它改变的是成片本身，开着会让既有会话的段全部重渲，
-            # 而这不该由一次升级替用户决定。参数从 latent 上读（不是重算），
-            # 保证和上面写进 noise_mask 的是同一套。
-            if settings.get("seam_remask"):
-                _video_stream, _ = _av_streams(latent["samples"])
-                remask_model, _remask_state = install_prefix_remask(
-                    settings["model"],
-                    int(latent.get(PREFIX_STEPS_KEY) or 0),
-                    settings["sigmas"], tuple(_video_stream.shape),
-                    seam_min=latent.get(CONTINUE_SEAM_KEY),
-                    release=latent.get(CONTINUE_RELEASE_KEY))
+    _selflift_plan = selflift_mod.is_selflift_active(settings)
+    sampled = None
+    if _selflift_plan is not None:
+        if sparse_guard_mod.install(settings["model"], logger=log):
+            log("稀疏注意力稠密判据：已切到无逐块 GPU 同步版（MARQUEE_SPARSE_DENSE_NOSYNC=1）")
+        samples, _selflift_note = selflift_mod.progressive_sample_h3(
+            settings,
+            segment,
+            positive,
+            latent,
+            start_anchor=start_anchor,
+            end_anchor=end_anchor,
+            pin_fn=_pin,
+            apply_continue_fn=apply_latent_continue,
+            apply_tail_pin_fn=apply_latent_tail_pin,
+            upscale_fn=_upscale_av_latent,
+            release_vram_fn=_release_stage_vram,
+            release_ram_fn=_release_patcher_ram,
+            wrap_teacache_fn=teacache_mod.wrap,
+            release_teacache_fn=teacache_mod.release,
+            wrap_stepclock_fn=stepclock_mod.wrap,
+            close_stepclock_fn=stepclock_mod.close,
+            note_stepclock_fn=stepclock_mod.note,
+            remask_install_fn=install_prefix_remask,
+            remask_uninstall_fn=uninstall_prefix_remask,
+            prefix_weights_fn=prefix_token_weights,
+            log_fn=log,
+        )
+        log("refine: %s", _selflift_note)
+    else:
+        if start_anchor is not None:
+            positive = _pin(settings, positive, latent, start_anchor, 0)
+            # The cond above tells the model what the previous segment ended on; this
+            # writes those frames into the samples and masks them, so the model cannot
+            # quietly re-imagine them. Only the latent form can be written directly --
+            # a pixel anchor would have to round-trip through the VAE first, which is
+            # exactly the re-encode ``handoff_mode='latent'`` exists to avoid.
+            # ★ ``handoff_remask`` 是**故意不做成控件**的逃生口（F10，2026-12-05 记录）：
+            #   没有任何节点会写这个键，只有手改的工作流 JSON 或别的 pack 塞进来的
+            #   settings 才带得动它。别"顺手"加个开关 —— 控件一存在，键就恒在
+            #   settings 里，``session.segment_key`` 会把它算进 payload（那里按
+            #   「只在显式出现时进键」处理），于是升级后**每个既有会话全量重渲**。
+            #   真要给用户可配，得先按 seam_remask 那条"等于默认不进键"的规矩改键逻辑。
+            if (settings.get("handoff_remask", True)
+                    and start_anchor.get("video_latent") is not None):
+                seam = settings.get("seam_redraw")
+                if seam is None:
+                    seam = settings.get("seam_min_mask")      # 旧名兼容
+                latent, _pinned_tokens, _pinned_ticks = apply_latent_continue(
+                    latent, start_anchor, seam_min_mask=seam,
+                    seam_release=settings.get("seam_release"))
+                # 逐 step 掩码是**可选**的（H3 链路设置 的 seam_remask）。
+                # 默认关：它改变的是成片本身，开着会让既有会话的段全部重渲，
+                # 而这不该由一次升级替用户决定。参数从 latent 上读（不是重算），
+                # 保证和上面写进 noise_mask 的是同一套。
+                if settings.get("seam_remask"):
+                    _video_stream, _ = _av_streams(latent["samples"])
+                    remask_model, _remask_state = install_prefix_remask(
+                        settings["model"],
+                        int(latent.get(PREFIX_STEPS_KEY) or 0),
+                        settings["sigmas"], tuple(_video_stream.shape),
+                        seam_min=latent.get(CONTINUE_SEAM_KEY),
+                        release=latent.get(CONTINUE_RELEASE_KEY))
 
-    if end_anchor is not None:
-        positive = _pin(settings, positive, latent, end_anchor,
-                        -anchor_frames(end_anchor))
-        if (settings.get("handoff_remask", True)
-                and end_anchor.get("video_latent") is not None):
-            end_seam = settings.get("seam_redraw")
-            if end_seam is None:
-                end_seam = settings.get("seam_min_mask")
-            latent, _ = apply_latent_tail_pin(
-                latent, end_anchor, seam_min_mask=end_seam,
-                seam_release=settings.get("seam_release"))
+        if end_anchor is not None:
+            positive = _pin(settings, positive, latent, end_anchor,
+                            -anchor_frames(end_anchor))
+            if (settings.get("handoff_remask", True)
+                    and end_anchor.get("video_latent") is not None):
+                end_seam = settings.get("seam_redraw")
+                if end_seam is None:
+                    end_seam = settings.get("seam_min_mask")
+                latent, _ = apply_latent_tail_pin(
+                    latent, end_anchor, seam_min_mask=end_seam,
+                    seam_release=settings.get("seam_release"))
 
-    # 接了逐 step 掩码就用带钩子的那份 clone（它是 model.clone()，权重是同一套，
-    # 只是多了一个 model_options 钩子）；没接就是原来的 model，一分不差。
-    # TeaCache 同理：阈值 > 0 时这里再 clone 一份挂上时间步缓存 wrapper，
-    # 钩子只活在这个 clone 上，随本段一起销毁；阈值 = 0（默认）时 wrap()
-    # 原样返回上面那个 model，一个 clone 都不做。
-    # ★ 挂在 remask clone 的**下游**（包着它），这样两个钩子同时生效时
-    #   TeaCache 的复用判断看到的是已经打过 remask 钩子的模型的输出。
-    # BlockSparseAttention 的 dense_reason 在核心默认实现里先对 CUDA sigmas 做
-    # float(sigmas[0])（每次调都全流同步），再查纯 CPU 的 min_tokens。KJNodes
-    # head_chunks 与 h3_eligible 叠加后每块要同步好几次；在实例上换成等价的无同步版。
-    if sparse_guard_mod.install(settings["model"], logger=log):
-        log("稀疏注意力稠密判据：已切到无逐块 GPU 同步版（MARQUEE_SPARSE_DENSE_NOSYNC=1）")
-    model, tc_state = teacache_mod.wrap(remask_model or settings["model"],
-                                        settings)
-    # ★ 2026-12-11：步时钟挂在 TeaCache **外层**，因为
-    #   ``set_model_unet_function_wrapper`` 写的是同一个槽位
-    #   （comfy/model_patcher.py:658 ``model_options["model_function_wrapper"]``），
-    #   一个模型只能挂一个 —— stepclock.wrap 会先读出旧的再链进去，所以两个钩子
-    #   同时生效。它只取时间、记数、转调，不跳步、不同步 CUDA；判据见
-    #   marquee_director/stepclock.py（本机 345 帧段单步 44→687→477 秒，192 帧段
-    #   一直是 47~71 秒，而这一段在日志里可以连哑两小时）。
-    model, clock_state = stepclock_mod.wrap(model, settings,
-                                            emit=lambda line: log("%s", line))
-    guider = Guider_Basic(model)
-    guider.set_conds(positive)
+        # 接了逐 step 掩码就用带钩子的那份 clone（它是 model.clone()，权重是同一套，
+        # 只是多了一个 model_options 钩子）；没接就是原来的 model，一分不差。
+        # TeaCache 同理：阈值 > 0 时这里再 clone 一份挂上时间步缓存 wrapper，
+        # 钩子只活在这个 clone 上，随本段一起销毁；阈值 = 0（默认）时 wrap()
+        # 原样返回上面那个 model，一个 clone 都不做。
+        # ★ 挂在 remask clone 的**下游**（包着它），这样两个钩子同时生效时
+        #   TeaCache 的复用判断看到的是已经打过 remask 钩子的模型的输出。
+        # BlockSparseAttention 的 dense_reason 在核心默认实现里先对 CUDA sigmas 做
+        # float(sigmas[0])（每次调都全流同步），再查纯 CPU 的 min_tokens。KJNodes
+        # head_chunks 与 h3_eligible 叠加后每块要同步好几次；在实例上换成等价的无同步版。
+        if sparse_guard_mod.install(settings["model"], logger=log):
+            log("稀疏注意力稠密判据：已切到无逐块 GPU 同步版（MARQUEE_SPARSE_DENSE_NOSYNC=1）")
+        model, tc_state = teacache_mod.wrap(remask_model or settings["model"],
+                                            settings)
+        # ★ 2026-12-11：步时钟挂在 TeaCache **外层**，因为
+        #   ``set_model_unet_function_wrapper`` 写的是同一个槽位
+        #   （comfy/model_patcher.py:658 ``model_options["model_function_wrapper"]``），
+        #   一个模型只能挂一个 —— stepclock.wrap 会先读出旧的再链进去，所以两个钩子
+        #   同时生效。它只取时间、记数、转调，不跳步、不同步 CUDA；判据见
+        #   marquee_director/stepclock.py（本机 345 帧段单步 44→687→477 秒，192 帧段
+        #   一直是 47~71 秒，而这一段在日志里可以连哑两小时）。
+        model, clock_state = stepclock_mod.wrap(model, settings,
+                                                emit=lambda line: log("%s", line))
+        guider = Guider_Basic(model)
+        guider.set_conds(positive)
 
-    try:
-        sampled = SamplerCustomAdvanced.execute(
-            noise=Noise_RandomNoise(segment["resolved_seed"]),
-            guider=guider,
-            sampler=settings["sampler"],
-            sigmas=settings["sigmas"],
-            latent_image=latent,
-        )[0]
-    finally:
-        # 钩子是这一段专属的：不卸掉，这个 clone 就带着指向本段 latent 的闭包
-        # 活到下一次 gc，等于每段往内存里留一份模型。
-        uninstall_prefix_remask(remask_model)
-        remask_model = None
-        guider = None
-        model = None
-        # 末步的耗时只有在采样返回之后才闭合得上，所以小结放在 finally：
-        # 采样抛异常时这行照样出，"跑到第几步炸的"从此看得见。
-        stepclock_mod.close(clock_state)
-        _clock_note = stepclock_mod.note(clock_state)
-        if _clock_note:
-            log("%s", _clock_note)
-        clock_state = None
-        teacache_mod.release(tc_state)
-        tc_note = teacache_mod.counts_note(tc_state)
-        tc_warn = teacache_mod.reuse_warning(tc_state)
-        tc_state = None
-        if tc_note:
-            log("teacache: %s", tc_note)
-        if tc_warn:
-            # 事前那条 ⚠ 说的是上界，这里说的是**这一趟的真账** —— 用户对着成片
-            # 找原因时，需要的是这行数字，不是配置里那个"10 步"。
-            log("⚠ teacache 去噪预算：%s", tc_warn)
+        try:
+            sampled = SamplerCustomAdvanced.execute(
+                noise=Noise_RandomNoise(segment["resolved_seed"]),
+                guider=guider,
+                sampler=settings["sampler"],
+                sigmas=settings["sigmas"],
+                latent_image=latent,
+            )[0]
+        finally:
+            # 钩子是这一段专属的：不卸掉，这个 clone 就带着指向本段 latent 的闭包
+            # 活到下一次 gc，等于每段往内存里留一份模型。
+            uninstall_prefix_remask(remask_model)
+            remask_model = None
+            guider = None
+            model = None
+            # 末步的耗时只有在采样返回之后才闭合得上，所以小结放在 finally：
+            # 采样抛异常时这行照样出，"跑到第几步炸的"从此看得见。
+            stepclock_mod.close(clock_state)
+            _clock_note = stepclock_mod.note(clock_state)
+            if _clock_note:
+                log("%s", _clock_note)
+            clock_state = None
+            teacache_mod.release(tc_state)
+            tc_note = teacache_mod.counts_note(tc_state)
+            tc_warn = teacache_mod.reuse_warning(tc_state)
+            tc_state = None
+            if tc_note:
+                log("teacache: %s", tc_note)
+            if tc_warn:
+                # 事前那条 ⚠ 说的是上界，这里说的是**这一趟的真账** —— 用户对着成片
+                # 找原因时，需要的是这行数字，不是配置里那个"10 步"。
+                log("⚠ teacache 去噪预算：%s", tc_warn)
 
-    samples = sampled["samples"]
+        samples = sampled["samples"]
     # ★ 尖峰修复排在 NaN 守卫**之前**：守卫只认 NaN/Inf，而实测的病是「有限但
     #   大到 1e30」的孤立 token —— 守卫会放行，然后它一路解成 16x16 花屏、把
     #   drift 钳制算爆、再顺着尾巴锚点传给下一段。修在这里，三处一起断掉。
@@ -4586,8 +4643,17 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
     #   会出现一记画质跳变，正好毁掉这个包存在的理由。
     #   放在解码之前，尾巴 / 漂移签名 / 成片三者天然同源，不需要额外对齐。
     pre_refine = samples
-    samples, refine_note = refine_samples(
-        settings, samples, positive, segment["resolved_seed"])
+    if _selflift_plan is not None:
+        _ref_cfg = settings.get("refine") if isinstance(settings.get("refine"), dict) else {}
+        if _ref_cfg.get("sigmas") is not None:
+            _post_ref = dict(_ref_cfg, latent_upscale_model=None, upscale_width=0, upscale_height=0)
+            samples, refine_note = refine_samples(
+                dict(settings, refine=_post_ref), samples, positive, segment["resolved_seed"])
+        else:
+            refine_note = ""
+    else:
+        samples, refine_note = refine_samples(
+            settings, samples, positive, segment["resolved_seed"])
     if refine_note:
         log("refine: %s", refine_note)
     samples, spike_note = _repair_latent_spikes(samples, "二采后")
@@ -4666,11 +4732,6 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
         _assert_no_decoder_color_noise(
             images, "修脸后", tag="seed%s" % segment.get("resolved_seed"))
 
-    # ★ 暗部 16px 网格压制（2026-12-07，第 23 轮）：**默认关**（``MARQUEE_GRID_DEBLOCK=0``）。
-    #   实拍 A/B 证明像素域打法全都让出厂指标变差（数据与机理见 GRID_DEBLOCK 与
-    #   smooth_dark_grid_lattice 的文档）。留着这条调用是为了能一行环境变量复现那组对照，
-    #   关掉时**不打日志**，免得每段多一行噪音。它写在修脸之后、质检之前，所以真开着时
-    #   下面 dark_grid_note 那行量的就是压制后的像素。
     # ★ 光照稳定性质检（2026-12-04）：**只测量、只报告**，不改一个像素、不拒片。
     #   用户反馈「光线不稳定还有频闪」，而这类问题在日志里此前完全看不见 ——
     #   段内亮度慢漂、色温漂移、清晰度忽高忽低、以及硬切被当成频闪，全靠事后
@@ -4685,16 +4746,14 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
         _replay_note = lighting_replay_note(_lighting_metrics)
         if _replay_note:
             log("光照质检: %s", _replay_note)
-        _lighting_note = lighting_stability_note(_lighting_metrics)
+        _lighting_note = lighting_stability_note(
+            _lighting_metrics, ref_image_size=settings.get("ref_image_size"))
         if _lighting_note:
             log("⚠ 光照质检: %s", _lighting_note)
         # ★ 暗部"小方块"测量（2026-12-04）：同样只测量、只报告。这条链上真实段
         #   本来就有网格（张量 1.29--1.53；从编好的 mp4 量是 1.33--1.61），所以它每段都
         #   出一行数字，用来做换 VAE / UNet 精度前后的对照 —— 归因结论与"为什么这三组
         #   数不能互相顶替"见 dark_grid_blocking 的文档。
-        #   ★ 2026-12-07 起这行数字是**压制之后**的（上面 smooth_dark_grid_lattice 已经
-        #   动过像素），压制前的同一口径在 "暗部 16px 网格压制:" 那行里；开着
-        #   ``MARQUEE_GRID_DEBLOCK=0`` 时两者合一，仍是历史上那套数，可直接对照。
         _grid_note = dark_grid_note(dark_grid_blocking(images))
         if _grid_note:
             log("%s", _grid_note)
@@ -4890,7 +4949,7 @@ def _render_segment_once(settings, segment, start_anchor=None, end_anchor=None):
             _pre_spatial[1] * 16, _pre_spatial[0] * 16,
             _ref_spatial[1] * 16, _ref_spatial[0] * 16)
 
-    del sampled, video_latent, positive, latent, guider
+    del sampled, video_latent, positive, latent
     return images, audio, handoff_samples
 
 
